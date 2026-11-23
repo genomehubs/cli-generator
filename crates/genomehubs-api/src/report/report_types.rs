@@ -18,6 +18,7 @@ use crate::report::agg::{
 use crate::report::bounds::compute_bounds;
 use crate::report::field::{resolve_field_storage, FieldStorage};
 use crate::report::pipeline::{Pipeline, ReportContext, ScaleStep};
+use crate::report::tree_value_axis::{parse_date_ms, tree_value_axis};
 use crate::AppState;
 
 fn value_type_to_string(v: ValueType) -> &'static str {
@@ -798,7 +799,7 @@ pub async fn run_tree_report(
     const PAGE_SIZE: usize = 500;
 
     // --- Collect metric field specs from `axes` entries with position: y ---
-    let tree_field_specs = parse_tree_y_axes(report_config)?;
+    let tree_field_specs = resolve_tree_field_specs(parse_tree_y_axes(report_config)?, state).await;
 
     // --- Cat axis: resolve full AxisSpec + bounds (same pipeline as histogram) ---
     let cat_spec_opt = resolve_axis_spec(AxisRole::Cat, report_config, state).await;
@@ -1037,6 +1038,11 @@ pub async fn run_tree_report(
     let (max_depth, min_depth) = compute_tree_depths(&tree_nodes, &lca_id);
 
     // --- Step 9: Build response ---
+    // Tip-bar value axis: taxon index with a metric axis only.
+    let value_axis = match tree_field_specs.first() {
+        Some(spec) if is_taxon_index(index) => tree_value_axis(spec, &tree_nodes)?,
+        _ => None,
+    };
     let rank_cat_labels: Option<Vec<String>> =
         cat_is_rank.then(|| distinct_cat_labels(&tree_nodes));
     let lca = json!({
@@ -1086,6 +1092,10 @@ pub async fn run_tree_report(
     // Advertise which rank was used for descendant_count so the UI knows how to label it
     if let Some(ref rank) = count_rank {
         report_data["countRank"] = json!(rank);
+    }
+
+    if let Some(axis) = value_axis {
+        report_data["valueAxis"] = json!(axis);
     }
 
     Ok((total_hits, took_total, report_data))
@@ -1442,21 +1452,34 @@ async fn resolve_axis_spec(
 /// Parse the metric fields for a tree report from `axes` entries with `position: y`.
 ///
 /// Returns an empty vec when no `axes` list is present. Malformed entries are errors.
-fn parse_tree_y_axes(
-    report_config: &serde_yaml::Value,
-) -> Result<Vec<(String, AxisSummary)>, String> {
+fn parse_tree_y_axes(report_config: &serde_yaml::Value) -> Result<Vec<AxisInput>, String> {
     let Some(entries) = report_config.get("axes").and_then(|a| a.as_sequence()) else {
         return Ok(vec![]);
     };
-    let mut specs = Vec::new();
+    let mut inputs = Vec::new();
     for entry in entries {
         let input: AxisInput = serde_yaml::from_value(entry.clone())
             .map_err(|e| format!("invalid 'axes' entry: {e}"))?;
         if matches!(input.position, AxisRole::Y) {
-            specs.push((input.field, input.summary.unwrap_or_default()));
+            inputs.push(input);
         }
     }
-    Ok(specs)
+    Ok(inputs)
+}
+
+/// Resolve each tree metric entry into a full [`AxisSpec`], inferring its value type from metadata.
+async fn resolve_tree_field_specs(inputs: Vec<AxisInput>, state: &Arc<AppState>) -> Vec<AxisSpec> {
+    let mut specs = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let inferred = infer_value_type_async(&input.field, &state.cache).await;
+        specs.push(input.into_spec(inferred));
+    }
+    specs
+}
+
+/// Whether `index` is the taxon index, the only index whose tree gets tip bars.
+fn is_taxon_index(index: &str) -> bool {
+    index.starts_with("taxon")
 }
 
 /// Find the LCA (lowest common ancestor) of the query result set.
@@ -1582,7 +1605,7 @@ async fn find_tree_lca(
 fn process_tree_hit(
     src: &Value,
     lca_id: &str,
-    tree_field_specs: &[(String, AxisSummary)],
+    tree_field_specs: &[AxisSpec],
     cat_field: Option<&str>,
     cat_labels: &[String],
     tree_nodes: &mut std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
@@ -1607,9 +1630,8 @@ fn process_tree_hit(
 
     // Collect all requested field data
     let mut merged_fields = serde_json::Map::new();
-    for (field, summary) in tree_field_specs {
-        let extracted = extract_tree_field(src, field, *summary);
-        merged_fields.extend(extracted);
+    for spec in tree_field_specs {
+        merged_fields.extend(extract_tree_field(src, spec));
     }
 
     // Determine cat label from cat_field attribute
@@ -1705,11 +1727,9 @@ fn process_tree_hit(
 /// Returns a map `{field_name: {source, value, min, max, display_value}}` or empty
 /// if the field is not present.  `display_value` is the sub-field selected by
 /// `summary`; `value`, `min`, and `max` are always included when available.
-fn extract_tree_field(
-    src: &Value,
-    field_name: &str,
-    summary: AxisSummary,
-) -> serde_json::Map<String, Value> {
+fn extract_tree_field(src: &Value, spec: &AxisSpec) -> serde_json::Map<String, Value> {
+    let field_name = spec.field.as_str();
+    let summary = spec.summary;
     let mut fields_map = serde_json::Map::new();
     let attrs = match src.get("attributes").and_then(|a| a.as_array()) {
         Some(a) => a,
@@ -1725,29 +1745,24 @@ fn extract_tree_field(
         if let Some(source) = attr.get("aggregation_source") {
             field_data.insert("source".to_string(), source.clone());
         }
-        // Raw stored value: prefer long_value → float_value → half_float_value → keyword_value
-        let raw_value = attr
-            .get("long_value")
-            .or_else(|| attr.get("float_value"))
-            .or_else(|| attr.get("half_float_value"))
-            .or_else(|| attr.get("keyword_value"));
-        if let Some(v) = raw_value {
+        let raw_value = raw_attr_value(attr, spec.value_type);
+        if let Some(v) = &raw_value {
             field_data.insert("value".to_string(), v.clone());
         }
         for key in ["min", "max", "median", "mean", "count", "length"] {
-            if let Some(v) = attr.get(key) {
-                field_data.insert(key.to_string(), v.clone());
+            if let Some(v) = attr_stat(attr, key, spec.value_type) {
+                field_data.insert(key.to_string(), v);
             }
         }
         // display_value: the summary sub-field the UI should use for colouring/sizing
         let display_value = match summary {
-            AxisSummary::Value => raw_value.cloned(),
-            AxisSummary::Min => attr.get("min").cloned(),
-            AxisSummary::Max => attr.get("max").cloned(),
-            AxisSummary::Median => attr.get("median").cloned(),
-            AxisSummary::Mean => attr.get("mean").cloned(),
-            AxisSummary::Count => attr.get("count").cloned(),
-            AxisSummary::Length => attr.get("length").cloned(),
+            AxisSummary::Value => raw_value.clone(),
+            AxisSummary::Min => attr_stat(attr, "min", spec.value_type),
+            AxisSummary::Max => attr_stat(attr, "max", spec.value_type),
+            AxisSummary::Median => attr_stat(attr, "median", spec.value_type),
+            AxisSummary::Mean => attr_stat(attr, "mean", spec.value_type),
+            AxisSummary::Count => attr_stat(attr, "count", spec.value_type),
+            AxisSummary::Length => attr_stat(attr, "length", spec.value_type),
         };
         if let Some(dv) = display_value {
             field_data.insert("display_value".to_string(), dv);
@@ -1757,6 +1772,37 @@ fn extract_tree_field(
         break; // use first matching attribute
     }
     fields_map
+}
+
+/// One summary statistic (`min`, `max`, ...) of an attribute as JSON, or `None` when absent.
+///
+/// For date fields, the date-valued statistics (`min`, `max`, `median`, `mean`) convert date
+/// strings to milliseconds since the epoch, matching the `value` of a date attribute. Counts
+/// and other fields are copied unchanged.
+fn attr_stat(attr: &Value, key: &str, value_type: ValueType) -> Option<Value> {
+    let stat = attr.get(key)?;
+    let is_date_stat = matches!(key, "min" | "max" | "median" | "mean");
+    if !(is_date_stat && matches!(value_type, ValueType::Date)) {
+        return Some(stat.clone());
+    }
+    stat.as_f64()
+        .or_else(|| stat.as_str().and_then(parse_date_ms))
+        .map(|ms| json!(ms))
+}
+
+/// The stored value of one attribute as JSON, or `None` when it has none.
+///
+/// Date fields return milliseconds since the epoch from `date_value`. Other fields
+/// prefer `long_value`, then `float_value`, `half_float_value`, and `keyword_value`.
+fn raw_attr_value(attr: &Value, value_type: ValueType) -> Option<Value> {
+    if matches!(value_type, ValueType::Date) {
+        return attr_date_ms(attr).map(|ms| json!(ms));
+    }
+    attr.get("long_value")
+        .or_else(|| attr.get("float_value"))
+        .or_else(|| attr.get("half_float_value"))
+        .or_else(|| attr.get("keyword_value"))
+        .cloned()
 }
 
 /// Result of `fetch_descendant_counts`.
@@ -2330,46 +2376,19 @@ fn find_attr_numeric(attrs: &[Value], field: &str) -> Option<f64> {
 /// Find the first date attribute value for `field` in an `attributes` array.
 /// Returns milliseconds since epoch as `f64` when possible.
 fn find_attr_date(attrs: &[Value], field: &str) -> Option<f64> {
-    for attr in attrs {
-        if attr.get("key").and_then(|k| k.as_str()) != Some(field) {
-            continue;
-        }
+    attrs
+        .iter()
+        .filter(|attr| attr.get("key").and_then(|k| k.as_str()) == Some(field))
+        .find_map(attr_date_ms)
+}
 
-        // If ES stored the date as a numeric epoch (stats use this), accept it.
-        if let Some(n) = attr.get("date_value").and_then(|v| v.as_f64()) {
-            return Some(n);
-        }
-
-        // If it's a string (ISO or yyyy-mm-dd), try parsing common formats.
-        if let Some(s) = attr.get("date_value").and_then(|v| v.as_str()) {
-            // Try RFC3339 first
-            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-                return Some(dt.timestamp_millis() as f64);
-            }
-            // Try simple date-only form YYYY-MM-DD
-            if let Ok(nd) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-                if let Some(naive_dt) = nd.and_hms_opt(0, 0, 0) {
-                    let dt = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
-                        naive_dt,
-                        chrono::Utc,
-                    );
-                    return Some(dt.timestamp_millis() as f64);
-                }
-            }
-            // Try common datetime without timezone
-            if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
-                let dt =
-                    chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc);
-                return Some(dt.timestamp_millis() as f64);
-            }
-            if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
-                let dt =
-                    chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc);
-                return Some(dt.timestamp_millis() as f64);
-            }
-        }
-    }
-    None
+/// Milliseconds since the epoch from one attribute's `date_value`.
+///
+/// Accepts a numeric epoch (as ES stats return) or a date string parsed by [`parse_date_ms`].
+fn attr_date_ms(attr: &Value) -> Option<f64> {
+    let raw = attr.get("date_value")?;
+    raw.as_f64()
+        .or_else(|| raw.as_str().and_then(parse_date_ms))
 }
 
 /// Find the first keyword attribute value for `field` in an `attributes` array.
@@ -3478,10 +3497,10 @@ mod tests {
         );
         let specs = parse_tree_y_axes(&report).expect("parses");
         assert_eq!(specs.len(), 2);
-        assert_eq!(specs[0].0, "genome_size");
-        assert!(matches!(specs[0].1, AxisSummary::Value));
-        assert_eq!(specs[1].0, "gc_percent");
-        assert!(matches!(specs[1].1, AxisSummary::Max));
+        assert_eq!(specs[0].field, "genome_size");
+        assert_eq!(specs[0].summary, None);
+        assert_eq!(specs[1].field, "gc_percent");
+        assert_eq!(specs[1].summary, Some(AxisSummary::Max));
     }
 
     #[test]
@@ -3494,6 +3513,42 @@ mod tests {
     fn parse_tree_y_axes_rejects_entry_missing_field() {
         let report = config("axes:\n  - {position: y}\n");
         assert!(parse_tree_y_axes(&report).is_err());
+    }
+
+    #[test]
+    fn attr_date_ms_accepts_epoch_and_date_string() {
+        let numeric = json!({"key": "d", "date_value": 1000.0});
+        let textual = json!({"key": "d", "date_value": "1970-01-02"});
+        assert_eq!(attr_date_ms(&numeric), Some(1000.0));
+        assert_eq!(attr_date_ms(&textual), Some(86_400_000.0));
+        assert_eq!(attr_date_ms(&json!({"key": "d"})), None);
+    }
+
+    #[test]
+    fn attr_stat_converts_date_bounds_to_epoch_ms() {
+        let attr = json!({"key": "d", "min": "1970-01-02", "max": 2000.0, "count": 3});
+        assert_eq!(
+            attr_stat(&attr, "min", ValueType::Date),
+            Some(json!(86_400_000.0))
+        );
+        assert_eq!(
+            attr_stat(&attr, "max", ValueType::Date),
+            Some(json!(2000.0))
+        );
+        assert_eq!(attr_stat(&attr, "count", ValueType::Date), Some(json!(3)));
+        assert_eq!(attr_stat(&attr, "median", ValueType::Date), None);
+    }
+
+    #[test]
+    fn raw_attr_value_reads_epoch_for_date_fields() {
+        let attr = json!({"key": "d", "date_value": "1970-01-01T00:00:01Z", "keyword_value": "x"});
+        assert_eq!(raw_attr_value(&attr, ValueType::Date), Some(json!(1000.0)));
+    }
+
+    #[test]
+    fn raw_attr_value_prefers_long_over_keyword_for_numeric_fields() {
+        let attr = json!({"key": "n", "long_value": 7, "keyword_value": "x"});
+        assert_eq!(raw_attr_value(&attr, ValueType::Numeric), Some(json!(7)));
     }
 
     fn tree_from_json(

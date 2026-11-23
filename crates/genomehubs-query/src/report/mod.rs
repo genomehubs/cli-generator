@@ -12,6 +12,7 @@ pub mod layout;
 pub mod plot_spec;
 pub mod positional;
 pub mod spec_builder;
+pub mod tree_bars;
 pub mod tree_category;
 pub mod tree_layout;
 pub mod tree_polar;
@@ -198,21 +199,60 @@ fn tree_render_options(
         tree.get("category_display").and_then(|v| v.as_str()),
         style == "ring",
     )?;
+    let value_display = rect_value_display(
+        tree_layout::ValueDisplay::parse(tree.get("value_display").and_then(|v| v.as_str()))?,
+        style,
+    );
+    let tip_label_width =
+        tree_layout::resolve_tip_label_width(tree.get("tip_label_width").and_then(|v| v.as_f64()))?;
     Ok(tree_layout::TreeRenderOptions {
         alignment,
         label_orientation,
         font_size,
         category_display,
+        value_display,
+        tip_label_width,
+        reserve_axis_labels: tree.get("total_angle").and_then(|v| v.as_f64()) != Some(360.0),
+        hide_error_bars: flag(tree, "hide_error_bars"),
     })
+}
+
+/// Value display for `style`; `arc` has no rectangular form, so it falls back to `bar` on `rect`.
+fn rect_value_display(
+    value_display: tree_layout::ValueDisplay,
+    style: &str,
+) -> tree_layout::ValueDisplay {
+    if value_display == tree_layout::ValueDisplay::Arc && style == "rect" {
+        return tree_layout::ValueDisplay::Bar;
+    }
+    value_display
+}
+
+/// Read a boolean `key` from a tree display object; a missing or non-boolean value is `false`.
+fn flag(tree: &serde_json::Value, key: &str) -> bool {
+    tree.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// Read the value axis from the spec's `y` entry; `None` when the entry is absent or null.
+fn tree_value_axis(spec_val: &serde_json::Value) -> Result<Option<plot_spec::AxisMeta>, String> {
+    match spec_val.get("y") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(axis) => serde_json::from_value(axis.clone())
+            .map(Some)
+            .map_err(|e| format!("invalid y axis: {e}")),
+    }
 }
 
 /// Convert a tree `PlotSpec` JSON string into a Vega v6 specification JSON string.
 ///
 /// Chooses the layout from `display.tree`: `tree_style` is `"rect"` (default), `"circ"`, `"radial"`, or `"ring"`.
-/// `total_angle` (default `360.0`) applies to `"circ"` and `"ring"`. `start_angle` (default `-90.0`) applies to `"circ"`, `"radial"`, and `"ring"`.
+/// `total_angle` (default `360.0`) applies to `"circ"`, `"radial"`, and `"ring"`. `start_angle` (default `-90.0`) applies to `"circ"`, `"radial"`, and `"ring"`.
 /// `tip_alignment` is `"none"` (default), `"tips"`, `"ultrametric"`, or `"labels"`. It applies to `"rect"`, `"circ"`, and `"radial"`.
 /// `label_orientation` is `"flip"` (default) or `"continuous"`. It applies to `"circ"`, `"radial"`, and `"ring"`.
 /// `font_size` sets label size in pixels, and `font_scale` sets it as a share of the shorter canvas side. Set at most one.
+/// `value_display` is `"bar"` (default), `"arc"` (falls back to `"bar"` on `"rect"`), `"ramp"`, or `"none"`. It draws the spec's `y` axis as bars, arcs, or a colour ramp with a legend.
+/// `tip_label_width` caps tip label width in pixels; `0` hides tip labels. `hide_error_bars` is a boolean that defaults to `false`.
+/// Circular layouts reserve space for axis labels when gridlines are drawn, unless `total_angle` is explicitly `360`.
 /// A spec without `treeNodes` yields an empty tree sized from `display`.
 /// Returns an error JSON on failure, including an unknown `tree_style`.
 pub fn plot_spec_to_vega_json(input: &str) -> String {
@@ -253,6 +293,11 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
         Ok(options) => options,
         Err(e) => return serde_json::json!({"error": e}).to_string(),
     };
+    let value_axis = match tree_value_axis(spec_val) {
+        Ok(axis) => axis,
+        Err(e) => return serde_json::json!({"error": e}).to_string(),
+    };
+    let value_axis = value_axis.as_ref();
     let legend = tree_category::annotate_category_colours(
         &mut tree_nodes,
         spec_val.pointer("/data/catBounds"),
@@ -262,7 +307,7 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
         .and_then(|v| v.as_str())
         .unwrap_or("category");
     let rendered = match style {
-        "rect" => tree_rect::rect_tree_vega(&tree_nodes, width, height, title, options),
+        "rect" => tree_rect::rect_tree_vega(&tree_nodes, width, height, title, value_axis, options),
         "circ" => tree_polar::circ_tree_vega(
             &tree_nodes,
             width,
@@ -270,11 +315,19 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
             title,
             total_angle,
             start_angle,
+            value_axis,
             options,
         ),
-        "radial" => {
-            tree_polar::radial_tree_vega(&tree_nodes, width, height, title, start_angle, options)
-        }
+        "radial" => tree_polar::radial_tree_vega(
+            &tree_nodes,
+            width,
+            height,
+            title,
+            total_angle,
+            start_angle,
+            value_axis,
+            options,
+        ),
         "ring" => tree_ring::ring_tree_vega(
             &tree_nodes,
             width,
@@ -282,6 +335,7 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
             title,
             total_angle,
             start_angle,
+            value_axis,
             options,
         ),
         other => Err(format!("unknown tree_style: {other}")),
@@ -289,6 +343,11 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
     match rendered {
         Ok(mut spec) => {
             tree_category::add_category_legend(&mut spec, &legend, legend_title);
+            if let Some(axis) =
+                value_axis.filter(|_| options.value_display == tree_layout::ValueDisplay::Ramp)
+            {
+                tree_bars::add_ramp_legend(&mut spec, axis);
+            }
             spec.to_string()
         }
         Err(e) => serde_json::json!({"error": e}).to_string(),
@@ -3231,6 +3290,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arc_value_display_falls_back_to_bar_on_rect() {
+        assert_eq!(
+            rect_value_display(tree_layout::ValueDisplay::Arc, "rect"),
+            tree_layout::ValueDisplay::Bar
+        );
+    }
+
+    #[test]
+    fn arc_value_display_is_kept_on_circular_styles() {
+        assert_eq!(
+            rect_value_display(tree_layout::ValueDisplay::Arc, "circ"),
+            tree_layout::ValueDisplay::Arc
+        );
+        assert_eq!(
+            rect_value_display(tree_layout::ValueDisplay::Arc, "radial"),
+            tree_layout::ValueDisplay::Arc
+        );
+    }
+
+    #[test]
     fn render_dispatch_sends_tree_to_vega_v6() {
         let spec = serde_json::json!({
             "report_type": "tree",
@@ -3264,6 +3343,12 @@ mod tests {
         assert!(links
             .iter()
             .any(|link| link["d"].as_str().unwrap().contains('A')));
+    }
+
+    #[test]
+    fn render_dispatch_validates_radial_total_angle() {
+        let out = tree_vega_for(serde_json::json!({"tree_style": "radial", "total_angle": 400}));
+        assert!(out["error"].as_str().unwrap().contains("total_angle"));
     }
 
     #[test]

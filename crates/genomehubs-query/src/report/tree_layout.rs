@@ -95,6 +95,47 @@ impl CategoryDisplay {
     }
 }
 
+/// What each tip shows beside the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ValueDisplay {
+    /// A horizontal bar per tip, with min-max whiskers when available.
+    #[default]
+    Bar,
+    /// A wedge per tip on circular layouts, with min-max whiskers when available.
+    Arc,
+    /// A tile per tip coloured along a sequential ramp by value.
+    Ramp,
+    /// No value marks.
+    Off,
+}
+
+impl ValueDisplay {
+    /// Parse the `value_display` option; a missing value means `Bar`.
+    pub fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None | Some("bar") => Ok(Self::Bar),
+            Some("arc") => Ok(Self::Arc),
+            Some("ramp") => Ok(Self::Ramp),
+            Some("none") => Ok(Self::Off),
+            Some(other) => Err(format!("unknown value_display: {other}")),
+        }
+    }
+}
+
+/// Pixel space reserved beside the tree for tip labels, value marks, and axis labels.
+///
+/// For rectangular layouts the first two bands are widths. For polar and ring layouts
+/// all three are radial depths measured inward from the canvas edge.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TreeBands {
+    /// Space for tip labels, outermost.
+    pub label_px: f64,
+    /// Space for value bars or the colour ramp, between the tree and the labels.
+    pub value_px: f64,
+    /// Space for axis tick labels beyond the value band; zero when no gridlines are drawn.
+    pub axis_px: f64,
+}
+
 /// Display options shared by every tree layout.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct TreeRenderOptions {
@@ -106,6 +147,14 @@ pub struct TreeRenderOptions {
     pub font_size: Option<f64>,
     /// How category labels are drawn; ring uses `Fill`, other layouts use `Dot`, `Branch`, or `Box`.
     pub category_display: CategoryDisplay,
+    /// What each tip shows beside the tree.
+    pub value_display: ValueDisplay,
+    /// Maximum tip label width in pixels; `None` fits labels automatically and `Some(0.0)` hides them.
+    pub tip_label_width: Option<f64>,
+    /// Whether circular layouts reserve space for axis tick labels when gridlines are drawn.
+    pub reserve_axis_labels: bool,
+    /// Whether value bars omit their min-max whiskers.
+    pub hide_error_bars: bool,
 }
 
 impl TreeRenderOptions {
@@ -116,6 +165,65 @@ impl TreeRenderOptions {
             ..Self::default()
         }
     }
+
+    /// Whether tip labels are hidden, which is the case when their width is zero.
+    pub fn labels_hidden(&self) -> bool {
+        self.tip_label_width == Some(0.0)
+    }
+}
+
+/// Resolve `tip_label_width` in pixels; a value must be finite and not negative.
+pub fn resolve_tip_label_width(value: Option<f64>) -> Result<Option<f64>, String> {
+    match value {
+        None => Ok(None),
+        Some(width) if width.is_finite() && width >= 0.0 => Ok(Some(width)),
+        Some(width) => Err(format!("tip_label_width must be zero or more, got {width}")),
+    }
+}
+
+/// Average glyph width of tip text as a multiple of the font size.
+pub(super) const GLYPH_WIDTH_EM: f64 = 0.55;
+/// Fewest characters worth showing; shorter labels are omitted.
+const MIN_LABEL_CHARS: usize = 3;
+/// Share of the canvas extent that automatically fitted tip labels may use in rectangular layouts.
+pub(super) const AUTO_LABEL_SHARE: f64 = 0.5;
+/// Share of the radius that automatically fitted tip labels may use in circular layouts.
+pub(super) const POLAR_AUTO_LABEL_SHARE: f64 = 0.25;
+/// Pixels reserved beyond the widest tip label so labels clear the value band.
+pub(super) const LABEL_BAND_PAD_PX: f64 = 8.0;
+
+/// Label room in pixels: `tip_label_width` when set, otherwise `share` of `extent_px`.
+pub(super) fn label_cap_px(tip_label_width: Option<f64>, extent_px: f64, share: f64) -> f64 {
+    tip_label_width.unwrap_or(extent_px * share)
+}
+
+/// Estimated width in pixels of `text` at `font_px`.
+pub(super) fn label_width_px(text: &str, font_px: f64) -> f64 {
+    text.chars().count() as f64 * GLYPH_WIDTH_EM * font_px
+}
+
+/// Label band in pixels for a widest label of `widest_px`; zero when there are no labels.
+pub(super) fn label_band_px(widest_px: f64) -> f64 {
+    if widest_px > 0.0 {
+        widest_px + LABEL_BAND_PAD_PX
+    } else {
+        0.0
+    }
+}
+
+/// Cut `label` to fit `room_px` at `font_px`, ending in an ellipsis when shortened.
+///
+/// Returns `None` when fewer than `MIN_LABEL_CHARS` characters fit.
+pub(super) fn truncate_label(label: &str, room_px: f64, font_px: f64) -> Option<String> {
+    let fits = (room_px / (GLYPH_WIDTH_EM * font_px)).floor().max(0.0) as usize;
+    if fits < MIN_LABEL_CHARS {
+        return None;
+    }
+    if label.chars().count() <= fits {
+        return Some(label.to_string());
+    }
+    let kept: String = label.chars().take(fits - 1).collect();
+    Some(format!("{kept}…"))
 }
 
 /// Resolve the label font size in pixels from `font_size` or `font_scale`.
@@ -496,6 +604,68 @@ mod tests {
         let err = CategoryDisplay::resolve(Some("stripes"), false).unwrap_err();
 
         assert!(err.contains("stripes"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn tip_label_width_accepts_zero_and_positive_and_rejects_others() {
+        assert_eq!(resolve_tip_label_width(None), Ok(None));
+        assert_eq!(resolve_tip_label_width(Some(0.0)), Ok(Some(0.0)));
+        assert_eq!(resolve_tip_label_width(Some(120.0)), Ok(Some(120.0)));
+        assert!(resolve_tip_label_width(Some(-1.0)).is_err());
+        assert!(resolve_tip_label_width(Some(f64::NAN)).is_err());
+        assert!(resolve_tip_label_width(Some(f64::INFINITY)).is_err());
+    }
+
+    #[test]
+    fn label_cap_uses_explicit_width_or_share_of_extent() {
+        assert_eq!(label_cap_px(Some(90.0), 800.0, AUTO_LABEL_SHARE), 90.0);
+        assert_eq!(label_cap_px(None, 800.0, AUTO_LABEL_SHARE), 400.0);
+        assert_eq!(label_cap_px(None, 800.0, POLAR_AUTO_LABEL_SHARE), 200.0);
+    }
+
+    #[test]
+    fn label_band_is_zero_without_labels_and_pads_widest_label() {
+        assert_eq!(label_band_px(0.0), 0.0);
+        assert_eq!(label_band_px(100.0), 100.0 + LABEL_BAND_PAD_PX);
+    }
+
+    #[test]
+    fn label_width_scales_with_characters_and_font_size() {
+        let expected = 4.0 * GLYPH_WIDTH_EM * 10.0;
+        assert!((label_width_px("abcd", 10.0) - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn truncate_label_keeps_short_labels_and_ellipsises_long_ones() {
+        let font_px = 10.0;
+        let room_px = 8.5 * GLYPH_WIDTH_EM * font_px;
+        assert_eq!(
+            truncate_label("Homo", room_px, font_px),
+            Some("Homo".to_string())
+        );
+        assert_eq!(
+            truncate_label("Homo sapiens sapiens", room_px, font_px),
+            Some("Homo sa…".to_string())
+        );
+    }
+
+    #[test]
+    fn truncate_label_omits_labels_with_too_little_room() {
+        assert_eq!(truncate_label("Homo", 0.0, 10.0), None);
+        assert_eq!(
+            truncate_label("Homo", 2.0 * GLYPH_WIDTH_EM * 10.0, 10.0),
+            None
+        );
+    }
+
+    #[test]
+    fn options_with_zero_tip_label_width_hide_labels() {
+        let hidden = TreeRenderOptions {
+            tip_label_width: Some(0.0),
+            ..TreeRenderOptions::default()
+        };
+        assert!(hidden.labels_hidden());
+        assert!(!TreeRenderOptions::default().labels_hidden());
     }
 
     proptest! {

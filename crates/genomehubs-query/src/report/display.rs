@@ -185,7 +185,7 @@ pub struct MapOptions {
 pub struct TreeOptions {
     /// Tree layout style: `"rect"` (default), `"circ"` (circular), `"radial"`, or `"ring"` (sunburst, one ring per hop from the root; branch lengths ignored).
     pub tree_style: Option<String>,
-    /// Arc span in degrees for `"circ"` and `"ring"` layouts (default: `360.0`, range `(0, 360]`). Ignored for `"radial"`.
+    /// Arc span in degrees for `"circ"`, `"radial"`, and `"ring"` layouts (default: `360.0`, range `(0, 360]`).
     pub total_angle: Option<f64>,
     /// Angle in degrees of the first tip for `"circ"`, `"radial"`, and `"ring"` layouts, measured clockwise from 3 o'clock (default: `-90.0`, 12 o'clock).
     pub start_angle: Option<f64>,
@@ -199,6 +199,10 @@ pub struct TreeOptions {
     pub font_scale: Option<f64>,
     /// How the category axis is drawn: `"fill"` (ring arcs only, default for `"ring"`), `"dot"` (dot on each node, default elsewhere), `"branch"` (branch coloured by its node's category), or `"box"` (box around each clade sharing a category). `"fill"` is only valid for `"ring"`; the other modes are only valid for the other styles.
     pub category_display: Option<String>,
+    /// Value band beside the tips: `"bar"` (default, a bar per tip with error whiskers), `"arc"` (a wedge per tip with error whiskers; circular layouts only), `"ramp"` (a colour tile per tip on a light-to-dark scale with a legend), or `"none"` (no value band). Applies to `"rect"`, `"circ"`, `"radial"`, and `"ring"`; `"arc"` falls back to `"bar"` on `"rect"`.
+    pub value_display: Option<String>,
+    /// Maximum width of tip labels in pixels; longer labels are truncated with an ellipsis. `0` hides tip labels. Default: fitted to the layout, up to half the canvas for `"rect"` and a quarter of the radius for circular layouts.
+    pub tip_label_width: Option<f64>,
     /// Hide source colour bars on tree nodes.
     pub hide_source_colors: Option<bool>,
     /// Hide error bars on tree node summary boxes.
@@ -423,6 +427,15 @@ mod tests {
         assert_eq!(tree.font_size, Some(8.0));
         assert_eq!(tree.font_scale, None);
         assert_eq!(tree.label_orientation.as_deref(), Some("continuous"));
+    }
+
+    #[test]
+    fn tree_options_value_display_round_trip() {
+        let yaml = "tree:\n  value_display: ramp\n  tip_label_width: 0\n";
+        let spec: DisplaySpec = serde_yaml::from_str(yaml).unwrap();
+        let tree = spec.tree.as_ref().unwrap();
+        assert_eq!(tree.value_display.as_deref(), Some("ramp"));
+        assert_eq!(tree.tip_label_width, Some(0.0));
     }
 
     #[test]

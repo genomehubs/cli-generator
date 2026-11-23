@@ -148,6 +148,9 @@ pub struct AxisOpts {
     /// Custom labels for boundary buckets (new)
     #[serde(default)]
     pub labels: Option<Vec<String>>,
+    /// Interior gridlines across a numeric value axis (`None` means one midpoint gridline)
+    #[serde(default)]
+    pub gridlines: Option<usize>,
 }
 
 impl Default for AxisOpts {
@@ -163,6 +166,7 @@ impl Default for AxisOpts {
             interval: None,
             boundaries: None,
             labels: None,
+            gridlines: None,
         }
     }
 }
@@ -478,6 +482,8 @@ pub struct AxisInput {
     pub summary: Option<AxisSummary>,
     /// Explicit category values (categorical/rank axes).
     pub values: Option<Vec<AxisValueInput>>,
+    /// Interior gridlines across a numeric value axis (default: `1`, one midpoint gridline).
+    pub gridlines: Option<usize>,
 }
 
 impl AxisInput {
@@ -520,6 +526,7 @@ impl AxisInput {
                 interval: self.interval,
                 boundaries: None,
                 labels: None,
+                gridlines: self.gridlines,
             },
         }
     }

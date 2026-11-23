@@ -424,7 +424,7 @@ fn dot_mark() -> Value {
 }
 
 /// Add a data set named `data_name` and insert `mark` at `mark_index` in the spec.
-fn insert_layer(
+pub(super) fn insert_layer(
     spec: &mut Value,
     data_name: &str,
     values: Vec<Value>,
@@ -439,6 +439,20 @@ fn insert_layer(
     }
 }
 
+/// Append `entry` to the array at `key` in `spec`, creating the array when absent.
+pub(super) fn append_to(spec: &mut Value, key: &str, entry: Value) {
+    let Some(object) = spec.as_object_mut() else {
+        return;
+    };
+    if let Some(array) = object
+        .entry(key)
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+    {
+        array.push(entry);
+    }
+}
+
 /// Add an ordinal colour scale and a bottom legend for `entries`, titled `title`.
 ///
 /// Does nothing when there are no entries.
@@ -448,13 +462,21 @@ pub(super) fn add_category_legend(spec: &mut Value, entries: &[(String, String)]
     }
     let labels: Vec<&str> = entries.iter().map(|(label, _)| label.as_str()).collect();
     let colours: Vec<&str> = entries.iter().map(|(_, colour)| colour.as_str()).collect();
-    spec["scales"] = json!([{
-        "name": CATEGORY_SCALE,
-        "type": "ordinal",
-        "domain": labels,
-        "range": colours
-    }]);
-    spec["legends"] = json!([{"fill": CATEGORY_SCALE, "title": title, "orient": "bottom"}]);
+    append_to(
+        spec,
+        "scales",
+        json!({
+            "name": CATEGORY_SCALE,
+            "type": "ordinal",
+            "domain": labels,
+            "range": colours
+        }),
+    );
+    append_to(
+        spec,
+        "legends",
+        json!({"fill": CATEGORY_SCALE, "title": title, "orient": "bottom"}),
+    );
 }
 
 #[cfg(test)]

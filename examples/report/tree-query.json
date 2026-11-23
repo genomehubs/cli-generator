@@ -11,12 +11,14 @@
     "width": 900,
     "height": 900,
     "tree": {
-      "tree_style": "circ",
-      "category_display": "box",
+      "tree_style": "radial",
+      "category_display": "dot",
       "tip_alignment": "labels",
       "label_orientation": "continuous",
       "start_angle": 90,
-      "total_angle": 300
+      "total_angle": 300,
+      "value_display": "arc",
+      "hide_error_bars": true
     }
   }
 }

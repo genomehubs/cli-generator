@@ -12,8 +12,15 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 use serde_json::{json, Map, Value};
 
+use super::plot_spec::AxisMeta;
+use super::tree_bars::{
+    bar_thickness_px, polar_point, tree_bands, value_marks, BandShape, ValueBand,
+};
 use super::tree_category::node_colour;
-use super::tree_layout::{LabelOrientation, TipAlignment, TreeLayoutNode, TreeRenderOptions};
+use super::tree_layout::{
+    truncate_label, LabelOrientation, TipAlignment, TreeBands, TreeLayoutNode, TreeRenderOptions,
+    GLYPH_WIDTH_EM,
+};
 use super::tree_polar::{validate_angles, CENTRE_HOLE_PX};
 use super::tree_rect::{layout_nodes_from_tree_nodes, tip_label, topology, PADDING_PX};
 
@@ -27,10 +34,6 @@ const DEFAULT_RING_FONT_PX: f64 = 10.0;
 const RING_BORDER_PX: f64 = 0.5;
 /// Share of the arc length that a label's font height may fill.
 const RING_FONT_ARC_FILL: f64 = 0.8;
-/// Average glyph width as a multiple of the font size.
-const GLYPH_WIDTH_EM: f64 = 0.55;
-/// Fewest characters worth showing; shorter labels are omitted.
-const MIN_LABEL_CHARS: usize = 3;
 /// Pixel gap kept between a label and the sector edges along the radius.
 const RING_LABEL_PAD_PX: f64 = 2.0;
 /// Angle in radians kept free so a full-circle sector still has distinct end points.
@@ -49,6 +52,8 @@ pub struct RingArc {
     pub start_angle: f64,
     /// Angle of the last edge in radians, clockwise from the positive x axis.
     pub end_angle: f64,
+    /// Whether the taxon is a leaf, which sits on the outer edge.
+    pub is_leaf: bool,
 }
 
 /// Build a Vega v6 spec for a ring tree whose leaves span `total_angle` degrees.
@@ -56,8 +61,10 @@ pub struct RingArc {
 /// Angles are in degrees, measured clockwise from the positive x axis, and the
 /// leaves start at `start_angle`. The root is not drawn. `options.alignment` does
 /// not apply: every leaf already reaches the outer edge. Labels use
-/// `options.font_size` when set, otherwise the default ring size. Returns an error
+/// `options.font_size` when set, otherwise the default ring size. When `value_axis`
+/// is given, value bars or the colour ramp sit outside the leaves. Returns an error
 /// when an angle is invalid or the tree is invalid.
+#[allow(clippy::too_many_arguments)]
 pub fn ring_tree_vega(
     tree_nodes: &Map<String, Value>,
     width: u64,
@@ -65,15 +72,19 @@ pub fn ring_tree_vega(
     title: Option<&str>,
     total_angle: f64,
     start_angle: f64,
+    value_axis: Option<&AxisMeta>,
     options: TreeRenderOptions,
 ) -> Result<Value, String> {
     let (plot_width, plot_height) = (width as f64, height as f64);
+    let half = plot_width.min(plot_height) / 2.0;
+    let bands = tree_bands(0.0, half, &options, value_axis.is_some());
     let arcs = layout_ring(
         &layout_nodes_from_tree_nodes(tree_nodes),
         plot_width,
         plot_height,
         total_angle,
         start_angle,
+        bands,
     )?;
     let centre = (plot_width / 2.0, plot_height / 2.0);
     let paths: Vec<Value> = arcs
@@ -90,20 +101,53 @@ pub fn ring_tree_vega(
         centre,
         font_px,
         options.label_orientation,
+        options.tip_label_width,
     );
-    Ok(ring_vega_spec(paths, labels, width, height, title))
+    let mut spec = ring_vega_spec(paths, labels, width, height, title);
+    if let Some(axis) = value_axis {
+        let outer = ring_outer_radius(plot_width, plot_height, bands);
+        let leaves = ring_leaf_tips(&arcs, centre);
+        let band = ValueBand {
+            shape: BandShape::Radial {
+                centre,
+                start_radius: outer,
+                start_angle: start_angle.to_radians(),
+                sweep: total_angle.to_radians(),
+            },
+            band_px: bands.value_px,
+            thickness_px: bar_thickness_px(
+                outer * total_angle.to_radians() / leaves.len().max(1) as f64,
+            ),
+        };
+        value_marks(tree_nodes, &leaves, axis, band, &options).insert_into(&mut spec);
+    }
+    Ok(spec)
+}
+
+/// Tip position of every leaf sector: the midpoint of its arc on the outer edge.
+fn ring_leaf_tips(arcs: &[RingArc], centre: (f64, f64)) -> Vec<(&str, (f64, f64))> {
+    arcs.iter()
+        .filter(|arc| arc.is_leaf)
+        .map(|arc| {
+            let mid_angle = (arc.start_angle + arc.end_angle) / 2.0;
+            let tip = polar_point(centre, arc.outer_radius, mid_angle);
+            (arc.taxon_id.as_str(), tip)
+        })
+        .collect()
 }
 
 /// Lay out one annular sector per non-root taxon, in depth-first order.
 ///
-/// Leaves share `total_angle` degrees starting at `start_angle`. Returns an error
-/// when an angle is invalid or the tree is invalid.
+/// Leaves share `total_angle` degrees starting at `start_angle`. `bands` reserves the
+/// value band outside the leaves. Returns an error when an angle is invalid or the
+/// tree is invalid.
 fn layout_ring(
     nodes: &[TreeLayoutNode],
     width: f64,
     height: f64,
     total_angle: f64,
     start_angle: f64,
+    bands: TreeBands,
 ) -> Result<Vec<RingArc>, String> {
     validate_angles(total_angle, start_angle)?;
     if nodes.is_empty() {
@@ -113,7 +157,7 @@ fn layout_ring(
     let levels = hop_levels(&topo.order, &topo.parent_of);
     let spans = leaf_spans(&topo.order, &topo.children);
     let max_level = levels.values().copied().max().unwrap_or(0).max(1);
-    let outer = ring_outer_radius(width, height);
+    let outer = ring_outer_radius(width, height, bands);
     let hole = CENTRE_HOLE_PX.min(outer);
     let band = (outer - hole) / max_level as f64;
     let leaf_total = spans[topo.order[0]].1 as f64;
@@ -137,6 +181,7 @@ fn layout_ring(
                 },
                 start_angle: start + first as f64 * slot,
                 end_angle: start + end as f64 * slot,
+                is_leaf,
             }
         })
         .collect())
@@ -179,9 +224,9 @@ fn leaf_spans<'a>(
     spans
 }
 
-/// Radius of the outermost ring, leaving the plot padding free.
-fn ring_outer_radius(width: f64, height: f64) -> f64 {
-    (width.min(height) / 2.0 - PADDING_PX).max(0.0)
+/// Radius of the outermost ring, leaving the plot padding, value band, and axis labels free.
+fn ring_outer_radius(width: f64, height: f64, bands: TreeBands) -> f64 {
+    (width.min(height) / 2.0 - PADDING_PX - bands.value_px - bands.axis_px).max(0.0)
 }
 
 /// SVG path of one annular sector around `centre`, drawn clockwise from its start angle.
@@ -208,19 +253,29 @@ fn arc_path(arc: &RingArc, centre: (f64, f64)) -> String {
 }
 
 /// Label rows for every sector that can show its taxon name.
+///
+/// Leaf labels are capped at `leaf_cap_px` (the `tip_label_width`); `Some(0.0)` removes
+/// them. Internal node labels are not capped.
 fn ring_labels(
     tree_nodes: &Map<String, Value>,
     arcs: &[RingArc],
     centre: (f64, f64),
     font_px: f64,
     orientation: LabelOrientation,
+    leaf_cap_px: Option<f64>,
 ) -> Vec<Value> {
     arcs.iter()
         .flat_map(|arc| {
             let label = tip_label(tree_nodes, &arc.taxon_id);
-            sector_label_rows(&label, arc, centre, font_px, orientation)
+            let cap_px = if arc.is_leaf { leaf_cap_px } else { None };
+            sector_label_rows(&label, arc, centre, font_px, orientation, cap_px)
         })
         .collect()
+}
+
+/// Narrow `room_px` to `cap_px` when a cap is set.
+fn capped_room(room_px: f64, cap_px: Option<f64>) -> f64 {
+    cap_px.map_or(room_px, |cap| room_px.min(cap))
 }
 
 /// Mid radius, arc length at mid radius, and ring thickness of a sector, in pixels.
@@ -237,12 +292,13 @@ fn sector_label_rows(
     centre: (f64, f64),
     font_px: f64,
     orientation: LabelOrientation,
+    cap_px: Option<f64>,
 ) -> Vec<Value> {
     let (_, arc_px, radial_px) = sector_size(arc);
     if arc_px > radial_px {
-        curved_label_rows(label, arc, centre, font_px, orientation)
+        curved_label_rows(label, arc, centre, font_px, orientation, cap_px)
     } else {
-        radial_label_rows(label, arc, centre, font_px, orientation)
+        radial_label_rows(label, arc, centre, font_px, orientation, cap_px)
     }
 }
 
@@ -265,6 +321,7 @@ fn radial_label_rows(
     centre: (f64, f64),
     font_px: f64,
     orientation: LabelOrientation,
+    cap_px: Option<f64>,
 ) -> Vec<Value> {
     let (_, arc_px, radial_px) = sector_size(arc);
     if font_px > arc_px * RING_FONT_ARC_FILL {
@@ -273,8 +330,8 @@ fn radial_label_rows(
     let mid_angle = (arc.start_angle + arc.end_angle) / 2.0;
     let (rotation, align) = radial_orientation(mid_angle, orientation);
     let outer_gap = radial_outer_gap(align, font_px);
-    let Some(text) = truncate_label(label, radial_px - outer_gap - RING_LABEL_PAD_PX, font_px)
-    else {
+    let room_px = radial_px - outer_gap - RING_LABEL_PAD_PX;
+    let Some(text) = truncate_label(label, capped_room(room_px, cap_px), font_px) else {
         return Vec::new();
     };
     let radius = arc.outer_radius - outer_gap;
@@ -298,12 +355,14 @@ fn curved_label_rows(
     centre: (f64, f64),
     font_px: f64,
     orientation: LabelOrientation,
+    cap_px: Option<f64>,
 ) -> Vec<Value> {
     let (mid_radius, arc_px, radial_px) = sector_size(arc);
     if font_px > radial_px - 2.0 * RING_LABEL_PAD_PX {
         return Vec::new();
     }
-    let Some(text) = truncate_label(label, arc_px - 2.0 * RING_LABEL_PAD_PX, font_px) else {
+    let room_px = arc_px - 2.0 * RING_LABEL_PAD_PX;
+    let Some(text) = truncate_label(label, capped_room(room_px, cap_px), font_px) else {
         return Vec::new();
     };
     let mid_angle = (arc.start_angle + arc.end_angle) / 2.0;
@@ -352,21 +411,6 @@ fn reading_direction(mid_angle: f64, orientation: LabelOrientation) -> f64 {
         LabelOrientation::Flip if mid_angle.sin() <= 0.0 => 1.0,
         LabelOrientation::Flip => -1.0,
     }
-}
-
-/// Label cut to fit `room_px` at `font_px`, ending in an ellipsis when shortened.
-///
-/// Returns `None` when fewer than `MIN_LABEL_CHARS` characters fit.
-fn truncate_label(label: &str, room_px: f64, font_px: f64) -> Option<String> {
-    let fits = (room_px / (GLYPH_WIDTH_EM * font_px)).floor().max(0.0) as usize;
-    if fits < MIN_LABEL_CHARS {
-        return None;
-    }
-    if label.chars().count() <= fits {
-        return Some(label.to_string());
-    }
-    let kept: String = label.chars().take(fits - 1).collect();
-    Some(format!("{kept}…"))
 }
 
 /// Build the Vega v6 spec from sector paths and label rows in pixel coordinates.
@@ -446,7 +490,15 @@ mod tests {
     }
 
     fn layout(nodes: &[TreeLayoutNode], start_angle: f64) -> Vec<RingArc> {
-        layout_ring(nodes, WIDTH as f64, HEIGHT as f64, 360.0, start_angle).unwrap()
+        layout_ring(
+            nodes,
+            WIDTH as f64,
+            HEIGHT as f64,
+            360.0,
+            start_angle,
+            TreeBands::default(),
+        )
+        .unwrap()
     }
 
     fn by_id<'a>(arcs: &'a [RingArc], taxon_id: &str) -> &'a RingArc {
@@ -460,7 +512,7 @@ mod tests {
     #[test]
     fn root_is_not_drawn_and_rings_follow_hop_depth() {
         let arcs = layout(&nested(), 0.0);
-        let outer = ring_outer_radius(WIDTH as f64, HEIGHT as f64);
+        let outer = ring_outer_radius(WIDTH as f64, HEIGHT as f64, TreeBands::default());
         let hole = CENTRE_HOLE_PX;
         let band = (outer - hole) / 2.0;
 
@@ -502,7 +554,15 @@ mod tests {
 
     #[test]
     fn non_finite_start_angle_is_rejected() {
-        let err = layout_ring(&nested(), WIDTH as f64, HEIGHT as f64, 360.0, f64::NAN).unwrap_err();
+        let err = layout_ring(
+            &nested(),
+            WIDTH as f64,
+            HEIGHT as f64,
+            360.0,
+            f64::NAN,
+            TreeBands::default(),
+        )
+        .unwrap_err();
 
         assert!(err.contains("start_angle"), "unexpected error: {err}");
     }
@@ -515,6 +575,7 @@ mod tests {
             outer_radius: 100.0,
             start_angle: 0.0,
             end_angle: 2.0 * PI,
+            is_leaf: false,
         };
 
         let path = arc_path(&arc, (400.0, 300.0));
@@ -530,6 +591,7 @@ mod tests {
             outer_radius: outer,
             start_angle: start,
             end_angle: end,
+            is_leaf: false,
         }
     }
 
@@ -545,7 +607,15 @@ mod tests {
 
     #[test]
     fn total_angle_sets_the_sweep_of_the_leaves() {
-        let arcs = layout_ring(&nested(), WIDTH as f64, HEIGHT as f64, 180.0, 0.0).unwrap();
+        let arcs = layout_ring(
+            &nested(),
+            WIDTH as f64,
+            HEIGHT as f64,
+            180.0,
+            0.0,
+            TreeBands::default(),
+        )
+        .unwrap();
 
         assert_close(by_id(&arcs, "b").end_angle, PI);
         assert_close(by_id(&arcs, "a").end_angle, 2.0 * PI / 3.0);
@@ -553,7 +623,15 @@ mod tests {
 
     #[test]
     fn non_positive_total_angle_is_rejected() {
-        assert!(layout_ring(&nested(), WIDTH as f64, HEIGHT as f64, 0.0, 0.0).is_err());
+        assert!(layout_ring(
+            &nested(),
+            WIDTH as f64,
+            HEIGHT as f64,
+            0.0,
+            0.0,
+            TreeBands::default()
+        )
+        .is_err());
     }
 
     #[test]
@@ -603,6 +681,7 @@ mod tests {
             (0.0, 0.0),
             10.0,
             LabelOrientation::Continuous,
+            None,
         );
 
         assert_eq!(rows.len(), 1);
@@ -616,7 +695,14 @@ mod tests {
     #[test]
     fn radial_label_on_left_half_keeps_only_the_pad() {
         let arc = sector(0.0, 100.0, PI - 0.25, PI + 0.25);
-        let rows = radial_label_rows("Chordata", &arc, (0.0, 0.0), 10.0, LabelOrientation::Flip);
+        let rows = radial_label_rows(
+            "Chordata",
+            &arc,
+            (0.0, 0.0),
+            10.0,
+            LabelOrientation::Flip,
+            None,
+        );
 
         assert_eq!(rows[0]["align"], "left");
         assert_close(rows[0]["x"].as_f64().unwrap(), -(100.0 - RING_LABEL_PAD_PX));
@@ -626,10 +712,15 @@ mod tests {
     fn narrow_sector_omits_radial_label_when_font_exceeds_arc() {
         let arc = sector(0.0, 100.0, 0.0, 0.01);
 
-        assert!(
-            radial_label_rows("Chordata", &arc, (0.0, 0.0), 10.0, LabelOrientation::Flip)
-                .is_empty()
-        );
+        assert!(radial_label_rows(
+            "Chordata",
+            &arc,
+            (0.0, 0.0),
+            10.0,
+            LabelOrientation::Flip,
+            None
+        )
+        .is_empty());
     }
 
     #[test]
@@ -637,7 +728,7 @@ mod tests {
         let arc = sector(100.0, 110.0, 0.0, 1.0);
         let centre = (400.0, 300.0);
 
-        let rows = sector_label_rows("Chordata", &arc, centre, 4.0, LabelOrientation::Flip);
+        let rows = sector_label_rows("Chordata", &arc, centre, 4.0, LabelOrientation::Flip, None);
 
         let text: String = rows
             .iter()
@@ -669,6 +760,7 @@ mod tests {
             None,
             360.0,
             -90.0,
+            None,
             options,
         )
         .unwrap();
@@ -689,6 +781,7 @@ mod tests {
             None,
             360.0,
             -90.0,
+            None,
             TreeRenderOptions::default(),
         )
         .unwrap();
@@ -710,6 +803,7 @@ mod tests {
             None,
             360.0,
             -90.0,
+            None,
             TreeRenderOptions::default(),
         )
         .unwrap();
@@ -738,6 +832,7 @@ mod tests {
             Some("Ring"),
             360.0,
             -90.0,
+            None,
             TreeRenderOptions::default(),
         )
         .unwrap();
@@ -760,12 +855,54 @@ mod tests {
             None,
             360.0,
             0.0,
+            None,
             TreeRenderOptions::default(),
         )
         .unwrap();
 
         assert!(spec["data"][0]["values"].as_array().unwrap().is_empty());
         assert!(spec["data"][1]["values"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn leaf_tips_sit_on_the_outer_edge_at_mid_angle() {
+        let arcs = layout(&nested(), 0.0);
+        let outer = ring_outer_radius(WIDTH as f64, HEIGHT as f64, TreeBands::default());
+
+        let tips = ring_leaf_tips(&arcs, (0.0, 0.0));
+
+        assert_eq!(tips.len(), 3);
+        for &(_, (x, y)) in &tips {
+            assert_close(x.hypot(y), outer);
+        }
+    }
+
+    #[test]
+    fn zero_tip_label_width_removes_leaf_labels() {
+        let tree = labelled_tree();
+        let map = tree.as_object().unwrap();
+        let hidden_options = TreeRenderOptions {
+            tip_label_width: Some(0.0),
+            ..TreeRenderOptions::default()
+        };
+
+        let shown = ring_tree_vega(
+            map,
+            WIDTH,
+            HEIGHT,
+            None,
+            360.0,
+            -90.0,
+            None,
+            TreeRenderOptions::default(),
+        )
+        .unwrap();
+        let hidden =
+            ring_tree_vega(map, WIDTH, HEIGHT, None, 360.0, -90.0, None, hidden_options).unwrap();
+
+        let shown_labels = shown["data"][1]["values"].as_array().unwrap().len();
+        let hidden_labels = hidden["data"][1]["values"].as_array().unwrap().len();
+        assert!(hidden_labels < shown_labels);
     }
 
     proptest! {
@@ -775,7 +912,7 @@ mod tests {
             nodes.extend((0..leaf_count).map(|i| node(&format!("leaf{i:03}"), Some("root"))));
 
             let arcs = layout(&nodes, 0.0);
-            let outer = ring_outer_radius(WIDTH as f64, HEIGHT as f64);
+            let outer = ring_outer_radius(WIDTH as f64, HEIGHT as f64, TreeBands::default());
 
             prop_assert!(arcs.iter().all(|arc| arc.inner_radius >= -1e-9
                 && arc.inner_radius <= arc.outer_radius + 1e-9

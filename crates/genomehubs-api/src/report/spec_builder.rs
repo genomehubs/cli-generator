@@ -614,8 +614,8 @@ pub fn build_plot_spec(
             }
         }
         PlotReportType::Arc => {}
-        PlotReportType::Tree
-        | PlotReportType::Map
+        PlotReportType::Tree => y = tree_value_axis(report_data),
+        PlotReportType::Map
         | PlotReportType::Oxford
         | PlotReportType::Ribbon
         | PlotReportType::Painting => {
@@ -732,4 +732,51 @@ pub fn build_plot_spec(
     };
 
     Ok(plot_spec)
+}
+
+/// Value axis of a tree report, taken from the `valueAxis` attached by the report pipeline.
+///
+/// Returns `None` when `valueAxis` is absent or does not deserialise to an `AxisMeta`.
+fn tree_value_axis(report_data: &Value) -> Option<AxisMeta> {
+    report_data
+        .get("valueAxis")
+        .and_then(|axis| serde_json::from_value(axis.clone()).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn value_axis_json() -> Value {
+        serde_json::to_value(make_axis_meta(
+            "genome_size",
+            Some("log10"),
+            None,
+            Some("long"),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn tree_report_takes_its_y_axis_from_value_axis() {
+        let report_data = json!({"valueAxis": value_axis_json()});
+
+        let plot = build_plot_spec("tree", &report_data, None).unwrap();
+
+        let y = plot.y.expect("tree report should carry a y axis");
+        assert_eq!(y.field, "genome_size");
+        assert_eq!(y.scale, "log10");
+    }
+
+    #[test]
+    fn tree_report_without_value_axis_has_no_y_axis() {
+        let plot = build_plot_spec("tree", &json!({}), None).unwrap();
+
+        assert!(plot.y.is_none());
+    }
+
+    #[test]
+    fn tree_value_axis_ignores_malformed_value_axis() {
+        assert!(tree_value_axis(&json!({"valueAxis": "not an axis"})).is_none());
+    }
 }
