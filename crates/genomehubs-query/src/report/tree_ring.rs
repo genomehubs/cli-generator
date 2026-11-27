@@ -14,15 +14,17 @@ use serde_json::{json, Map, Value};
 
 use super::plot_spec::AxisMeta;
 use super::tree_bars::{
-    bar_thickness_px, polar_point, tree_bands, value_marks, BandShape, ValueBand,
+    bar_thickness_px, category_bar_colour, polar_point, tree_bands, value_marks, BandShape,
+    ValueBand,
 };
 use super::tree_category::node_colour;
 use super::tree_layout::{
-    truncate_label, LabelOrientation, TipAlignment, TreeBands, TreeLayoutNode, TreeRenderOptions,
-    GLYPH_WIDTH_EM,
+    check_band_budget, truncate_label, BandKind, LabelOrientation, TipAlignment, TreeBands,
+    TreeLayoutNode, TreeRenderOptions, GLYPH_WIDTH_EM,
 };
 use super::tree_polar::{validate_angles, CENTRE_HOLE_PX};
 use super::tree_rect::{layout_nodes_from_tree_nodes, tip_label, topology, PADDING_PX};
+use super::tree_track::{add_tracks, legacy_value_axis, track_widths, TrackInputs, TreeTrack};
 
 /// Fill colour of every annular sector.
 const RING_FILL: &str = "#9b9ca1";
@@ -61,9 +63,10 @@ pub struct RingArc {
 /// Angles are in degrees, measured clockwise from the positive x axis, and the
 /// leaves start at `start_angle`. The root is not drawn. `options.alignment` does
 /// not apply: every leaf already reaches the outer edge. Labels use
-/// `options.font_size` when set, otherwise the default ring size. When `value_axis`
-/// is given, value bars or the colour ramp sit outside the leaves. Returns an error
-/// when an angle is invalid or the tree is invalid.
+/// `options.font_size` when set, otherwise the default ring size. Each track in `tracks`
+/// gets its own band beside the leaves, in list order. When `value_axis` is given, value
+/// bars or the colour ramp sit outside the leaves. Returns an error when an angle is
+/// invalid or the tree is invalid.
 #[allow(clippy::too_many_arguments)]
 pub fn ring_tree_vega(
     tree_nodes: &Map<String, Value>,
@@ -73,18 +76,27 @@ pub fn ring_tree_vega(
     total_angle: f64,
     start_angle: f64,
     value_axis: Option<&AxisMeta>,
+    tracks: &[TreeTrack],
     options: TreeRenderOptions,
 ) -> Result<Value, String> {
     let (plot_width, plot_height) = (width as f64, height as f64);
     let half = plot_width.min(plot_height) / 2.0;
-    let bands = tree_bands(0.0, half, &options, value_axis.is_some());
+    let legacy_axis = legacy_value_axis(value_axis, tracks);
+    let bands = tree_bands(
+        0.0,
+        half,
+        &options,
+        legacy_axis.is_some(),
+        &track_widths(tracks, half),
+    );
+    check_band_budget(&bands, half - PADDING_PX)?;
     let arcs = layout_ring(
         &layout_nodes_from_tree_nodes(tree_nodes),
         plot_width,
         plot_height,
         total_angle,
         start_angle,
-        bands,
+        bands.clone(),
     )?;
     let centre = (plot_width / 2.0, plot_height / 2.0);
     let paths: Vec<Value> = arcs
@@ -104,24 +116,101 @@ pub fn ring_tree_vega(
         options.tip_label_width,
     );
     let mut spec = ring_vega_spec(paths, labels, width, height, title);
-    if let Some(axis) = value_axis {
-        let outer = ring_outer_radius(plot_width, plot_height, bands);
-        let leaves = ring_leaf_tips(&arcs, centre);
-        let band = ValueBand {
-            shape: BandShape::Radial {
+    let outer = ring_outer_radius(plot_width, plot_height, bands.clone());
+    let leaves = ring_leaf_tips(&arcs, centre);
+    let arc_px = outer * total_angle.to_radians() / leaves.len().max(1) as f64;
+    let thickness_px = bar_thickness_px(arc_px, options.bar_gap_px);
+    let inputs = TrackInputs {
+        tree_nodes,
+        tips: &leaves,
+        options: &options,
+    };
+    add_tracks(
+        &mut spec,
+        &inputs,
+        tracks,
+        &bands.spans(BandKind::Track),
+        |offset, px, gap| {
+            ring_band(
                 centre,
-                start_radius: outer,
-                start_angle: start_angle.to_radians(),
-                sweep: total_angle.to_radians(),
-            },
-            band_px: bands.value_px,
-            thickness_px: bar_thickness_px(
-                outer * total_angle.to_radians() / leaves.len().max(1) as f64,
-            ),
-        };
-        value_marks(tree_nodes, &leaves, axis, band, &options).insert_into(&mut spec);
+                outer,
+                outer + offset,
+                px,
+                (start_angle, total_angle),
+                bar_thickness_px(arc_px, gap),
+            )
+        },
+    );
+    if let Some(axis) = legacy_axis {
+        let band = ring_band(
+            centre,
+            outer,
+            outer + bands.offset_px(BandKind::Value),
+            bands.px(BandKind::Value),
+            (start_angle, total_angle),
+            thickness_px,
+        );
+        value_marks(
+            tree_nodes,
+            &leaves,
+            axis,
+            band,
+            &options,
+            category_bar_colour(tree_nodes),
+        )
+        .insert_into(&mut spec, "");
     }
     Ok(spec)
+}
+
+/// Arc length in pixels of a ring's sweep of `total_angle` degrees, through the middle of the
+/// track at `track_index`.
+///
+/// Images on a track are drawn at its middle radius, so the PhyloPic planner counts slots on
+/// that arc. Sizes the ring the same way [`ring_tree_vega`] does, so planning needs no layout
+/// to be built. The start angle does not change the arc length, so it is not an input. Errors
+/// when the bands do not fit, as drawing would.
+pub(super) fn ring_track_arc_px(
+    plot: (f64, f64),
+    total_angle: f64,
+    value_axis: Option<&AxisMeta>,
+    options: &TreeRenderOptions,
+    tracks: &[TreeTrack],
+    track_index: usize,
+) -> Result<f64, String> {
+    let half = plot.0.min(plot.1) / 2.0;
+    let value_drawn = legacy_value_axis(value_axis, tracks).is_some();
+    let bands = tree_bands(0.0, half, options, value_drawn, &track_widths(tracks, half));
+    check_band_budget(&bands, half - PADDING_PX)?;
+    let outer = ring_outer_radius(plot.0, plot.1, bands.clone());
+    Ok(bands.track_centre_radius(outer, track_index) * total_angle.to_radians())
+}
+
+/// Band geometry on the ring starting at `start_radius` and spanning `band_px`.
+///
+/// `angles` is `(start_angle, total_angle)` in degrees. Thickness is given by the caller
+/// so it follows the leaf arc, as for value bars. `leaf_radius` is the outer edge where the
+/// leaves sit, where the thickness is measured as an arc.
+fn ring_band(
+    centre: (f64, f64),
+    leaf_radius: f64,
+    start_radius: f64,
+    band_px: f64,
+    angles: (f64, f64),
+    thickness_px: f64,
+) -> ValueBand {
+    let (start_angle, total_angle) = angles;
+    ValueBand {
+        shape: BandShape::Radial {
+            centre,
+            start_radius,
+            leaf_radius,
+            start_angle: start_angle.to_radians(),
+            sweep: total_angle.to_radians(),
+        },
+        band_px,
+        thickness_px,
+    }
 }
 
 /// Tip position of every leaf sector: the midpoint of its arc on the outer edge.
@@ -200,6 +289,11 @@ fn hop_levels<'a>(
     levels
 }
 
+/// Radius of the outermost ring, leaving the plot padding, track, value band, and axis labels free.
+fn ring_outer_radius(width: f64, height: f64, bands: TreeBands) -> f64 {
+    (width.min(height) / 2.0 - PADDING_PX - bands.total_px()).max(0.0)
+}
+
 /// Half-open range of leaf slots `[first, end)` covered by each taxon.
 ///
 /// Leaves are numbered in depth-first order, so each taxon's leaves are contiguous.
@@ -222,11 +316,6 @@ fn leaf_spans<'a>(
         }
     }
     spans
-}
-
-/// Radius of the outermost ring, leaving the plot padding, value band, and axis labels free.
-fn ring_outer_radius(width: f64, height: f64, bands: TreeBands) -> f64 {
-    (width.min(height) / 2.0 - PADDING_PX - bands.value_px - bands.axis_px).max(0.0)
 }
 
 /// SVG path of one annular sector around `centre`, drawn clockwise from its start angle.
@@ -465,6 +554,7 @@ fn ring_vega_spec(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::tree_phylopic::{CreditMode, PhylopicTrack};
     use proptest::prelude::*;
 
     const WIDTH: u64 = 800;
@@ -507,6 +597,27 @@ mod tests {
 
     fn assert_close(actual: f64, expected: f64) {
         assert!((actual - expected).abs() < 1e-9, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn track_arc_px_is_the_full_sweep_through_the_track_middle() {
+        let plot = (WIDTH as f64, HEIGHT as f64);
+        let options = TreeRenderOptions::default();
+        let half = plot.0.min(plot.1) / 2.0;
+        let tracks = [TreeTrack::Phylopic(PhylopicTrack {
+            rank: "genus".to_string(),
+            size_px: 30.0,
+            credits: CreditMode::Footer,
+            rotate: false,
+            scale_on_rotate: true,
+        })];
+        let bands = tree_bands(0.0, half, &options, false, &track_widths(&tracks, half));
+        let outer = ring_outer_radius(plot.0, plot.1, bands.clone());
+        let centre = bands.track_centre_radius(outer, 0);
+        let full = ring_track_arc_px(plot, 360.0, None, &options, &tracks, 0).unwrap();
+        let half_sweep = ring_track_arc_px(plot, 180.0, None, &options, &tracks, 0).unwrap();
+        assert_close(full, centre * std::f64::consts::TAU);
+        assert_close(half_sweep, full / 2.0);
     }
 
     #[test]
@@ -761,6 +872,7 @@ mod tests {
             360.0,
             -90.0,
             None,
+            &[],
             options,
         )
         .unwrap();
@@ -782,6 +894,7 @@ mod tests {
             360.0,
             -90.0,
             None,
+            &[],
             TreeRenderOptions::default(),
         )
         .unwrap();
@@ -804,6 +917,7 @@ mod tests {
             360.0,
             -90.0,
             None,
+            &[],
             TreeRenderOptions::default(),
         )
         .unwrap();
@@ -833,6 +947,7 @@ mod tests {
             360.0,
             -90.0,
             None,
+            &[],
             TreeRenderOptions::default(),
         )
         .unwrap();
@@ -856,6 +971,7 @@ mod tests {
             360.0,
             0.0,
             None,
+            &[],
             TreeRenderOptions::default(),
         )
         .unwrap();
@@ -894,11 +1010,22 @@ mod tests {
             360.0,
             -90.0,
             None,
+            &[],
             TreeRenderOptions::default(),
         )
         .unwrap();
-        let hidden =
-            ring_tree_vega(map, WIDTH, HEIGHT, None, 360.0, -90.0, None, hidden_options).unwrap();
+        let hidden = ring_tree_vega(
+            map,
+            WIDTH,
+            HEIGHT,
+            None,
+            360.0,
+            -90.0,
+            None,
+            &[],
+            hidden_options,
+        )
+        .unwrap();
 
         let shown_labels = shown["data"][1]["values"].as_array().unwrap().len();
         let hidden_labels = hidden["data"][1]["values"].as_array().unwrap().len();

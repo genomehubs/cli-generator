@@ -1,90 +1,42 @@
-//! Shared filter-expression parser for nested-attributes ES queries.
+//! Shared filter-expression compiler for nested-attributes ES queries.
 //!
-//! Compiles compact query-string fragments such as
-//! `genome_size>3e9 AND assembly_level=Chromosome` into the nested `attributes[]`
-//! ES clause structure used by both the tree `status_filter` and the arc report
-//! `x`/`y`/`z` params.
+//! Compiles one attribute condition, written in the syntax of
+//! [`genomehubs_query::query::parse_attribute_expression`], into the nested `attributes[]`
+//! ES clause used by the tree `status_filter`, arc `x`/`y`/`z`, ring, reference and context
+//! filters, and count bands. Named-query filters use the same parser.
 //!
 //! # Grammar
 //!
 //! ```text
-//! expr        := term (AND term)*
-//! term        := agg_term | simple_term
-//! agg_term    := AGG_FN '(' field ')' OP value
-//! simple_term := field OP value | field '=' value
-//! AGG_FN      := min | max | mean | median
-//! OP          := >= | <= | > | <
+//! name=value[,value...]     any listed value (OR)
+//! name=!value[,!value...]   excludes every listed value
+//! name!=value[,value...]    same exclusion as name=!value
+//! name=null                 no value for name; OR-ed with any other listed values
+//! name=!null                a value exists
+//! name>value                comparison (>, >=, <, <=)
+//! name                      existence check
 //! ```
 //!
-//! `AND` is case-insensitive. `OR` and parentheses are deferred.
+//! Numeric comparisons apply to the value field declared in the metadata cache. Keyword
+//! comparisons select enum values by their position in `constraint.enum` (best-first), as
+//! the legacy v2 API does.
 
 use std::sync::Arc;
 
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
-use crate::es_metadata::MetadataCache;
-use crate::report::field::get_attribute_value_field;
+use genomehubs_query::query::attributes::{Attribute, AttributeOperator, AttributeValue};
+use genomehubs_query::query::{parse_attribute_expression, AttributeExpression};
+use genomehubs_query::query_builder::{build_search_body, SearchBodyInput};
 
-/// Shared metadata cache used to resolve each attribute's declared value field.
+use crate::es_metadata::MetadataCache;
+use crate::report::field::{get_attribute_enum, get_attribute_value_field};
+
+/// Shared metadata cache used to resolve each attribute's value field and enum.
 pub type CacheRef = Option<Arc<RwLock<MetadataCache>>>;
 
-// ─── Public types ────────────────────────────────────────────────────────────
-
-/// A single parsed filter term.
-#[derive(Debug, Clone, PartialEq)]
-pub enum FilterTerm {
-    /// `field OP value` — matched against the `*_value` sub-field declared for
-    /// the attribute in the metadata cache.
-    NumericRange {
-        field: String,
-        op: &'static str,
-        value: f64,
-    },
-    /// `agg(field) OP value` — matched against the named summary sub-field
-    /// (`min`, `max`, `median`, or `mean`).
-    AggRange {
-        field: String,
-        agg: String,
-        op: &'static str,
-        value: f64,
-    },
-    /// `field=value` — matched against `keyword_value`.
-    KeywordMatch { field: String, value: String },
-    /// `field` — bare field name, matches any document that has this attribute.
-    /// Mirrors V2's implicit `excludeMissing` behaviour when `x` is a bare field.
-    Exists { field: String },
-}
-
 // ─── Public API ──────────────────────────────────────────────────────────────
-
-/// Parse a filter expression string into an ordered list of [`FilterTerm`]s.
-///
-/// Terms are separated by `AND` (case-insensitive). Returns an error string
-/// when an individual term cannot be parsed.
-pub fn parse_filter_string(expr: &str) -> Result<Vec<FilterTerm>, String> {
-    let terms: Vec<&str> = split_and_terms(expr);
-    terms.iter().map(|t| parse_single_term(t.trim())).collect()
-}
-
-/// Compile a slice of [`FilterTerm`]s into an ES nested-attributes boolean clause.
-///
-/// Each term becomes a `nested` query over `attributes[]`. Multiple terms are
-/// wrapped in `bool.must`. An empty slice returns `{"match_all": {}}`.
-pub fn build_nested_attribute_query(
-    terms: &[FilterTerm],
-    cache: &CacheRef,
-) -> Result<Value, String> {
-    let nested_clauses: Vec<Value> = terms
-        .iter()
-        .map(|term| term_to_nested_query(term, cache))
-        .collect::<Result<_, _>>()?;
-    Ok(match nested_clauses.len() {
-        0 => json!({ "match_all": {} }),
-        1 => nested_clauses.into_iter().next().unwrap(),
-        _ => json!({ "bool": { "must": nested_clauses } }),
-    })
-}
 
 /// Parse, compile, and AND with `base_query` in one step.
 ///
@@ -99,8 +51,8 @@ pub fn filter_expr_to_es_query(
     if trimmed.is_empty() {
         return Ok(base_query.clone());
     }
-    let terms = parse_filter_string(trimmed)?;
-    let filter_clause = build_nested_attribute_query(&terms, cache)?;
+    let expression = parse_attribute_expression(trimmed)?;
+    let filter_clause = attribute_condition_to_es_query(&expression, cache)?;
     Ok(json!({
         "bool": {
             "must": [ base_query.clone(), filter_clause ]
@@ -108,159 +60,191 @@ pub fn filter_expr_to_es_query(
     }))
 }
 
-// ─── Private helpers ─────────────────────────────────────────────────────────
-
-/// Split `expr` on case-insensitive literal ` AND ` boundaries.
-fn split_and_terms(expr: &str) -> Vec<&str> {
-    let bytes = expr.as_bytes();
-    let mut splits: Vec<usize> = Vec::new();
-    let mut i = 0usize;
-    while i + 5 <= bytes.len() {
-        let matches = bytes[i..i + 5]
-            .iter()
-            .zip(b" AND ")
-            .all(|(a, b)| a.to_ascii_uppercase() == *b);
-        if matches {
-            splits.push(i);
-            i += 5;
-        } else {
-            i += 1;
+/// Compile one parsed attribute expression into an ES clause.
+///
+/// `null` is OR-ed with the value conditions, so `chromosome,null` matches chromosome entries
+/// and taxa with no value. A lone `null` matches only taxa with no value.
+pub fn attribute_condition_to_es_query(
+    expression: &AttributeExpression,
+    cache: &CacheRef,
+) -> Result<Value, String> {
+    let name = expression.name.as_str();
+    match (expression.conditions.is_empty(), expression.include_missing) {
+        (true, true) => {
+            get_attribute_value_field(name, cache)?;
+            missing_clause(name)
+        }
+        (true, false) => Err("attribute condition is empty".to_string()),
+        (false, false) => condition_clause(expression, cache),
+        (false, true) => {
+            let value_clause = condition_clause(expression, cache)?;
+            Ok(json!({
+                "bool": {
+                    "should": [ value_clause, missing_clause(name)? ],
+                    "minimum_should_match": 1
+                }
+            }))
         }
     }
-
-    if splits.is_empty() {
-        return vec![expr];
-    }
-
-    let mut result = Vec::with_capacity(splits.len() + 1);
-    let mut prev = 0usize;
-    for &pos in &splits {
-        result.push(&expr[prev..pos]);
-        prev = pos + 5;
-    }
-    result.push(&expr[prev..]);
-    result
 }
 
-/// Try to parse a numeric value, accepting scientific notation such as `3e9`.
-fn parse_value(s: &str) -> Option<f64> {
-    s.trim().parse::<f64>().ok()
+/// Compile the value conditions of an expression, without the `null` branch.
+fn condition_clause(expression: &AttributeExpression, cache: &CacheRef) -> Result<Value, String> {
+    let field = expression.name.as_str();
+    let value_field = get_attribute_value_field(field, cache)?;
+    let is_keyword = value_field.starts_with("attributes.keyword_value");
+    if let Some(comparison) = expression
+        .conditions
+        .iter()
+        .find(|attribute| range_operator(&attribute.operator).is_some())
+    {
+        return if is_keyword {
+            keyword_comparison_clause(comparison, cache)
+        } else {
+            numeric_comparison_clause(comparison, cache)
+        };
+    }
+    let is_existence_only = expression
+        .conditions
+        .iter()
+        .all(|attribute| attribute.operator == Some(AttributeOperator::Exists));
+    if !is_keyword && !is_existence_only {
+        return Err(format!(
+            "numeric attribute '{field}' takes a comparison (>, >=, <, <=) or a bare existence check"
+        ));
+    }
+    main_query_attribute_clause(&expression.conditions)
 }
 
-/// Convert a `>=` / `<=` / `>` / `<` operator string to its ES equivalent.
-fn op_to_es(op: &str) -> Option<&'static str> {
-    match op {
-        ">=" => Some("gte"),
-        "<=" => Some("lte"),
-        ">" => Some("gt"),
-        "<" => Some("lt"),
+/// Map a comparison operator to its ES range key, or `None` for any other operator.
+fn range_operator(operator: &Option<AttributeOperator>) -> Option<&'static str> {
+    match operator {
+        Some(AttributeOperator::Gt) => Some("gt"),
+        Some(AttributeOperator::Ge) => Some("gte"),
+        Some(AttributeOperator::Lt) => Some("lt"),
+        Some(AttributeOperator::Le) => Some("lte"),
         _ => None,
     }
 }
 
-/// Parse a single term token.
-fn parse_single_term(term: &str) -> Result<FilterTerm, String> {
-    // Try agg_term first: `agg_fn(field) op value`
-    if let Some(result) = try_parse_agg_term(term) {
-        return result;
-    }
-    // Then: `field op value` or `field=value`
-    parse_simple_term(term)
+/// Compile a numeric comparison against the value field declared in the metadata cache.
+fn numeric_comparison_clause(attribute: &Attribute, cache: &CacheRef) -> Result<Value, String> {
+    let field = attribute.name.as_str();
+    let range = range_operator(&attribute.operator)
+        .ok_or_else(|| format!("'{field}' is not a comparison"))?;
+    let raw = single_value(attribute)?;
+    let value =
+        parse_value(raw).ok_or_else(|| format!("invalid numeric value '{raw}' for '{field}'"))?;
+    let value_field = get_attribute_value_field(field, cache)?;
+    Ok(nested_attr_query(
+        field,
+        make_range(&value_field, range, value),
+    ))
 }
 
-/// Attempt to parse `agg_fn(field) OP value`.
+/// Compile a keyword comparison as the enum values on the requested side of the named value.
 ///
-/// Returns `None` when the term does not start with a known agg prefix.
-fn try_parse_agg_term(term: &str) -> Option<Result<FilterTerm, String>> {
-    let agg_fns = ["min", "max", "mean", "median"];
-    let term_lc = term.to_lowercase();
-
-    let agg = agg_fns.iter().find(|&&a| term_lc.starts_with(a))?;
-    let after_agg = &term[agg.len()..].trim_start();
-    if !after_agg.starts_with('(') {
-        return None;
-    }
-    let close = after_agg.find(')')?;
-    let field = after_agg[1..close].trim().to_string();
-    if field.is_empty() {
-        return Some(Err(format!("empty field name in agg term: {term}")));
-    }
-
-    let rest = after_agg[close + 1..].trim();
-    let (op_str, val_str) = split_op(rest)?;
-    let es_op = match op_to_es(op_str) {
-        Some(o) => o,
-        None => return Some(Err(format!("unknown operator '{op_str}' in: {term}"))),
+/// The enum is best-first: `>` selects values before the named one and `<` selects values
+/// after it, as in the legacy v2 API. An empty selection matches nothing.
+fn keyword_comparison_clause(attribute: &Attribute, cache: &CacheRef) -> Result<Value, String> {
+    let field = attribute.name.as_str();
+    let raw = single_value(attribute)?;
+    let range = range_operator(&attribute.operator)
+        .ok_or_else(|| format!("'{field}' is not a comparison"))?;
+    let values = get_attribute_enum(field, cache)?.ok_or_else(|| {
+        format!("keyword attribute '{field}' declares no enum, so its values cannot be ordered; use = or !=")
+    })?;
+    let position = values
+        .iter()
+        .position(|value| value.eq_ignore_ascii_case(raw))
+        .ok_or_else(|| {
+            format!(
+                "'{raw}' is not a value of '{field}'; expected one of: {}",
+                values.join(", ")
+            )
+        })?;
+    let selected: &[String] = match range {
+        "gt" => &values[..position],
+        "gte" => &values[..=position],
+        "lt" => &values[position + 1..],
+        _ => &values[position..],
     };
-    let value = match parse_value(val_str) {
-        Some(v) => v,
-        None => return Some(Err(format!("invalid numeric value '{val_str}' in: {term}"))),
-    };
+    if selected.is_empty() {
+        return Ok(json!({ "match_none": {} }));
+    }
+    main_query_attribute_clause(&[Attribute {
+        name: field.to_string(),
+        operator: Some(AttributeOperator::Eq),
+        value: Some(selection_value(selected)),
+        modifier: Vec::new(),
+    }])
+}
 
-    Some(Ok(FilterTerm::AggRange {
-        field,
-        agg: agg.to_string(),
-        op: es_op,
-        value,
+/// Return the single value of a comparison condition.
+fn single_value(attribute: &Attribute) -> Result<&str, String> {
+    match &attribute.value {
+        Some(AttributeValue::Single(raw)) => Ok(raw.as_str()),
+        _ => Err(format!(
+            "comparison for '{}' needs one value",
+            attribute.name
+        )),
+    }
+}
+
+/// Build an equality value for an enum selection: a scalar for one value, a list otherwise.
+fn selection_value(values: &[String]) -> AttributeValue {
+    match values {
+        [single] => AttributeValue::Single(single.clone()),
+        _ => AttributeValue::List(values.to_vec()),
+    }
+}
+
+/// Match taxa with no value for `name`: either no entry for the key, or an entry without a value.
+fn missing_clause(name: &str) -> Result<Value, String> {
+    let no_entry = json!({
+        "bool": {
+            "must_not": [ {
+                "nested": {
+                    "path": "attributes",
+                    "query": { "term": { "attributes.key": name } }
+                }
+            } ]
+        }
+    });
+    let entry_without_value = main_query_attribute_clause(&[Attribute {
+        name: name.to_string(),
+        operator: Some(AttributeOperator::Missing),
+        value: None,
+        modifier: Vec::new(),
+    }])?;
+    Ok(json!({
+        "bool": {
+            "should": [ no_entry, entry_without_value ],
+            "minimum_should_match": 1
+        }
     }))
 }
 
-/// Parse `field OP value` or `field=value`.
-fn parse_simple_term(term: &str) -> Result<FilterTerm, String> {
-    // Ordered so `>=` and `<=` are tried before `>` / `<`.
-    for op_str in &[">=", "<=", ">", "<"] {
-        if let Some(pos) = term.find(op_str) {
-            let field = term[..pos].trim().to_string();
-            let val_str = term[pos + op_str.len()..].trim();
-            if field.is_empty() {
-                return Err(format!("empty field name in: {term}"));
-            }
-            let es_op = op_to_es(op_str).unwrap();
-            let value = parse_value(val_str)
-                .ok_or_else(|| format!("invalid numeric value '{val_str}' in: {term}"))?;
-            return Ok(FilterTerm::NumericRange {
-                field,
-                op: es_op,
-                value,
-            });
-        }
-    }
-
-    // Keyword equality: `field=value`
-    if let Some(pos) = term.find('=') {
-        let field = term[..pos].trim().to_string();
-        let value = term[pos + 1..].trim().to_string();
-        if field.is_empty() {
-            return Err(format!("empty field name in: {term}"));
-        }
-        return Ok(FilterTerm::KeywordMatch { field, value });
-    }
-
-    // Bare field name (no operator): match any document that has this attribute.
-    // Mirrors V2's auto-excludeMissing when x is a bare field like `assembly_span`.
-    let is_bare_identifier = !term.is_empty()
-        && term
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '-');
-    if is_bare_identifier {
-        return Ok(FilterTerm::Exists {
-            field: term.to_string(),
-        });
-    }
-
-    Err(format!("could not parse filter term: '{term}'"))
+/// Compile attribute conditions with the main query's attribute builder and return their filter clauses.
+fn main_query_attribute_clause(attributes: &[Attribute]) -> Result<Value, String> {
+    let input = SearchBodyInput {
+        attributes: Some(attributes.to_vec()),
+        ..Default::default()
+    };
+    let body = build_search_body(&input).map_err(|error| error.to_string())?;
+    let clauses = body
+        .pointer("/query/bool/filter")
+        .and_then(Value::as_array)
+        .filter(|clauses| !clauses.is_empty())
+        .ok_or_else(|| "attribute condition produced no ES clause".to_string())?;
+    Ok(json!({ "bool": { "filter": clauses } }))
 }
 
-/// Split a `OP value` suffix into `(op_str, val_str)`.
-///
-/// Tries multi-char operators before single-char ones.
-fn split_op(s: &str) -> Option<(&'static str, &str)> {
-    for &op in &[">=", "<=", ">", "<"] {
-        if let Some(rest) = s.strip_prefix(op) {
-            return Some((op, rest));
-        }
-    }
-    None
+// ─── Private helpers ─────────────────────────────────────────────────────────
+
+/// Try to parse a numeric value, accepting scientific notation such as `3e9`.
+fn parse_value(s: &str) -> Option<f64> {
+    s.trim().parse::<f64>().ok()
 }
 
 /// Build `{"range": {"<field>": {"<op>": <value>}}}` without using the `json!` key-variable
@@ -271,46 +255,6 @@ fn make_range(field: &str, op: &str, value: f64) -> Value {
     let mut field_map = serde_json::Map::new();
     field_map.insert(field.to_string(), Value::Object(op_map));
     json!({ "range": Value::Object(field_map) })
-}
-
-/// Compile a single [`FilterTerm`] into a nested ES clause.
-///
-/// Numeric terms target only the value sub-field declared in the metadata cache.
-fn term_to_nested_query(term: &FilterTerm, cache: &CacheRef) -> Result<Value, String> {
-    match term {
-        FilterTerm::NumericRange { field, op, value } => {
-            let value_field = get_attribute_value_field(field, cache)?;
-            Ok(nested_attr_query(
-                field,
-                make_range(&value_field, op, *value),
-            ))
-        }
-        FilterTerm::AggRange {
-            field,
-            agg,
-            op,
-            value,
-        } => {
-            let sub_field = format!("attributes.{agg}");
-            let inner = make_range(&sub_field, op, *value);
-            Ok(nested_attr_query(field, inner))
-        }
-        FilterTerm::KeywordMatch { field, value } => {
-            let inner = json!({ "term": { "attributes.keyword_value": value } });
-            Ok(nested_attr_query(field, inner))
-        }
-        FilterTerm::Exists { field } => {
-            // Just match on the key — any document that has this attribute.
-            Ok(json!({
-                "nested": {
-                    "path": "attributes",
-                    "query": {
-                        "term": { "attributes.key": field }
-                    }
-                }
-            }))
-        }
-    }
 }
 
 /// Wrap `inner` in the standard nested-attributes key filter.
@@ -336,13 +280,20 @@ fn nested_attr_query(field: &str, inner: Value) -> Value {
 mod tests {
     use super::*;
 
-    /// Cache where `genome_size` and `assembly_span` are `long`, and `c_value` is `half_float`.
+    /// Cache where `genome_size` and `assembly_span` are `long`, `c_value` is `half_float`,
+    /// `assembly_level` is a keyword with a best-first enum, and `sex` is a keyword without one.
     fn test_cache() -> CacheRef {
         let attr_types = json!({
             "taxon": {
                 "genome_size": { "type": "long", "processed_summary": "long_value" },
                 "assembly_span": { "type": "long", "processed_summary": "long_value" },
-                "c_value": { "type": "half_float", "processed_summary": "half_float_value" }
+                "c_value": { "type": "half_float", "processed_summary": "half_float_value" },
+                "assembly_level": {
+                    "type": "keyword",
+                    "processed_summary": "keyword_value",
+                    "constraint": { "enum": ["complete genome", "chromosome", "scaffold", "contig"] }
+                },
+                "sex": { "type": "keyword", "processed_summary": "keyword_value" }
             }
         });
         Some(Arc::new(RwLock::new(MetadataCache {
@@ -352,102 +303,187 @@ mod tests {
     }
 
     #[test]
+    fn count_condition_keyword_list_uses_main_query_terms() {
+        let attributes = genomehubs_query::query::parse_attribute_expression(
+            "assembly_level=chromosome,scaffold",
+        )
+        .unwrap();
+        let clause = attribute_condition_to_es_query(&attributes, &test_cache()).unwrap();
+        let text = clause.to_string();
+        assert!(text.contains("\"terms\""));
+        assert!(text.contains("chromosome") && text.contains("scaffold"));
+    }
+
+    #[test]
+    fn count_condition_negated_values_use_must_not() {
+        let attributes =
+            genomehubs_query::query::parse_attribute_expression("assembly_level=!scaffold,!null")
+                .unwrap();
+        let clause = attribute_condition_to_es_query(&attributes, &test_cache()).unwrap();
+        let text = clause.to_string();
+        assert!(text.contains("must_not"));
+        assert!(text.contains("scaffold"));
+        assert!(text.contains("assembly_level"));
+    }
+
+    #[test]
+    fn count_condition_null_uses_missing_clause() {
+        let attributes =
+            genomehubs_query::query::parse_attribute_expression("assembly_level=null").unwrap();
+        let clause = attribute_condition_to_es_query(&attributes, &test_cache()).unwrap();
+        assert!(clause.to_string().contains("exists"));
+    }
+
+    #[test]
+    fn count_condition_numeric_comparison_uses_declared_value_field() {
+        let attributes =
+            genomehubs_query::query::parse_attribute_expression("genome_size>3G").unwrap();
+        let clause = attribute_condition_to_es_query(&attributes, &test_cache()).unwrap();
+        let range = &clause["nested"]["query"]["bool"]["must"][1]["range"];
+        assert_eq!(range["attributes.long_value"]["gt"], 3_000_000_000.0);
+    }
+
+    #[test]
+    fn count_condition_numeric_existence_check_is_allowed() {
+        let attributes =
+            genomehubs_query::query::parse_attribute_expression("genome_size").unwrap();
+        assert!(attribute_condition_to_es_query(&attributes, &test_cache()).is_ok());
+    }
+
+    #[test]
+    fn count_condition_keyword_comparison_selects_values_before_named() {
+        let attributes =
+            genomehubs_query::query::parse_attribute_expression("assembly_level>scaffold").unwrap();
+        let text = attribute_condition_to_es_query(&attributes, &test_cache())
+            .unwrap()
+            .to_string();
+        assert!(text.contains("complete genome") && text.contains("chromosome"));
+        assert!(!text.contains("scaffold") && !text.contains("contig"));
+    }
+
+    #[test]
+    fn count_condition_keyword_comparison_selects_named_value_and_after() {
+        let attributes =
+            genomehubs_query::query::parse_attribute_expression("assembly_level<=chromosome")
+                .unwrap();
+        let text = attribute_condition_to_es_query(&attributes, &test_cache())
+            .unwrap()
+            .to_string();
+        assert!(
+            text.contains("chromosome") && text.contains("scaffold") && text.contains("contig")
+        );
+        assert!(!text.contains("complete genome"));
+    }
+
+    #[test]
+    fn count_condition_keyword_comparison_past_last_value_matches_nothing() {
+        let attributes =
+            genomehubs_query::query::parse_attribute_expression("assembly_level<contig").unwrap();
+        let clause = attribute_condition_to_es_query(&attributes, &test_cache()).unwrap();
+        assert_eq!(clause, json!({ "match_none": {} }));
+    }
+
+    #[test]
+    fn count_condition_keyword_comparison_rejects_value_outside_enum() {
+        let attributes =
+            genomehubs_query::query::parse_attribute_expression("assembly_level>plasmid").unwrap();
+        let error = attribute_condition_to_es_query(&attributes, &test_cache()).unwrap_err();
+        assert!(error.contains("'plasmid' is not a value of 'assembly_level'"));
+    }
+
+    #[test]
+    fn count_condition_keyword_comparison_without_enum_returns_error() {
+        let attributes = genomehubs_query::query::parse_attribute_expression("sex>male").unwrap();
+        let error = attribute_condition_to_es_query(&attributes, &test_cache()).unwrap_err();
+        assert!(error.contains("declares no enum"));
+    }
+
+    #[test]
+    fn count_condition_null_or_values_matches_values_or_missing() {
+        let attributes =
+            genomehubs_query::query::parse_attribute_expression("assembly_level=chromosome,null")
+                .unwrap();
+        let clause = attribute_condition_to_es_query(&attributes, &test_cache()).unwrap();
+        let should = clause["bool"]["should"].as_array().unwrap();
+        assert_eq!(should.len(), 2);
+        assert!(should[0].to_string().contains("chromosome"));
+        assert!(should[1].to_string().contains("must_not"));
+        assert_eq!(clause["bool"]["minimum_should_match"], 1);
+    }
+
+    #[test]
+    fn count_condition_lone_null_matches_missing_only() {
+        let attributes =
+            genomehubs_query::query::parse_attribute_expression("assembly_level=null").unwrap();
+        let clause = attribute_condition_to_es_query(&attributes, &test_cache()).unwrap();
+        assert!(clause["bool"]["should"][0]["bool"]["must_not"].is_array());
+    }
+
+    #[test]
+    fn count_condition_null_on_unknown_attribute_returns_error() {
+        let attributes =
+            genomehubs_query::query::parse_attribute_expression("unknown_attr=null").unwrap();
+        assert!(attribute_condition_to_es_query(&attributes, &test_cache()).is_err());
+    }
+
+    #[test]
+    fn count_condition_rejects_equality_on_numeric_attribute() {
+        let attributes =
+            genomehubs_query::query::parse_attribute_expression("genome_size=3").unwrap();
+        assert!(attribute_condition_to_es_query(&attributes, &test_cache()).is_err());
+    }
+
+    #[test]
+    fn count_condition_unknown_attribute_returns_error() {
+        let attributes =
+            genomehubs_query::query::parse_attribute_expression("unknown_attr=x").unwrap();
+        assert!(attribute_condition_to_es_query(&attributes, &test_cache()).is_err());
+    }
+
+    #[test]
     fn numeric_range_uses_only_declared_long_value_field() {
-        let terms = parse_filter_string("genome_size>3000000000").unwrap();
-        let query = build_nested_attribute_query(&terms, &test_cache()).unwrap();
-        let range = &query["nested"]["query"]["bool"]["must"][1]["range"];
+        let attributes =
+            genomehubs_query::query::parse_attribute_expression("genome_size>3000000000").unwrap();
+        let clause = attribute_condition_to_es_query(&attributes, &test_cache()).unwrap();
+        let range = &clause["nested"]["query"]["bool"]["must"][1]["range"];
         assert_eq!(range["attributes.long_value"]["gt"], 3_000_000_000.0);
         assert!(range.get("attributes.half_float_value").is_none());
-        assert!(range.get("attributes.float_value").is_none());
     }
 
     #[test]
     fn numeric_range_uses_declared_half_float_value_field() {
-        let terms = parse_filter_string("c_value>3").unwrap();
-        let query = build_nested_attribute_query(&terms, &test_cache()).unwrap();
-        let range = &query["nested"]["query"]["bool"]["must"][1]["range"];
+        let attributes = genomehubs_query::query::parse_attribute_expression("c_value>3").unwrap();
+        let clause = attribute_condition_to_es_query(&attributes, &test_cache()).unwrap();
+        let range = &clause["nested"]["query"]["bool"]["must"][1]["range"];
         assert_eq!(range["attributes.half_float_value"]["gt"], 3.0);
     }
 
     #[test]
+    fn numeric_range_gte_with_scientific_notation() {
+        let attributes =
+            genomehubs_query::query::parse_attribute_expression("genome_size>=3e9").unwrap();
+        let clause = attribute_condition_to_es_query(&attributes, &test_cache()).unwrap();
+        let range = &clause["nested"]["query"]["bool"]["must"][1]["range"];
+        assert!(
+            (range["attributes.long_value"]["gte"].as_f64().unwrap() - 3_000_000_000.0).abs() < 1.0
+        );
+    }
+
+    #[test]
     fn numeric_range_unknown_attribute_returns_error() {
-        let terms = parse_filter_string("unknown_attr>1").unwrap();
-        let result = build_nested_attribute_query(&terms, &test_cache());
-        assert!(result.is_err());
+        let attributes =
+            genomehubs_query::query::parse_attribute_expression("unknown_attr>1").unwrap();
+        assert!(attribute_condition_to_es_query(&attributes, &test_cache()).is_err());
     }
 
     #[test]
-    fn test_parse_numeric_gt() {
-        let terms = parse_filter_string("genome_size>3000000000").unwrap();
-        assert_eq!(terms.len(), 1);
-        assert!(matches!(
-            &terms[0],
-            FilterTerm::NumericRange { field, op, .. }
-            if field == "genome_size" && *op == "gt"
-        ));
-    }
-
-    #[test]
-    fn test_parse_numeric_gte() {
-        let terms = parse_filter_string("genome_size>=1e9").unwrap();
-        assert!(matches!(
-            &terms[0],
-            FilterTerm::NumericRange { op, .. } if *op == "gte"
-        ));
-    }
-
-    #[test]
-    fn test_parse_keyword() {
-        let terms = parse_filter_string("assembly_level=Chromosome").unwrap();
-        assert!(matches!(
-            &terms[0],
-            FilterTerm::KeywordMatch { field, value }
-            if field == "assembly_level" && value == "Chromosome"
-        ));
-    }
-
-    #[test]
-    fn test_parse_agg_lt() {
-        let terms = parse_filter_string("min(c_value)<3").unwrap();
-        assert!(matches!(
-            &terms[0],
-            FilterTerm::AggRange { field, agg, op, .. }
-            if field == "c_value" && agg == "min" && *op == "lt"
-        ));
-    }
-
-    #[test]
-    fn test_parse_agg_median() {
-        let terms = parse_filter_string("median(genome_size)<=2000000000").unwrap();
-        assert!(matches!(
-            &terms[0],
-            FilterTerm::AggRange { agg, op, .. }
-            if agg == "median" && *op == "lte"
-        ));
-    }
-
-    #[test]
-    fn test_parse_compound_and() {
-        let terms = parse_filter_string("genome_size>1e9 AND assembly_level=Chromosome").unwrap();
-        assert_eq!(terms.len(), 2);
-        assert!(matches!(&terms[0], FilterTerm::NumericRange { .. }));
-        assert!(matches!(&terms[1], FilterTerm::KeywordMatch { .. }));
-    }
-
-    #[test]
-    fn test_parse_and_case_insensitive() {
-        let terms = parse_filter_string("genome_size>1e9 and assembly_level=Chromosome").unwrap();
-        assert_eq!(terms.len(), 2);
-    }
-
-    #[test]
-    fn test_parse_scientific_notation() {
-        let terms = parse_filter_string("genome_size>3e9").unwrap();
-        if let FilterTerm::NumericRange { value, .. } = &terms[0] {
-            assert!((value - 3_000_000_000.0).abs() < 1.0);
-        } else {
-            panic!("expected NumericRange");
-        }
+    fn test_build_numeric_nested_structure() {
+        let attributes =
+            genomehubs_query::query::parse_attribute_expression("genome_size>3e9").unwrap();
+        let clause = attribute_condition_to_es_query(&attributes, &test_cache()).unwrap();
+        assert_eq!(clause["nested"]["path"], "attributes");
+        let must = &clause["nested"]["query"]["bool"]["must"];
+        assert_eq!(must[0]["term"]["attributes.key"], "genome_size");
     }
 
     #[test]
@@ -458,30 +494,20 @@ mod tests {
     }
 
     #[test]
-    fn test_build_numeric_nested_structure() {
-        let terms = parse_filter_string("genome_size>3e9").unwrap();
-        let clause = build_nested_attribute_query(&terms, &test_cache()).unwrap();
-        assert_eq!(clause["nested"]["path"], "attributes");
-        let must = &clause["nested"]["query"]["bool"]["must"];
-        assert_eq!(must[0]["term"]["attributes.key"], "genome_size");
+    fn filter_expr_chains_conditions_onto_base() {
+        let base = json!({ "term": { "taxon_rank": "species" } });
+        let first = filter_expr_to_es_query("genome_size>1e9", &base, &test_cache()).unwrap();
+        let chained = filter_expr_to_es_query("c_value>3", &first, &test_cache()).unwrap();
+        let must = chained["bool"]["must"].as_array().unwrap();
+        assert_eq!(must.len(), 2);
+        assert_eq!(must[0], first);
     }
 
     #[test]
-    fn test_build_agg_nested_structure() {
-        let terms = parse_filter_string("min(c_value)<3").unwrap();
-        let clause = build_nested_attribute_query(&terms, &test_cache()).unwrap();
-        assert_eq!(clause["nested"]["path"], "attributes");
-        let must = &clause["nested"]["query"]["bool"]["must"];
-        assert_eq!(must[0]["term"]["attributes.key"], "c_value");
-        assert!(must[1]["range"]["attributes.min"].is_object());
-    }
-
-    #[test]
-    fn test_build_keyword_nested_structure() {
-        let terms = parse_filter_string("assembly_level=Chromosome").unwrap();
-        let clause = build_nested_attribute_query(&terms, &test_cache()).unwrap();
-        let must = &clause["nested"]["query"]["bool"]["must"];
-        assert_eq!(must[1]["term"]["attributes.keyword_value"], "Chromosome");
+    fn filter_expr_rejects_combined_conditions() {
+        let base = json!({ "match_all": {} });
+        let result = filter_expr_to_es_query("genome_size>1e9 AND c_value>3", &base, &test_cache());
+        assert!(result.is_err());
     }
 
     #[test]
@@ -491,44 +517,5 @@ mod tests {
         let must = result["bool"]["must"].as_array().unwrap();
         assert_eq!(must.len(), 2);
         assert_eq!(must[0], base);
-    }
-
-    #[test]
-    fn test_compound_and_produces_bool_must() {
-        let terms = parse_filter_string("genome_size>1e9 AND assembly_level=Chromosome").unwrap();
-        let clause = build_nested_attribute_query(&terms, &test_cache()).unwrap();
-        // Two terms → wrapped in bool.must
-        let inner = clause["bool"]["must"].as_array().unwrap();
-        assert_eq!(inner.len(), 2);
-    }
-
-    #[test]
-    fn test_parse_bare_field_name() {
-        let terms = parse_filter_string("assembly_span").unwrap();
-        assert_eq!(terms.len(), 1);
-        assert!(matches!(
-            &terms[0],
-            FilterTerm::Exists { field } if field == "assembly_span"
-        ));
-    }
-
-    #[test]
-    fn test_bare_field_nested_query() {
-        let terms = parse_filter_string("assembly_span").unwrap();
-        let clause = build_nested_attribute_query(&terms, &test_cache()).unwrap();
-        assert_eq!(clause["nested"]["path"], "attributes");
-        assert_eq!(
-            clause["nested"]["query"]["term"]["attributes.key"],
-            "assembly_span"
-        );
-    }
-
-    #[test]
-    fn test_bare_field_with_hyphen() {
-        let terms = parse_filter_string("chromosome-number").unwrap();
-        assert!(matches!(
-            &terms[0],
-            FilterTerm::Exists { field } if field == "chromosome-number"
-        ));
     }
 }

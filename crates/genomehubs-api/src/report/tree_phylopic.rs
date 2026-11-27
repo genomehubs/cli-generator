@@ -1,0 +1,148 @@
+//! Attaches PhyloPic silhouettes to a tree `PlotSpec` before it is returned.
+//!
+//! The core planner in `genomehubs_query` decides which nodes to look up, so only those lookups
+//! reach PhyloPic. Each image it accepts is stored on its node in the spec.
+
+use genomehubs_query::report::tree_phylopic::{set_node_image, PhylopicImage};
+use genomehubs_query::report::{tree_phylopic_plan, tree_phylopic_rotates};
+use serde_json::Value;
+
+use crate::phylopic_client::PhylopicRecord;
+use crate::routes::phylopic::lookup_taxon_image;
+use crate::AppState;
+
+/// Attach PhyloPic images to the nodes of a tree spec that has a `phylopic` track.
+///
+/// Does nothing when the spec has no `phylopic` track. A failed lookup is logged and counted as
+/// no image, so one bad taxon does not fail the whole report. When the track rotates, each image
+/// also needs its SVG markup, and an image without it is skipped. Returns `Err` only when the track
+/// options are invalid.
+pub async fn attach_tree_phylopics(state: &AppState, spec: &mut Value) -> Result<(), String> {
+    let Some(mut plan) = tree_phylopic_plan(spec)? else {
+        return Ok(());
+    };
+    let rotates = tree_phylopic_rotates(spec);
+    while let Some(taxon_id) = plan.next_probe() {
+        let image = probe_image(state, &taxon_id, rotates).await;
+        plan.record(image.is_some());
+        if let Some(image) = image {
+            set_node_image(spec, &taxon_id, &image);
+        }
+    }
+    Ok(())
+}
+
+/// Look up the image for one taxon, returning `None` when there is none or the lookup failed.
+///
+/// When `rotates` is set, the image's SVG markup is attached too, since a turned image is redrawn from it.
+async fn probe_image(state: &AppState, taxon_id: &str, rotates: bool) -> Option<PhylopicImage> {
+    let mut image = match lookup_taxon_image(state, taxon_id, &state.default_taxonomy).await {
+        Ok(record) => record.as_ref().map(image_from_record)?,
+        Err(error) => {
+            tracing::warn!(taxon_id, error = %error, "PhyloPic lookup failed; skipping taxon");
+            return None;
+        }
+    };
+    if rotates {
+        image.svg = Some(fetch_svg_markup(state, &image.url).await?);
+    }
+    Some(image)
+}
+
+/// Download the SVG markup behind `url`, or `None` when it is not an SVG or cannot be read.
+async fn fetch_svg_markup(state: &AppState, url: &str) -> Option<String> {
+    if !is_svg_url(url) {
+        tracing::warn!(url, "PhyloPic image is not an SVG; skipping taxon");
+        return None;
+    }
+    match download_text(state, url).await {
+        Ok(text) => Some(text),
+        Err(error) => {
+            tracing::warn!(url, error = %error, "PhyloPic SVG fetch failed; skipping taxon");
+            None
+        }
+    }
+}
+
+/// Whether `url` names an SVG file, the only form a turned silhouette can be redrawn from.
+fn is_svg_url(url: &str) -> bool {
+    url.ends_with(".svg")
+}
+
+/// GET `url` and return its body as text, failing on an HTTP error status.
+async fn download_text(state: &AppState, url: &str) -> reqwest::Result<String> {
+    state
+        .client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await
+}
+
+/// Convert a PhyloPic record into the image a tree node stores.
+///
+/// Prefers the SVG so the silhouette scales without blurring, and falls back to the raster.
+/// The credit is the contributor's name when the record has one.
+pub fn image_from_record(record: &PhylopicRecord) -> PhylopicImage {
+    PhylopicImage {
+        url: record
+            .vector_url
+            .clone()
+            .unwrap_or_else(|| record.raster_url.clone()),
+        ratio: f64::from(record.ratio),
+        credit: record.contributor.clone(),
+        licence: record.license.clone(),
+        svg: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::phylopic_client::PhylopicSource;
+
+    fn record(vector_url: Option<&str>, contributor: Option<&str>) -> PhylopicRecord {
+        PhylopicRecord {
+            taxon_id: "9606".to_string(),
+            raster_url: "https://images.phylopic.org/r.png".to_string(),
+            vector_url: vector_url.map(str::to_string),
+            ratio: 1.5,
+            attribution: None,
+            license: "CC0-1.0".to_string(),
+            license_url: "https://creativecommons.org/publicdomain/zero/1.0/".to_string(),
+            contributor: contributor.map(str::to_string),
+            image_name: "Homo".to_string(),
+            source_url: "https://www.phylopic.org/images/abc".to_string(),
+            image_rank: "genus".to_string(),
+            source: PhylopicSource::Primary,
+            build: 538,
+        }
+    }
+
+    #[test]
+    fn image_prefers_vector_url_and_keeps_credit_and_licence() {
+        let image = image_from_record(&record(
+            Some("https://images.phylopic.org/v.svg"),
+            Some("Jane Doe"),
+        ));
+        assert_eq!(image.url, "https://images.phylopic.org/v.svg");
+        assert!((image.ratio - 1.5).abs() < 1e-6);
+        assert_eq!(image.credit.as_deref(), Some("Jane Doe"));
+        assert_eq!(image.licence, "CC0-1.0");
+    }
+
+    #[test]
+    fn image_falls_back_to_raster_url_without_vector() {
+        let image = image_from_record(&record(None, None));
+        assert_eq!(image.url, "https://images.phylopic.org/r.png");
+        assert_eq!(image.credit, None);
+    }
+
+    #[test]
+    fn only_svg_urls_can_be_turned() {
+        assert!(is_svg_url("https://images.phylopic.org/v.svg"));
+        assert!(!is_svg_url("https://images.phylopic.org/r.png"));
+    }
+}

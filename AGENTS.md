@@ -82,9 +82,9 @@ points for agents:
   1. `result=<index>` — confirms the correct index was set.
   2. One substring per non-default builder method called — each method that
      changes query state must have at least one observable effect in the URL.
-  Use raw (percent-encoded) substrings as they appear in the URL (e.g.
-  `genome_size%3Amin` for `add_field("genome_size", modifiers=["min"])`).
-  All three files must stay structurally identical.
+     Use raw (percent-encoded) substrings as they appear in the URL (e.g.
+     `genome_size%3Amin` for `add_field("genome_size", modifiers=["min"])`).
+     All three files must stay structurally identical.
 
 ---
 
@@ -135,6 +135,17 @@ tests can import the compiled extension:
 
 ```bash
 maturin develop --features extension-module
+```
+
+### Build directories
+
+Always set `CARGO_TARGET_DIR=target/api` for any `-p genomehubs-api` command,
+including tests. Plain `cargo test -p genomehubs-api` shares `target/` with the
+root build and forces a multi-minute recompile. Use the shell aliases
+`api-run` and `api-test`, or:
+
+```bash
+CARGO_TARGET_DIR=target/api cargo test -p genomehubs-api
 ```
 
 ### End-to-end dev-site test

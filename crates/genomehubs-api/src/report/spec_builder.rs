@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use genomehubs_query::report::display::TickLabelPlacement;
 use genomehubs_query::report::plot_spec::{AxisMeta, PlotReportType, SeriesMeta};
+use genomehubs_query::report::tree_value_axis::axis_from_report;
 use genomehubs_query::report::DisplaySpec;
 use genomehubs_query::report::PlotSpec;
 
@@ -614,7 +615,7 @@ pub fn build_plot_spec(
             }
         }
         PlotReportType::Arc => {}
-        PlotReportType::Tree => y = tree_value_axis(report_data),
+        PlotReportType::Tree => y = axis_from_report(report_data),
         PlotReportType::Map
         | PlotReportType::Oxford
         | PlotReportType::Ribbon
@@ -734,15 +735,6 @@ pub fn build_plot_spec(
     Ok(plot_spec)
 }
 
-/// Value axis of a tree report, taken from the `valueAxis` attached by the report pipeline.
-///
-/// Returns `None` when `valueAxis` is absent or does not deserialise to an `AxisMeta`.
-fn tree_value_axis(report_data: &Value) -> Option<AxisMeta> {
-    report_data
-        .get("valueAxis")
-        .and_then(|axis| serde_json::from_value(axis.clone()).ok())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -773,10 +765,5 @@ mod tests {
         let plot = build_plot_spec("tree", &json!({}), None).unwrap();
 
         assert!(plot.y.is_none());
-    }
-
-    #[test]
-    fn tree_value_axis_ignores_malformed_value_axis() {
-        assert!(tree_value_axis(&json!({"valueAxis": "not an axis"})).is_none());
     }
 }

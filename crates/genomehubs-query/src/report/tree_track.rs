@@ -1,0 +1,1097 @@
+//! Tip tracks for tree reports, listed under `tracks`.
+//!
+//! Each track is an object whose `kind` is `"binary"`, `"stacked"`, `"heatmap"`, `"value"`,
+//! `"category"`, or `"phylopic"`. Tracks draw in list order, outward from the tips, and sit before
+//! the value band, so they follow `band_order`. A binary track draws one two-colour cell per tip:
+//! "present" when the tip has a `display_value` for its field, "absent" otherwise. A stacked track
+//! draws one multi-segment bar per tip (see `tree_stacked`). A heatmap track draws one coloured cell
+//! per tip and field (see `tree_heatmap`). A value track draws the report's y axis per tip (see
+//! `tree_bar_track`), and a category track draws each tip's category colour as one cell. A phylopic
+//! track draws a silhouette on each node of a rank (see `tree_phylopic`).
+
+use std::collections::BTreeMap;
+
+use serde_json::{json, Map, Value};
+
+use super::plot_spec::AxisMeta;
+use super::tree_bar_track::{
+    add_category_track, add_value_track, category_track_width, parse_category_track,
+    parse_value_track, value_track_width, CategoryTrack, ValueTrack,
+};
+use super::tree_bars::ValueBand;
+use super::tree_category::{append_to, insert_layer};
+use super::tree_heatmap::{add_heatmap, parse_heatmap_track, HeatmapTrack};
+use super::tree_layout::{parse_bar_gap_px, TreeRenderOptions};
+use super::tree_phylopic::{add_phylopics, parse_phylopic_track, PhylopicTrack};
+use super::tree_stacked::{add_stacked, parse_stacked_track, StackedTrack};
+
+/// Fill colour for tips that have a value, when none is configured.
+const DEFAULT_PRESENT_COLOUR: &str = "#4e79a7";
+/// Fill colour for tips without a value, when none is configured.
+const DEFAULT_ABSENT_COLOUR: &str = "#e0e0e0";
+/// Band width in pixels, when none is configured.
+pub(super) const DEFAULT_TRACK_WIDTH_PX: f64 = 12.0;
+/// Vega data name prefix of binary track cells; the track's index is appended.
+const DATA_TRACK: &str = "binaryTrack";
+/// Vega scale name prefix of binary track legends; the track's index is appended.
+const TRACK_SCALE: &str = "binaryTrackScale";
+/// Legend labels for the two states of a binary track.
+const PRESENT_LABEL: &str = "present";
+const ABSENT_LABEL: &str = "absent";
+
+/// One tip track configured for a tree, of either kind.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TreeTrack {
+    /// One present or absent cell per tip.
+    Binary(BinaryTrack),
+    /// One segment per field, stacked along each tip's bar.
+    Stacked(StackedTrack),
+    /// One coloured cell per tip and field, on a shared domain.
+    Heatmap(HeatmapTrack),
+    /// The report's y axis per tip, as bars, arcs, or ramp tiles.
+    Value(ValueTrack),
+    /// Each tip's category colour as one cell.
+    Category(CategoryTrack),
+    /// A silhouette on each node of one rank, as a box of fixed size.
+    Phylopic(PhylopicTrack),
+}
+
+/// A track that marks each tip as present or absent for one field.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BinaryTrack {
+    /// Field whose `display_value` decides the state of each tip.
+    pub(super) field: String,
+    /// Width of the band in pixels.
+    pub(super) width_px: f64,
+    /// Fill colour of tips with a value for `field`.
+    pub(super) present_colour: String,
+    /// Fill colour of tips without a value for `field`.
+    pub(super) absent_colour: String,
+    /// Gap in pixels between this track's bands; `None` inherits the tree-level `bar_gap_px`.
+    pub(super) bar_gap_px: Option<f64>,
+}
+
+/// Read the `tracks` tree option: a list of track objects, listed from the tips outward.
+///
+/// Returns no tracks when `tracks` is absent or null. Each entry needs a `kind` of `"binary"`,
+/// `"stacked"`, `"heatmap"`, `"value"`, or `"category"`. `palette` supplies default colours for
+/// stacked fields, and the palette colour of a value or category track is chosen by its position.
+pub(super) fn parse_tree_tracks(
+    tree: &Value,
+    palette: &[String],
+) -> Result<Vec<TreeTrack>, String> {
+    let Some(entries) = tree.get("tracks").filter(|tracks| !tracks.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let entries = entries
+        .as_array()
+        .ok_or("tracks must be a list of track objects")?;
+    let tracks: Vec<TreeTrack> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| parse_track(entry, index, palette))
+        .collect::<Result<_, _>>()?;
+    let phylopic_count = tracks
+        .iter()
+        .filter(|track| matches!(track, TreeTrack::Phylopic(_)))
+        .count();
+    if phylopic_count > 1 {
+        return Err("only one phylopic track is supported per tree".to_string());
+    }
+    Ok(tracks)
+}
+
+/// Read one entry of `tracks` at position `index`, dispatching on its `kind`.
+fn parse_track(entry: &Value, index: usize, palette: &[String]) -> Result<TreeTrack, String> {
+    if let Some(kind) = entry
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|kind| *kind != "value")
+    {
+        reject_value_only_keys(entry, kind)?;
+    }
+    match entry.get("kind").and_then(Value::as_str) {
+        Some("binary") => parse_binary_track(entry).map(TreeTrack::Binary),
+        Some("stacked") => parse_stacked_track(entry, palette).map(TreeTrack::Stacked),
+        Some("heatmap") => parse_heatmap_track(entry).map(TreeTrack::Heatmap),
+        Some("value") => {
+            parse_value_track(entry, &palette_colour(palette, index)).map(TreeTrack::Value)
+        }
+        Some("category") => {
+            parse_category_track(entry, &palette_colour(palette, index)).map(TreeTrack::Category)
+        }
+        Some("phylopic") => parse_phylopic_track(entry).map(TreeTrack::Phylopic),
+        Some(other) => Err(format!(
+            "unknown track kind \"{other}\", expected \"binary\", \"stacked\", \"heatmap\", \"value\", \"category\", or \"phylopic\""
+        )),
+        None => Err(
+            "each track needs a \"kind\" of \"binary\", \"stacked\", \"heatmap\", \"value\", \"category\", or \"phylopic\"".to_string(),
+        ),
+    }
+}
+
+/// Keys that only value tracks read; other kinds reject them rather than ignore them.
+const VALUE_ONLY_KEYS: [&str; 2] = ["error_bar_width", "hide_error_bars"];
+
+/// Reject a value-only error bar key on a track of `kind`, which does not draw error bars.
+fn reject_value_only_keys(entry: &Value, kind: &str) -> Result<(), String> {
+    match VALUE_ONLY_KEYS
+        .iter()
+        .find(|key| entry.get(**key).is_some())
+    {
+        Some(key) => Err(format!(
+            "\"{key}\" applies only to value tracks, not {kind} tracks"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Palette colour for the track at `index`, cycling through `palette`.
+fn palette_colour(palette: &[String], index: usize) -> String {
+    if palette.is_empty() {
+        return DEFAULT_PRESENT_COLOUR.to_string();
+    }
+    palette[index % palette.len()].clone()
+}
+
+/// Attribute names read by a `tracks` list, in list order with repeats.
+///
+/// Takes the raw `tracks` value so callers can fetch the fields before any palette is
+/// known. Entries that name no field are skipped; `parse_tree_tracks` reports them.
+pub fn track_field_names(tracks: &Value) -> Vec<String> {
+    let Some(entries) = tracks.as_array() else {
+        return Vec::new();
+    };
+    entries.iter().flat_map(entry_field_names).collect()
+}
+
+/// Field names of the tracks of `kind` in a `tracks` list, in list order with repeats.
+pub fn track_field_names_of_kind(tracks: &Value, kind: &str) -> Vec<String> {
+    let Some(entries) = tracks.as_array() else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter(|entry| entry.get("kind").and_then(Value::as_str) == Some(kind))
+        .flat_map(entry_field_names)
+        .collect()
+}
+
+/// Field names of one track entry: the field of a binary, value, or category track, or each stacked or heatmap field.
+fn entry_field_names(entry: &Value) -> Vec<String> {
+    match entry.get("kind").and_then(Value::as_str) {
+        Some("binary" | "value" | "category") => {
+            entry_field(entry).map(str::to_string).into_iter().collect()
+        }
+        Some("stacked" | "heatmap") => entry
+            .get("fields")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|field| entry_field(field).map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The field named by a track entry: a bare string, or an object's `field` (alias `name`).
+pub(super) fn entry_field(entry: &Value) -> Option<&str> {
+    entry.as_str().or_else(|| {
+        ["field", "name"]
+            .iter()
+            .find_map(|key| entry.get(key).and_then(Value::as_str))
+    })
+}
+
+/// Read a binary track: a required `field`, optional `colours` as `[present, absent]`, and `width_px`.
+pub(super) fn parse_binary_track(config: &Value) -> Result<BinaryTrack, String> {
+    let field = entry_field(config)
+        .filter(|field| !field.is_empty())
+        .ok_or("binary track needs a non-empty \"field\"")?;
+    let (present_colour, absent_colour) = parse_colours(config)?;
+    Ok(BinaryTrack {
+        field: field.to_string(),
+        width_px: parse_width_px(config, "binary track")?,
+        present_colour,
+        absent_colour,
+        bar_gap_px: parse_bar_gap_px(config)?,
+    })
+}
+
+/// Read `colours` as a list of exactly two colour strings, defaulting to the module colours.
+fn parse_colours(config: &Value) -> Result<(String, String), String> {
+    let Some(colours) = config.get("colours").filter(|colours| !colours.is_null()) else {
+        return Ok((
+            DEFAULT_PRESENT_COLOUR.to_string(),
+            DEFAULT_ABSENT_COLOUR.to_string(),
+        ));
+    };
+    let pair = colours.as_array().and_then(|list| match list.as_slice() {
+        [present, absent] => Some((present.as_str()?, absent.as_str()?)),
+        _ => None,
+    });
+    pair.map(|(present, absent)| (present.to_string(), absent.to_string()))
+        .ok_or_else(|| "binary track colours must be a list of two colour strings".to_string())
+}
+
+/// Read a track's `width_px`, which defaults to `DEFAULT_TRACK_WIDTH_PX` and must be positive.
+///
+/// `option` names the track kind in the error message.
+pub(super) fn parse_width_px(config: &Value, option: &str) -> Result<f64, String> {
+    let width_px = config
+        .get("width_px")
+        .and_then(Value::as_f64)
+        .unwrap_or(DEFAULT_TRACK_WIDTH_PX);
+    if width_px.is_finite() && width_px > 0.0 {
+        return Ok(width_px);
+    }
+    Err(format!(
+        "{option} width_px must be a positive number, got {width_px}"
+    ))
+}
+
+/// Widths in pixels of the tracks, in list order.
+///
+/// A value track without `width_px` takes its default share of `extent_px`, the layout's
+/// extent across the tips.
+pub(super) fn track_widths(tracks: &[TreeTrack], extent_px: f64) -> Vec<f64> {
+    tracks
+        .iter()
+        .map(|track| match track {
+            TreeTrack::Binary(binary) => binary.width_px,
+            TreeTrack::Stacked(stacked) => stacked.width_px,
+            TreeTrack::Heatmap(heatmap) => heatmap.width_px,
+            TreeTrack::Value(value) => value_track_width(value, extent_px),
+            TreeTrack::Category(category) => category_track_width(category),
+            TreeTrack::Phylopic(phylopic) => phylopic.size_px,
+        })
+        .collect()
+}
+
+/// The `phylopic` track of `tracks`, if one is configured.
+pub(super) fn phylopic_track(tracks: &[TreeTrack]) -> Option<(usize, &PhylopicTrack)> {
+    tracks
+        .iter()
+        .enumerate()
+        .find_map(|(index, track)| match track {
+            TreeTrack::Phylopic(phylopic) => Some((index, phylopic)),
+            _ => None,
+        })
+}
+
+/// Reject `rotate` on a `phylopic` track unless `style` has a radial angle: `circ`, `radial`, or `ring`.
+pub(super) fn check_phylopic_rotation(tracks: &[TreeTrack], style: &str) -> Result<(), String> {
+    let rotates = phylopic_track(tracks).is_some_and(|(_, track)| track.rotate);
+    if rotates && !matches!(style, "circ" | "radial" | "ring") {
+        return Err(format!(
+            "phylopic rotate applies to tree_style \"circ\", \"radial\" or \"ring\", not \"{style}\""
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `tracks` includes a value track, which draws the y axis in place of the legacy value band.
+pub(super) fn has_value_track(tracks: &[TreeTrack]) -> bool {
+    tracks
+        .iter()
+        .any(|track| matches!(track, TreeTrack::Value(_)))
+}
+
+/// The y axis for the legacy value band, drawn only when no value track is configured.
+pub(super) fn legacy_value_axis<'a>(
+    value_axis: Option<&'a AxisMeta>,
+    tracks: &[TreeTrack],
+) -> Option<&'a AxisMeta> {
+    value_axis.filter(|_| !has_value_track(tracks))
+}
+
+/// Shared inputs for adding the tip tracks of one layout.
+pub(super) struct TrackInputs<'a> {
+    /// Tree nodes keyed by taxon id, for category colours and field values.
+    pub(super) tree_nodes: &'a Map<String, Value>,
+    /// Each leaf's `taxon_id` with its tip position.
+    pub(super) tips: &'a [(&'a str, (f64, f64))],
+    /// Render options for value tracks.
+    pub(super) options: &'a TreeRenderOptions,
+}
+
+/// Give each value track the axis of its own field from `axes`.
+///
+/// A value track whose field has no entry in `axes` keeps no axis and draws nothing.
+pub(super) fn attach_value_axes(tracks: &mut [TreeTrack], axes: &BTreeMap<String, AxisMeta>) {
+    for track in tracks {
+        if let TreeTrack::Value(value) = track {
+            value.axis = axes.get(&value.field).cloned();
+        }
+    }
+}
+
+/// The field of each category track, in list order.
+pub(super) fn category_track_fields(tracks: &[TreeTrack]) -> Vec<&str> {
+    tracks
+        .iter()
+        .filter_map(|track| match track {
+            TreeTrack::Category(category) => Some(category.field.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Add every track's cells and legend to `spec`, each in its own band.
+///
+/// `spans` gives each track's `(offset, px)` from the tips in list order. `band_at` builds the
+/// bar geometry for one span, given the bar gap that applies to that track.
+pub(super) fn add_tracks(
+    spec: &mut Value,
+    inputs: &TrackInputs,
+    tracks: &[TreeTrack],
+    spans: &[(f64, f64)],
+    band_at: impl Fn(f64, f64, Option<f64>) -> ValueBand,
+) {
+    for (index, (track, &(offset, px))) in tracks.iter().zip(spans).enumerate() {
+        let band = band_at(offset, px, track_bar_gap(track, inputs.options));
+        match track {
+            TreeTrack::Binary(binary) => {
+                add_binary(spec, inputs.tree_nodes, inputs.tips, band, binary, index);
+            }
+            TreeTrack::Stacked(stacked) => {
+                add_stacked(spec, inputs.tree_nodes, inputs.tips, band, stacked, index);
+            }
+            TreeTrack::Heatmap(heatmap) => {
+                add_heatmap(spec, inputs.tree_nodes, inputs.tips, band, heatmap, index);
+            }
+            TreeTrack::Value(value) => add_value_track(spec, inputs, band, value, index),
+            TreeTrack::Category(category) => {
+                add_category_track(spec, inputs, band, category, index);
+            }
+            TreeTrack::Phylopic(phylopic) => {
+                add_phylopics(spec, inputs, band, phylopic, index);
+            }
+        }
+    }
+}
+
+/// Bar gap in pixels for `track`: its own `bar_gap_px` when set, otherwise the tree-level gap.
+fn track_bar_gap(track: &TreeTrack, options: &TreeRenderOptions) -> Option<f64> {
+    let own = match track {
+        TreeTrack::Binary(binary) => binary.bar_gap_px,
+        TreeTrack::Stacked(stacked) => stacked.bar_gap_px,
+        TreeTrack::Heatmap(heatmap) => heatmap.bar_gap_px,
+        TreeTrack::Value(value) => value.bar_gap_px,
+        TreeTrack::Category(category) => category.bar_gap_px,
+        TreeTrack::Phylopic(_) => None,
+    };
+    own.or(options.bar_gap_px)
+}
+
+/// Add the binary track cells for `tips` and their two-entry legend to `spec`.
+///
+/// Each tip gets one cell across the full band, coloured by its state. `index` keeps the
+/// Vega names unique when a tree has several tracks.
+fn add_binary(
+    spec: &mut Value,
+    tree_nodes: &Map<String, Value>,
+    tips: &[(&str, (f64, f64))],
+    band: ValueBand,
+    track: &BinaryTrack,
+    index: usize,
+) {
+    let data_name = format!("{DATA_TRACK}{index}");
+    let rows: Vec<Value> = tips
+        .iter()
+        .map(|(taxon_id, tip)| {
+            json!({
+                "path": band.region_path(*tip, 0.0, band.band_px),
+                "colour": track_colour(tree_nodes, taxon_id, track),
+                "width": band.thickness_px,
+            })
+        })
+        .collect();
+    insert_layer(
+        spec,
+        &data_name,
+        rows,
+        band.region_mark(&data_name),
+        usize::MAX,
+    );
+    add_track_legend(spec, track, index);
+}
+
+/// Fill colour of `taxon_id`: the present colour when it has a value for the track field.
+fn track_colour<'a>(
+    tree_nodes: &Map<String, Value>,
+    taxon_id: &str,
+    track: &'a BinaryTrack,
+) -> &'a str {
+    if has_value(tree_nodes, taxon_id, &track.field) {
+        &track.present_colour
+    } else {
+        &track.absent_colour
+    }
+}
+
+/// Whether `taxon_id` has a non-null `display_value` for `field`, whatever its type.
+fn has_value(tree_nodes: &Map<String, Value>, taxon_id: &str, field: &str) -> bool {
+    tree_nodes
+        .get(taxon_id)
+        .and_then(|node| node.get("fields"))
+        .and_then(|fields| fields.get(field))
+        .and_then(|leaf| leaf.get("display_value"))
+        .is_some_and(|value| !value.is_null())
+}
+
+/// Add an ordinal colour scale and a bottom legend with the track's two states.
+fn add_track_legend(spec: &mut Value, track: &BinaryTrack, index: usize) {
+    let scale_name = format!("{TRACK_SCALE}{index}");
+    append_to(
+        spec,
+        "scales",
+        json!({
+            "name": &scale_name,
+            "type": "ordinal",
+            "domain": [PRESENT_LABEL, ABSENT_LABEL],
+            "range": [track.present_colour, track.absent_colour],
+        }),
+    );
+    append_to(
+        spec,
+        "legends",
+        json!({"fill": &scale_name, "title": track.field, "orient": "bottom"}),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::display::TickLabelPlacement;
+    use crate::report::tree_bar_track::TrackColour;
+    use crate::report::tree_bars::{value_band_px, BandShape};
+    use crate::report::tree_layout::{TipAlignment, TreeRenderOptions, ValueDisplay};
+    use crate::report::{tree_polar, tree_rect, tree_ring};
+
+    fn track() -> BinaryTrack {
+        BinaryTrack {
+            field: "assembly_span".to_string(),
+            width_px: 12.0,
+            present_colour: "#111111".to_string(),
+            absent_colour: "#eeeeee".to_string(),
+            bar_gap_px: None,
+        }
+    }
+
+    fn palette() -> Vec<String> {
+        vec!["#aaaaaa".to_string()]
+    }
+
+    fn parse(tree: Value) -> Result<Vec<TreeTrack>, String> {
+        parse_tree_tracks(&tree, &palette())
+    }
+
+    fn band() -> ValueBand {
+        ValueBand {
+            shape: BandShape::Linear {
+                start_x: 100.0,
+                top: 0.0,
+                bottom: 50.0,
+            },
+            band_px: 12.0,
+            thickness_px: 6.0,
+        }
+    }
+
+    fn empty_spec() -> Value {
+        json!({"data": [], "marks": [], "scales": [], "legends": []})
+    }
+
+    fn rotated_phylopic() -> Vec<TreeTrack> {
+        parse(json!({"tracks": [{"kind": "phylopic", "rank": "genus", "rotate": true}]})).unwrap()
+    }
+
+    #[test]
+    fn check_phylopic_rotation_allows_radial_styles_only() {
+        let tracks = rotated_phylopic();
+        assert!(check_phylopic_rotation(&tracks, "circ").is_ok());
+        assert!(check_phylopic_rotation(&tracks, "radial").is_ok());
+        assert!(check_phylopic_rotation(&tracks, "ring").is_ok());
+        let error = check_phylopic_rotation(&tracks, "rect").unwrap_err();
+        assert!(error.contains("\"rect\""), "{error}");
+    }
+
+    #[test]
+    fn check_phylopic_rotation_ignores_unrotated_or_absent_tracks() {
+        let unrotated = parse(json!({"tracks": [{"kind": "phylopic", "rank": "genus"}]})).unwrap();
+        assert!(check_phylopic_rotation(&unrotated, "rect").is_ok());
+        assert!(check_phylopic_rotation(&[], "rect").is_ok());
+    }
+
+    #[test]
+    fn parse_tree_tracks_is_empty_when_absent_or_null() {
+        assert_eq!(parse(json!({})), Ok(Vec::new()));
+        assert_eq!(parse(json!({"tracks": null})), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn parse_tree_tracks_rejects_a_value_that_is_not_a_list() {
+        assert!(parse(json!({"tracks": {"kind": "binary"}})).is_err());
+    }
+
+    #[test]
+    fn parse_tree_tracks_keeps_list_order() {
+        let parsed = parse(json!({"tracks": [
+            {"kind": "binary", "field": "assembly_span"},
+            {"kind": "stacked", "fields": ["contig_n50"], "width_px": 20}
+        ]}))
+        .unwrap();
+        assert!(matches!(parsed[0], TreeTrack::Binary(_)));
+        assert!(matches!(parsed[1], TreeTrack::Stacked(_)));
+        assert_eq!(track_widths(&parsed, 500.0), vec![12.0, 20.0]);
+    }
+
+    #[test]
+    fn parse_tree_tracks_rejects_missing_or_unknown_kind() {
+        assert!(parse(json!({"tracks": [{"field": "a"}]})).is_err());
+        assert!(parse(json!({"tracks": [{"kind": "ribbon", "field": "a"}]})).is_err());
+    }
+
+    #[test]
+    fn parse_tree_tracks_reads_heatmap_entries_with_their_width() {
+        let tracks =
+            parse(json!({"tracks": [{"kind": "heatmap", "fields": ["x", "y"], "width_px": 30}]}))
+                .unwrap();
+        assert!(matches!(tracks[0], TreeTrack::Heatmap(_)));
+        assert_eq!(track_widths(&tracks, 500.0), vec![30.0]);
+    }
+
+    #[test]
+    fn parse_binary_track_requires_a_non_empty_field() {
+        assert!(parse_binary_track(&json!({"width_px": 8})).is_err());
+        assert!(parse_binary_track(&json!({"field": ""})).is_err());
+    }
+
+    #[test]
+    fn parse_binary_track_rejects_non_positive_width() {
+        assert!(parse_binary_track(&json!({"field": "genome_size", "width_px": 0})).is_err());
+        assert!(parse_binary_track(&json!({"field": "genome_size", "width_px": -3})).is_err());
+    }
+
+    #[test]
+    fn parse_binary_track_applies_defaults_when_only_field_is_given() {
+        let parsed = parse_binary_track(&json!({"field": "genome_size"})).unwrap();
+        assert_eq!(parsed.field, "genome_size");
+        assert_eq!(parsed.width_px, DEFAULT_TRACK_WIDTH_PX);
+        assert_eq!(parsed.present_colour, DEFAULT_PRESENT_COLOUR);
+        assert_eq!(parsed.absent_colour, DEFAULT_ABSENT_COLOUR);
+    }
+
+    #[test]
+    fn parse_binary_track_reads_colours_and_width() {
+        let parsed = parse_binary_track(
+            &json!({"field": "genome_size", "width_px": 9.5, "colours": ["#000000", "#ffffff"]}),
+        )
+        .unwrap();
+        assert_eq!(parsed.width_px, 9.5);
+        assert_eq!(parsed.present_colour, "#000000");
+        assert_eq!(parsed.absent_colour, "#ffffff");
+    }
+
+    #[test]
+    fn parse_binary_track_rejects_colours_that_are_not_two_strings() {
+        assert!(parse_binary_track(&json!({"field": "a", "colours": ["#000000"]})).is_err());
+        assert!(parse_binary_track(&json!({"field": "a", "colours": [1, 2]})).is_err());
+    }
+
+    #[test]
+    fn parse_width_px_names_the_option_in_its_error() {
+        let zero = json!({"width_px": 0});
+        let error = parse_width_px(&zero, "stacked track").unwrap_err();
+        assert!(error.starts_with("stacked track width_px"));
+    }
+
+    #[test]
+    fn has_value_accepts_any_non_null_display_value() {
+        let tree_nodes = json!({
+            "a": {"fields": {"assembly_span": {"display_value": 1200.0}}},
+            "b": {"fields": {"assembly_level": {"display_value": "Chromosome"}}},
+            "c": {"fields": {"assembly_span": {"count": 0}}},
+            "d": {"fields": {"assembly_span": {"display_value": null}}},
+            "e": {"fields": {"other": {"display_value": 5.0}}}
+        });
+        let map = tree_nodes.as_object().unwrap();
+        assert!(has_value(map, "a", "assembly_span"));
+        assert!(has_value(map, "b", "assembly_level"));
+        assert!(!has_value(map, "c", "assembly_span"));
+        assert!(!has_value(map, "d", "assembly_span"));
+        assert!(!has_value(map, "e", "assembly_span"));
+        assert!(!has_value(map, "missing", "assembly_span"));
+    }
+
+    #[test]
+    fn track_colour_colours_each_tip_by_state() {
+        let tree_nodes = json!({
+            "a": {"fields": {"assembly_span": {"display_value": 1200.0}}},
+            "b": {"fields": {"assembly_span": {"count": 0}}}
+        });
+        let map = tree_nodes.as_object().unwrap();
+        let track = track();
+        assert_eq!(track_colour(map, "a", &track), "#111111");
+        assert_eq!(track_colour(map, "b", &track), "#eeeeee");
+        assert_eq!(track_colour(map, "missing", &track), "#eeeeee");
+    }
+
+    #[test]
+    fn add_tracks_colours_each_tip_and_names_the_track_by_index() {
+        let tree_nodes = json!({
+            "a": {"fields": {"assembly_span": {"display_value": 1.0}}},
+            "b": {"fields": {}}
+        });
+        let map = tree_nodes.as_object().unwrap();
+        let mut spec = empty_spec();
+        let tips = [("a", (100.0, 10.0)), ("b", (100.0, 30.0))];
+        let inputs = TrackInputs {
+            tree_nodes: map,
+            tips: &tips,
+            options: &TreeRenderOptions::default(),
+        };
+
+        add_tracks(
+            &mut spec,
+            &inputs,
+            &[TreeTrack::Binary(track())],
+            &[(0.0, 12.0)],
+            |_, _, _| band(),
+        );
+
+        let rows = spec["data"][0]["values"].as_array().unwrap();
+        assert_eq!(spec["data"][0]["name"], "binaryTrack0");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["colour"], "#111111");
+        assert_eq!(rows[1]["colour"], "#eeeeee");
+        assert_eq!(rows[0]["width"], 6.0);
+        assert_eq!(rows[0]["path"], "M100.00,10.00L112.00,10.00");
+        assert_eq!(spec["marks"][0]["from"]["data"], "binaryTrack0");
+        assert_eq!(spec["scales"][0]["name"], "binaryTrackScale0");
+        assert_eq!(spec["legends"][0]["fill"], "binaryTrackScale0");
+    }
+
+    #[test]
+    fn add_tracks_gives_each_track_its_own_names_and_legend() {
+        let mut spec = empty_spec();
+        let tracks = [
+            TreeTrack::Binary(track()),
+            TreeTrack::Binary(BinaryTrack {
+                field: "assembly_level".to_string(),
+                ..track()
+            }),
+        ];
+        let nodes = Map::new();
+        let inputs = TrackInputs {
+            tree_nodes: &nodes,
+            tips: &[],
+            options: &TreeRenderOptions::default(),
+        };
+        add_tracks(
+            &mut spec,
+            &inputs,
+            &tracks,
+            &[(0.0, 12.0), (12.0, 12.0)],
+            |_, _, _| band(),
+        );
+
+        assert_eq!(spec["data"][0]["name"], "binaryTrack0");
+        assert_eq!(spec["data"][1]["name"], "binaryTrack1");
+        assert_eq!(spec["scales"][0]["name"], "binaryTrackScale0");
+        assert_eq!(spec["scales"][1]["name"], "binaryTrackScale1");
+        assert_eq!(spec["scales"][0]["domain"], json!(["present", "absent"]));
+        assert_eq!(spec["scales"][0]["range"], json!(["#111111", "#eeeeee"]));
+        assert_eq!(spec["legends"][1]["title"], "assembly_level");
+    }
+
+    #[test]
+    fn add_tracks_without_tracks_leaves_spec_unchanged() {
+        let mut spec = empty_spec();
+        let before = spec.clone();
+        let nodes = Map::new();
+        let inputs = TrackInputs {
+            tree_nodes: &nodes,
+            tips: &[],
+            options: &TreeRenderOptions::default(),
+        };
+        add_tracks(&mut spec, &inputs, &[], &[], |_, _, _| band());
+        assert_eq!(spec, before);
+    }
+
+    fn linear_axis() -> AxisMeta {
+        AxisMeta {
+            field: "genome_size".to_string(),
+            label: None,
+            scale: "linear".to_string(),
+            domain: [0.0, 100.0],
+            tick_values: vec![],
+            tick_labels: vec![],
+            value_type: "integer".to_string(),
+            tick_label_placement: TickLabelPlacement::OnTick,
+            tick_label_stride: 1,
+            tick_label_max_length: None,
+        }
+    }
+
+    #[test]
+    fn parse_tree_tracks_reads_value_and_category_entries() {
+        let parsed = parse(json!({"tracks": [
+            {"kind": "value", "field": "genome_size", "display": "arc"},
+            {"kind": "category", "field": "rank", "colour": "palette"}
+        ]}))
+        .unwrap();
+        assert!(matches!(parsed[0], TreeTrack::Value(_)));
+        assert_eq!(
+            parsed[1],
+            TreeTrack::Category(CategoryTrack {
+                field: "rank".to_string(),
+                width_px: None,
+                colour: TrackColour::Palette("#aaaaaa".to_string()),
+                bar_gap_px: None,
+            })
+        );
+    }
+
+    #[test]
+    fn track_bar_gap_prefers_track_then_tree_level() {
+        let options = TreeRenderOptions {
+            bar_gap_px: Some(4.0),
+            ..TreeRenderOptions::default()
+        };
+        let inherited = parse_value_track(&json!({"field": "genome_size"}), "#aaaaaa").unwrap();
+        let overridden =
+            parse_value_track(&json!({"field": "genome_size", "bar_gap_px": 0}), "#aaaaaa")
+                .unwrap();
+        assert_eq!(
+            track_bar_gap(&TreeTrack::Value(inherited), &options),
+            Some(4.0)
+        );
+        assert_eq!(
+            track_bar_gap(&TreeTrack::Value(overridden), &options),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn track_bar_gap_reads_each_kinds_own_gap() {
+        let options = TreeRenderOptions {
+            bar_gap_px: Some(4.0),
+            ..TreeRenderOptions::default()
+        };
+        let heatmap = parse(json!({"tracks": [
+            {"kind": "heatmap", "fields": ["x"], "bar_gap_px": 0}
+        ]}))
+        .unwrap();
+        let binary = parse(json!({"tracks": [
+            {"kind": "binary", "field": "a", "bar_gap_px": 2}
+        ]}))
+        .unwrap();
+        let category = parse(json!({"tracks": [{"kind": "category", "field": "rank"}]})).unwrap();
+        assert_eq!(track_bar_gap(&heatmap[0], &options), Some(0.0));
+        assert_eq!(track_bar_gap(&binary[0], &options), Some(2.0));
+        assert_eq!(track_bar_gap(&category[0], &options), Some(4.0));
+    }
+
+    #[test]
+    fn parse_tree_tracks_rejects_error_bar_keys_on_non_value_tracks() {
+        let error = parse(json!({"tracks": [
+            {"kind": "heatmap", "fields": ["x"], "error_bar_width": 2}
+        ]}))
+        .unwrap_err();
+        assert!(error.contains("error_bar_width"), "{error}");
+    }
+
+    #[test]
+    fn track_widths_uses_extent_for_value_tracks_only() {
+        let parsed = parse(json!({"tracks": [
+            {"kind": "value", "field": "genome_size"},
+            {"kind": "category", "field": "rank"},
+            {"kind": "binary", "field": "a", "width_px": 8}
+        ]}))
+        .unwrap();
+        assert_eq!(
+            track_widths(&parsed, 500.0),
+            vec![
+                value_band_px(ValueDisplay::Bar, 500.0),
+                DEFAULT_TRACK_WIDTH_PX,
+                8.0
+            ]
+        );
+    }
+
+    #[test]
+    fn value_track_replaces_legacy_value_axis() {
+        let axis = linear_axis();
+        let binary = parse(json!({"tracks": [{"kind": "binary", "field": "a"}]})).unwrap();
+        let value = parse(json!({"tracks": [{"kind": "value", "field": "genome_size"}]})).unwrap();
+        assert!(!has_value_track(&binary));
+        assert!(has_value_track(&value));
+        assert!(legacy_value_axis(Some(&axis), &binary).is_some());
+        assert!(legacy_value_axis(Some(&axis), &value).is_none());
+        assert!(legacy_value_axis(None, &binary).is_none());
+    }
+
+    #[test]
+    fn add_tracks_dispatches_value_and_category_tracks_in_list_order() {
+        let nodes = json!({"a": {"catColour": "#ff0000", "fields": {"genome_size": {"display_value": 50.0}}}});
+        let map = nodes.as_object().unwrap();
+        let tips = [("a", (100.0, 10.0))];
+        let options = TreeRenderOptions::default();
+        let inputs = TrackInputs {
+            tree_nodes: map,
+            tips: &tips,
+            options: &options,
+        };
+        let mut value_track =
+            parse_value_track(&json!({"field": "genome_size"}), "#aaaaaa").unwrap();
+        value_track.axis = Some(linear_axis());
+        let tracks = [
+            TreeTrack::Category(
+                parse_category_track(&json!({"field": "rank"}), "#aaaaaa").unwrap(),
+            ),
+            TreeTrack::Value(value_track),
+        ];
+        let mut spec = empty_spec();
+        add_tracks(
+            &mut spec,
+            &inputs,
+            &tracks,
+            &[(0.0, 12.0), (12.0, 12.0)],
+            |_, _, _| band(),
+        );
+        let names: Vec<&Value> = spec["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| &entry["name"])
+            .collect();
+        assert!(names.contains(&&json!("categoryTrack0")));
+        assert!(names.contains(&&json!("valueBarsTrack1")));
+    }
+
+    fn layout_tree() -> Value {
+        json!({
+            "root": {"scientific_name": "Root", "children": {"a": true, "b": true}},
+            "a": {
+                "scientific_name": "Alpha",
+                "children": {},
+                "fields": {"assembly_span": {"display_value": 1.0}}
+            },
+            "b": {"scientific_name": "Beta", "children": {}}
+        })
+    }
+
+    #[test]
+    fn track_field_names_lists_binary_and_stacked_fields_in_order() {
+        let tracks = json!([
+            {"kind": "stacked", "fields": ["contig_n50", {"field": "scaffold_n50", "label": "Scaffold"}]},
+            {"kind": "binary", "field": "assembly_level"}
+        ]);
+        assert_eq!(
+            track_field_names(&tracks),
+            vec!["contig_n50", "scaffold_n50", "assembly_level"]
+        );
+    }
+
+    #[test]
+    fn track_field_names_reads_heatmap_fields_and_name_alias() {
+        let tracks = json!([
+            {"kind": "heatmap", "fields": ["contig_n50", {"name": "scaffold_n50"}]},
+            {"kind": "binary", "name": "assembly_level"}
+        ]);
+        assert_eq!(
+            track_field_names(&tracks),
+            vec!["contig_n50", "scaffold_n50", "assembly_level"]
+        );
+    }
+
+    #[test]
+    fn track_field_names_skips_entries_without_a_field() {
+        let tracks = json!([{"kind": "binary"}, {"kind": "unknown", "field": "x"}, 7]);
+        assert!(track_field_names(&tracks).is_empty());
+    }
+
+    #[test]
+    fn track_field_names_is_empty_for_non_list() {
+        assert!(track_field_names(&json!({"kind": "binary", "field": "x"})).is_empty());
+    }
+
+    #[test]
+    fn track_field_names_of_kind_filters_by_kind_in_list_order() {
+        let tracks = json!([
+            {"kind": "value", "field": "genome_size"},
+            {"kind": "category", "field": "rank"},
+            {"kind": "value", "field": "assembly_span"},
+            {"kind": "binary", "field": "assembly_level"}
+        ]);
+        assert_eq!(
+            track_field_names_of_kind(&tracks, "value"),
+            vec!["genome_size", "assembly_span"]
+        );
+        assert_eq!(track_field_names_of_kind(&tracks, "category"), vec!["rank"]);
+        assert!(track_field_names_of_kind(&json!({}), "value").is_empty());
+    }
+
+    fn value_axis(track: &TreeTrack) -> Option<&AxisMeta> {
+        match track {
+            TreeTrack::Value(value) => value.axis.as_ref(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn attach_value_axes_gives_each_value_track_its_own_field_axis() {
+        let mut tracks = vec![
+            TreeTrack::Value(
+                parse_value_track(&json!({"field": "genome_size"}), "#aaaaaa").unwrap(),
+            ),
+            TreeTrack::Value(
+                parse_value_track(&json!({"field": "assembly_span"}), "#aaaaaa").unwrap(),
+            ),
+            TreeTrack::Category(
+                parse_category_track(&json!({"field": "rank"}), "#aaaaaa").unwrap(),
+            ),
+        ];
+        let mut axes = BTreeMap::new();
+        axes.insert("genome_size".to_string(), linear_axis());
+        attach_value_axes(&mut tracks, &axes);
+        assert_eq!(
+            value_axis(&tracks[0]).map(|axis| axis.field.as_str()),
+            Some("genome_size")
+        );
+        assert!(value_axis(&tracks[1]).is_none());
+        assert!(value_axis(&tracks[2]).is_none());
+    }
+
+    fn span_tracks() -> Vec<TreeTrack> {
+        let binary = parse_binary_track(&json!({"field": "assembly_span", "width_px": 12.0}));
+        vec![TreeTrack::Binary(binary.unwrap())]
+    }
+
+    fn track_data(spec: &Value) -> Option<&Value> {
+        spec["data"].as_array()?.iter().find(|entry| {
+            entry["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with(DATA_TRACK))
+        })
+    }
+
+    fn track_rows(spec: &Value) -> &[Value] {
+        match track_data(spec).and_then(|data| data["values"].as_array()) {
+            Some(rows) => rows,
+            None => &[],
+        }
+    }
+
+    fn has_track_legend(spec: &Value) -> bool {
+        spec["legends"].as_array().is_some_and(|legends| {
+            legends.iter().any(|legend| {
+                legend["fill"]
+                    .as_str()
+                    .is_some_and(|fill| fill.starts_with(TRACK_SCALE))
+            })
+        })
+    }
+
+    fn assert_track_layout(spec: &Value) {
+        let rows = track_rows(spec);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["colour"], DEFAULT_PRESENT_COLOUR);
+        assert_eq!(rows[1]["colour"], DEFAULT_ABSENT_COLOUR);
+        assert!(has_track_legend(spec));
+    }
+
+    #[test]
+    fn rect_layout_adds_one_track_cell_per_tip_and_a_legend() {
+        let tree = layout_tree();
+        let map = tree.as_object().unwrap();
+        let spec = tree_rect::rect_tree_vega(
+            map,
+            800,
+            600,
+            None,
+            None,
+            &span_tracks(),
+            TreeRenderOptions::with_alignment(TipAlignment::None),
+        )
+        .unwrap();
+        assert_track_layout(&spec);
+    }
+
+    #[test]
+    fn rect_layout_without_track_has_no_track_layer() {
+        let tree = layout_tree();
+        let map = tree.as_object().unwrap();
+        let spec = tree_rect::rect_tree_vega(
+            map,
+            800,
+            600,
+            None,
+            None,
+            &[],
+            TreeRenderOptions::with_alignment(TipAlignment::None),
+        )
+        .unwrap();
+        assert!(track_data(&spec).is_none());
+        assert!(!has_track_legend(&spec));
+    }
+
+    #[test]
+    fn circ_layout_adds_one_track_cell_per_tip_and_a_legend() {
+        let tree = layout_tree();
+        let map = tree.as_object().unwrap();
+        let spec = tree_polar::circ_tree_vega(
+            map,
+            800,
+            600,
+            None,
+            360.0,
+            -90.0,
+            None,
+            &span_tracks(),
+            TreeRenderOptions::default(),
+        )
+        .unwrap();
+        assert_track_layout(&spec);
+    }
+
+    #[test]
+    fn radial_layout_adds_one_track_cell_per_tip_and_a_legend() {
+        let tree = layout_tree();
+        let map = tree.as_object().unwrap();
+        let spec = tree_polar::radial_tree_vega(
+            map,
+            800,
+            600,
+            None,
+            360.0,
+            -90.0,
+            None,
+            &span_tracks(),
+            TreeRenderOptions::default(),
+        )
+        .unwrap();
+        assert_track_layout(&spec);
+    }
+
+    #[test]
+    fn ring_layout_adds_one_track_cell_per_tip_and_a_legend() {
+        let tree = layout_tree();
+        let map = tree.as_object().unwrap();
+        let spec = tree_ring::ring_tree_vega(
+            map,
+            800,
+            600,
+            None,
+            360.0,
+            -90.0,
+            None,
+            &span_tracks(),
+            TreeRenderOptions::default(),
+        )
+        .unwrap();
+        assert_track_layout(&spec);
+    }
+}

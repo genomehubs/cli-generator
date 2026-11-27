@@ -3,11 +3,32 @@
 # Without these, `cargo build` (not via maturin) fails with "undefined symbols"
 # for the PyO3 Python API symbols when crate-type includes cdylib.
 # Maturin handles this automatically; these flags cover manual/IDE builds on macOS.
+#
+# Keep flags here, not in RUSTFLAGS or a shell alias. A different RUSTFLAGS value
+# changes the build fingerprint and rebuilds the whole dependency tree, so the
+# terminal, rust-analyzer, and tasks must all read this file.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "15.4"
+
 [target.x86_64-apple-darwin]
-rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
+rustflags = [
+    "-L",
+    "/Library/Developer/CommandLineTools/usr/lib/clang/17.0.0/lib/darwin",
+    "-C",
+    "link-arg=-undefined",
+    "-C",
+    "link-arg=dynamic_lookup",
+]
 
 [target.aarch64-apple-darwin]
-rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
+rustflags = [
+    "-L",
+    "/Library/Developer/CommandLineTools/usr/lib/clang/17.0.0/lib/darwin",
+    "-C",
+    "link-arg=-undefined",
+    "-C",
+    "link-arg=dynamic_lookup",
+]
 
 # Running `cargo test` directly on macOS requires the Python dylib to be on the
 # dynamic linker path.  Set DYLD_LIBRARY_PATH to the lib directory of the active

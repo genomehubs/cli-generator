@@ -11,14 +11,16 @@ use serde_json::{json, Map, Value};
 
 use super::plot_spec::AxisMeta;
 use super::tree_bars::{
-    bar_thickness_px, tree_bands, value_marks, BandShape, ValueBand, ValueMarks,
+    bar_thickness_px, category_bar_colour, tree_bands, value_marks, BandShape, ValueBand,
+    ValueMarks,
 };
 use super::tree_category::{category_marks, link_rows, parent_by_child, BoxShape};
 use super::tree_layout::{
-    cumulative_depths, label_band_px, label_cap_px, label_width_px, tip_aligned_depths,
-    truncate_label, ultrametric_depths, TipAlignment, TreeBands, TreeLayoutNode, TreeRenderOptions,
-    AUTO_LABEL_SHARE,
+    check_band_budget, cumulative_depths, label_band_px, label_cap_px, label_width_px,
+    tip_aligned_depths, truncate_label, ultrametric_depths, BandKind, TipAlignment, TreeBands,
+    TreeLayoutNode, TreeRenderOptions, AUTO_LABEL_SHARE,
 };
+use super::tree_track::{add_tracks, legacy_value_axis, track_widths, TrackInputs, TreeTrack};
 
 /// Pixel margin between the plot edge and the outermost root, tips, and label band.
 pub(super) const PADDING_PX: f64 = 10.0;
@@ -82,7 +84,7 @@ pub fn layout_rectangular(
         }
     });
     let geometry = Geometry {
-        x_by_id: horizontal_positions(nodes, &topo.depths, width, bands),
+        x_by_id: horizontal_positions(nodes, &topo.depths, width, &bands),
         y_by_id,
         parent_of: topo.parent_of,
         children: topo.children,
@@ -128,8 +130,9 @@ pub fn layout_nodes_from_tree_nodes(tree_nodes: &Map<String, Value>) -> Vec<Tree
 ///
 /// Elbow connectors are emitted as `links` and tip labels as `tips`, both in pixels.
 /// Tip labels are truncated to `options.tip_label_width`, and the label band is sized
-/// to the widest fitted label. When `value_axis` is given, value bars or the colour ramp
-/// sit right of the labels.
+/// to the widest fitted label. Each track in `tracks` gets its own band beside the tips, in
+/// list order. When `value_axis` is given, value bars or the colour ramp sit in their
+/// band beyond the tips. Bands are ordered by `options.band_order`.
 /// Returns an error when the tree has no single root or a branch length is invalid.
 pub fn rect_tree_vega(
     tree_nodes: &Map<String, Value>,
@@ -137,6 +140,7 @@ pub fn rect_tree_vega(
     height: u64,
     title: Option<&str>,
     value_axis: Option<&AxisMeta>,
+    tracks: &[TreeTrack],
     options: TreeRenderOptions,
 ) -> Result<Value, String> {
     let (plot_width, plot_height) = (width as f64, height as f64);
@@ -148,86 +152,150 @@ pub fn rect_tree_vega(
         .unwrap_or_else(|| tip_font_size(plot_height, leaf_count));
     let cap_px = label_cap_px(options.tip_label_width, plot_width, AUTO_LABEL_SHARE);
     let labels = fit_tip_labels(tree_nodes, &leaves, font_size, cap_px);
+    // Ticks sit below the lowest tip, so the rectangular layout reserves no axis band.
+    let band_options = TreeRenderOptions {
+        reserve_axis_labels: false,
+        ..options
+    };
+    let legacy_axis = legacy_value_axis(value_axis, tracks);
     let bands = tree_bands(
         label_band_px(labels.widest_px),
         plot_width,
-        &options,
-        value_axis.is_some(),
+        &band_options,
+        legacy_axis.is_some(),
+        &track_widths(tracks, plot_width),
     );
-    let rect_nodes = layout_rectangular(&nodes, plot_width, plot_height, options.alignment, bands)?;
+    check_band_budget(&bands, plot_width - 2.0 * PADDING_PX)?;
+    let rect_nodes = layout_rectangular(
+        &nodes,
+        plot_width,
+        plot_height,
+        options.alignment,
+        bands.clone(),
+    )?;
     let links = link_rows(&rect_nodes, tree_nodes, options.category_display);
-    let (tips, leaders) =
-        rect_tip_marks(&rect_nodes, plot_width, bands, options.alignment, &labels);
+    let (tips, leaders) = rect_tip_marks(
+        &rect_nodes,
+        plot_width,
+        &bands,
+        options.labels_in_column(),
+        &labels,
+    );
     let mut spec = tree_vega_spec(links, leaders, tips, width, height, title, font_size);
     category_marks(
         tree_nodes,
         &rect_nodes,
         options.category_display,
         BoxShape::Rect,
+        options.dot_style(),
     )
     .insert_into(&mut spec);
-    if let Some(axis) = value_axis {
-        let rect_value_band = RectValueBand {
-            plot_width,
-            plot_height,
-            leaf_count,
-            bands,
-        };
-        rect_value_marks(tree_nodes, &rect_nodes, axis, rect_value_band, &options)
-            .insert_into(&mut spec);
+    let space = RectValueBand {
+        plot_width,
+        plot_height,
+        leaf_count,
+        bands,
+        bar_gap_px: options.bar_gap_px,
+    };
+    let leaf_tips = leaf_points(&rect_nodes);
+    let inputs = TrackInputs {
+        tree_nodes,
+        tips: &leaf_tips,
+        options: &options,
+    };
+    add_tracks(
+        &mut spec,
+        &inputs,
+        tracks,
+        &space.bands.spans(BandKind::Track),
+        |offset, px, gap| rect_band_at(&space, offset, px, gap),
+    );
+    if let Some(axis) = legacy_axis {
+        rect_value_marks(tree_nodes, &rect_nodes, axis, &space, &options)
+            .insert_into(&mut spec, "");
     }
     Ok(spec)
 }
 
 /// Space a rectangular tree leaves for its value band.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct RectValueBand {
     plot_width: f64,
     plot_height: f64,
     leaf_count: usize,
     bands: TreeBands,
+    bar_gap_px: Option<f64>,
 }
 
-/// Value bars, whiskers, or ramp tiles for the leaves of a rectangular layout.
+/// Band geometry for `kind` in a rectangular layout, starting beyond the tips.
 ///
-/// The band occupies the right edge of the plot, past the tip-label band.
-fn rect_value_marks(
-    tree_nodes: &Map<String, Value>,
-    rect_nodes: &[LayoutNode],
-    axis: &AxisMeta,
-    space: RectValueBand,
-    options: &TreeRenderOptions,
-) -> ValueMarks {
-    let start_x = space.plot_width - space.bands.value_px - PADDING_PX;
+/// The band starts after any band nearer the tips in `options.band_order`, and spans the
+/// leaves top to bottom.
+fn rect_band(space: &RectValueBand, kind: BandKind) -> ValueBand {
+    rect_band_at(
+        space,
+        space.bands.offset_px(kind),
+        space.bands.px(kind),
+        space.bar_gap_px,
+    )
+}
+
+/// Band geometry starting `offset` pixels beyond the tips and `band_px` wide, with bars `bar_gap_px` apart.
+///
+/// The band spans the leaves top to bottom.
+fn rect_band_at(
+    space: &RectValueBand,
+    offset: f64,
+    band_px: f64,
+    bar_gap_px: Option<f64>,
+) -> ValueBand {
+    let start_x = tip_edge_x(space.plot_width, &space.bands) + offset;
     let bottom = space.plot_height - PADDING_PX;
     let row_px = if space.leaf_count > 1 {
         (bottom - PADDING_PX) / (space.leaf_count - 1) as f64
     } else {
         space.plot_height
     };
-    let band = ValueBand {
+    ValueBand {
         shape: BandShape::Linear {
             start_x,
             top: PADDING_PX,
             bottom,
         },
-        band_px: space.bands.value_px,
-        thickness_px: bar_thickness_px(row_px),
-    };
+        band_px,
+        thickness_px: bar_thickness_px(row_px, bar_gap_px),
+    }
+}
+
+/// Value bars, whiskers, or ramp tiles for the leaves of a rectangular layout.
+fn rect_value_marks(
+    tree_nodes: &Map<String, Value>,
+    rect_nodes: &[LayoutNode],
+    axis: &AxisMeta,
+    space: &RectValueBand,
+    options: &TreeRenderOptions,
+) -> ValueMarks {
     let tips = leaf_points(rect_nodes);
-    value_marks(tree_nodes, &tips, axis, band, options)
+    value_marks(
+        tree_nodes,
+        &tips,
+        axis,
+        rect_band(space, BandKind::Value),
+        options,
+        category_bar_colour(tree_nodes),
+    )
 }
 
 /// Tip label anchors and dotted leaders for the leaves of a rectangular layout.
 ///
-/// Leaves without a fitted label get no tip or leader. With `TipAlignment::Labels` every
+/// Leaves without a fitted label get no tip or leader. When `in_column` is set every
 /// label moves to the label column and a leader runs from its tip to that column.
 /// Otherwise labels sit just past their tips.
 fn rect_tip_marks(
     rect_nodes: &[LayoutNode],
     plot_width: f64,
-    bands: TreeBands,
-    alignment: TipAlignment,
+    bands: &TreeBands,
+    in_column: bool,
     labels: &TipLabels,
 ) -> (Vec<Value>, Vec<Value>) {
     let label_x = label_column_x(plot_width, bands);
@@ -237,15 +305,12 @@ fn rect_tip_marks(
         .filter(|node| node.is_leaf)
         .filter_map(|node| {
             let text = labels.text.get(&node.taxon_id)?;
-            let x = match alignment {
-                TipAlignment::Labels => {
-                    let leader = leader_path((node.x, node.y), (label_x, node.y));
-                    leaders.push(json!({ "d": leader }));
-                    label_x
-                }
-                TipAlignment::None | TipAlignment::Tips | TipAlignment::Ultrametric => {
-                    node.x + LABEL_OFFSET_PX
-                }
+            let x = if in_column {
+                let leader = leader_path((node.x, node.y), (label_x, node.y));
+                leaders.push(json!({ "d": leader }));
+                label_x
+            } else {
+                node.x + LABEL_OFFSET_PX
             };
             Some(json!({
                 "x": x,
@@ -407,10 +472,10 @@ fn horizontal_positions<'a>(
     nodes: &'a [TreeLayoutNode],
     depths: &HashMap<String, f64>,
     width: f64,
-    bands: TreeBands,
+    bands: &TreeBands,
 ) -> HashMap<&'a str, f64> {
     let max_depth = depths.values().copied().fold(0.0, f64::max);
-    let span = (width - bands.label_px - bands.value_px - 2.0 * PADDING_PX).max(0.0);
+    let span = (width - bands.total_px() - 2.0 * PADDING_PX).max(0.0);
     nodes
         .iter()
         .map(|node| {
@@ -477,9 +542,14 @@ fn rect_node(id: &str, geometry: &Geometry) -> LayoutNode {
     }
 }
 
-/// Horizontal position of the tip label column: the left edge of the label band, plus the label offset.
-fn label_column_x(plot_width: f64, bands: TreeBands) -> f64 {
-    plot_width - bands.label_px - bands.value_px - PADDING_PX + LABEL_OFFSET_PX
+/// Horizontal position of the tips' outer edge, which is the inner edge of the bands beyond the tips.
+fn tip_edge_x(plot_width: f64, bands: &TreeBands) -> f64 {
+    plot_width - bands.total_px() - PADDING_PX
+}
+
+/// Horizontal position of the tip label column, which is the label band's inner edge plus the label offset.
+fn label_column_x(plot_width: f64, bands: &TreeBands) -> f64 {
+    tip_edge_x(plot_width, bands) + bands.offset_px(BandKind::Label) + LABEL_OFFSET_PX
 }
 
 /// Tip positions of the leaves in `nodes`, as `(taxon_id, (x, y))` pairs.
@@ -551,6 +621,7 @@ pub(super) fn fit_tip_labels(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::tree_layout::{Band, TipBandOrder};
     use proptest::prelude::*;
 
     const WIDTH: u64 = 800;
@@ -567,9 +638,10 @@ mod tests {
     /// Label column only, with no value band: the layout the tests were written against.
     fn label_bands() -> TreeBands {
         TreeBands {
-            label_px: WIDTH as f64 * 0.25,
-            value_px: 0.0,
-            axis_px: 0.0,
+            bands: vec![Band {
+                kind: BandKind::Label,
+                px: WIDTH as f64 * 0.25,
+            }],
         }
     }
 
@@ -733,6 +805,7 @@ mod tests {
             HEIGHT,
             Some("Tree"),
             None,
+            &[],
             TreeRenderOptions::with_alignment(TipAlignment::None),
         )
         .unwrap();
@@ -756,6 +829,7 @@ mod tests {
             HEIGHT,
             None,
             None,
+            &[],
             TreeRenderOptions::with_alignment(TipAlignment::None),
         )
         .unwrap();
@@ -843,6 +917,7 @@ mod tests {
             HEIGHT,
             None,
             None,
+            &[],
             TreeRenderOptions::with_alignment(TipAlignment::Labels),
         )
         .unwrap();
@@ -859,6 +934,62 @@ mod tests {
     }
 
     #[test]
+    fn label_and_value_positions_follow_band_offsets_in_either_order() {
+        let label_first = TreeBands {
+            bands: vec![
+                Band {
+                    kind: BandKind::Label,
+                    px: 100.0,
+                },
+                Band {
+                    kind: BandKind::Value,
+                    px: 50.0,
+                },
+            ],
+        };
+        let value_first = TreeBands {
+            bands: vec![
+                Band {
+                    kind: BandKind::Value,
+                    px: 50.0,
+                },
+                Band {
+                    kind: BandKind::Label,
+                    px: 100.0,
+                },
+            ],
+        };
+
+        assert_eq!(tip_edge_x(800.0, &label_first), 640.0);
+        assert_eq!(label_column_x(800.0, &label_first), 644.0);
+        assert_eq!(tip_edge_x(800.0, &value_first), 640.0);
+        assert_eq!(label_column_x(800.0, &value_first), 694.0);
+    }
+
+    #[test]
+    fn value_first_moves_labels_to_column_joined_by_leaders() {
+        let tree_nodes = json!({
+            "root": {"scientific_name": "Root", "children": {"a": true, "b": true}},
+            "a": {"scientific_name": "Alpha", "children": {}, "branch_length": 1.0},
+            "b": {"scientific_name": "Beta", "children": {}, "branch_length": 3.0}
+        });
+        let map = tree_nodes.as_object().unwrap();
+        let options = TreeRenderOptions {
+            band_order: TipBandOrder::ValueFirst,
+            ..TreeRenderOptions::default()
+        };
+
+        let spec = rect_tree_vega(map, WIDTH, HEIGHT, None, None, &[], options).unwrap();
+
+        let tips = spec["data"][1]["values"].as_array().unwrap();
+        let leaders = spec["data"][2]["values"].as_array().unwrap();
+        let label_x = tips[0]["x"].as_f64().unwrap();
+        assert_eq!(tips.len(), 2);
+        assert!(tips.iter().all(|tip| tip["x"].as_f64() == Some(label_x)));
+        assert_eq!(leaders.len(), 2);
+    }
+
+    #[test]
     fn zero_tip_label_width_draws_no_tip_labels() {
         let tree_nodes = json!({
             "root": {"scientific_name": "Root", "children": {"a": true, "b": true}},
@@ -871,7 +1002,7 @@ mod tests {
             ..TreeRenderOptions::default()
         };
 
-        let spec = rect_tree_vega(map, WIDTH, HEIGHT, None, None, options).unwrap();
+        let spec = rect_tree_vega(map, WIDTH, HEIGHT, None, None, &[], options).unwrap();
 
         let tips = spec["data"][1]["values"].as_array().unwrap();
         assert!(tips.is_empty());

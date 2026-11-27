@@ -11,17 +11,20 @@ use std::f64::consts::PI;
 use serde_json::{json, Map, Value};
 
 use super::plot_spec::AxisMeta;
-use super::tree_bars::{bar_thickness_px, tree_bands, value_marks, BandShape, ValueBand};
+use super::tree_bars::{
+    bar_thickness_px, category_bar_colour, tree_bands, value_marks, BandShape, ValueBand,
+};
 use super::tree_category::{category_marks, link_rows, BoxShape};
 use super::tree_layout::{
-    label_band_px, label_cap_px, LabelOrientation, TipAlignment, TreeBands, TreeLayoutNode,
-    TreeRenderOptions, LABEL_BAND_PAD_PX, POLAR_AUTO_LABEL_SHARE,
+    check_band_budget, label_band_px, label_cap_px, BandKind, LabelOrientation, TipAlignment,
+    TreeBands, TreeLayoutNode, TreeRenderOptions, LABEL_BAND_PAD_PX, POLAR_AUTO_LABEL_SHARE,
 };
 use super::tree_rect::{
     fit_tip_labels, layout_nodes_from_tree_nodes, leader_path, leaf_ids, leaf_points,
     spread_positions, tip_font_for_row, topology, tree_vega_spec, LayoutNode, TipLabels, Topology,
     LABEL_OFFSET_PX, PADDING_PX,
 };
+use super::tree_track::{add_tracks, legacy_value_axis, track_widths, TrackInputs, TreeTrack};
 
 /// Radius of the empty centre in circular and ring layouts, in pixels.
 pub(super) const CENTRE_HOLE_PX: f64 = 12.0;
@@ -47,8 +50,9 @@ struct PolarSweep {
 
 /// Build a Vega v6 spec for a circular tree whose leaves span `total_angle` degrees from `start_angle`.
 ///
-/// Angles are in degrees, measured clockwise from the positive x axis. When
-/// `value_axis` is given, value bars or the colour ramp sit outside the leaves.
+/// Angles are in degrees, measured clockwise from the positive x axis. Each track in
+/// `tracks` gets its own band beside the leaves, in list order. When `value_axis` is given,
+/// value bars or the colour ramp sit outside the leaves.
 /// Returns an error when `total_angle` is outside `(0, 360]` or `start_angle` is not finite.
 #[allow(clippy::too_many_arguments)]
 pub fn circ_tree_vega(
@@ -59,6 +63,7 @@ pub fn circ_tree_vega(
     total_angle: f64,
     start_angle: f64,
     value_axis: Option<&AxisMeta>,
+    tracks: &[TreeTrack],
     options: TreeRenderOptions,
 ) -> Result<Value, String> {
     let sweep = PolarSweep {
@@ -67,11 +72,14 @@ pub fn circ_tree_vega(
         connector: Connector::Arc,
         hole_px: CENTRE_HOLE_PX,
     };
-    polar_tree_vega(tree_nodes, width, height, title, sweep, value_axis, options)
+    polar_tree_vega(
+        tree_nodes, width, height, title, sweep, value_axis, tracks, options,
+    )
 }
 
 /// Build a Vega v6 spec for a radial tree whose leaves span `total_angle` degrees from `start_angle`.
 ///
+/// When `tracks` is given, each track gets its own band beside the leaves, in list order.
 /// When `value_axis` is given, value bars or the colour ramp sit outside the leaves.
 /// Returns an error when `total_angle` is outside `(0, 360]` or `start_angle` is not finite.
 #[allow(clippy::too_many_arguments)]
@@ -83,6 +91,7 @@ pub fn radial_tree_vega(
     total_angle: f64,
     start_angle: f64,
     value_axis: Option<&AxisMeta>,
+    tracks: &[TreeTrack],
     options: TreeRenderOptions,
 ) -> Result<Value, String> {
     let sweep = PolarSweep {
@@ -91,13 +100,16 @@ pub fn radial_tree_vega(
         connector: Connector::Ray,
         hole_px: 0.0,
     };
-    polar_tree_vega(tree_nodes, width, height, title, sweep, value_axis, options)
+    polar_tree_vega(
+        tree_nodes, width, height, title, sweep, value_axis, tracks, options,
+    )
 }
 
 /// Lay out a polar tree from a `treeNodes` object and assemble its Vega v6 spec.
 ///
 /// The label band, leaf ring, and tip font depend on each other; [`size_polar_layout`]
 /// settles them before the layout is built.
+#[allow(clippy::too_many_arguments)]
 fn polar_tree_vega(
     tree_nodes: &Map<String, Value>,
     width: u64,
@@ -105,12 +117,14 @@ fn polar_tree_vega(
     title: Option<&str>,
     sweep: PolarSweep,
     value_axis: Option<&AxisMeta>,
+    tracks: &[TreeTrack],
     options: TreeRenderOptions,
 ) -> Result<Value, String> {
     let plot = (width as f64, height as f64);
     let nodes = layout_nodes_from_tree_nodes(tree_nodes);
     let leaves = leaf_ids(&nodes);
-    let value_drawn = value_axis.is_some();
+    let legacy_axis = legacy_value_axis(value_axis, tracks);
+    let value_drawn = legacy_axis.is_some();
     let cap_px = label_cap_px(
         options.tip_label_width,
         plot.0.min(plot.1) / 2.0,
@@ -123,19 +137,20 @@ fn polar_tree_vega(
         sweep,
         &options,
         value_drawn,
+        &track_widths(tracks, plot.0.min(plot.1) / 2.0),
         cap_px,
-    );
+    )?;
     let polar_nodes = layout_polar(
         &nodes,
         plot.0,
         plot.1,
         sweep,
         options.alignment,
-        metrics.bands,
+        metrics.bands.clone(),
     )?;
     let centre = (plot.0 / 2.0, plot.1 / 2.0);
-    let outer = outer_radius(plot.0, plot.1, metrics.bands);
-    let label_radius = outer + LABEL_OFFSET_PX;
+    let outer = outer_radius(plot.0, plot.1, metrics.bands.clone());
+    let label_radius = outer + metrics.bands.offset_px(BandKind::Label) + LABEL_OFFSET_PX;
     let links = link_rows(&polar_nodes, tree_nodes, options.category_display);
     let (tips, leaders) = polar_tip_marks(&polar_nodes, centre, label_radius, &labels, options);
     let mut spec = tree_vega_spec(links, leaders, tips, width, height, title, metrics.font_px);
@@ -144,23 +159,77 @@ fn polar_tree_vega(
         &polar_nodes,
         options.category_display,
         BoxShape::Sector { centre },
+        options.dot_style(),
     )
     .insert_into(&mut spec);
-    if let Some(axis) = value_axis {
-        let band = ValueBand {
-            shape: BandShape::Radial {
+    let leaf_tips = leaf_points(&polar_nodes);
+    let thickness_px = bar_thickness_px(metrics.arc_px, options.bar_gap_px);
+    let inputs = TrackInputs {
+        tree_nodes,
+        tips: &leaf_tips,
+        options: &options,
+    };
+    add_tracks(
+        &mut spec,
+        &inputs,
+        tracks,
+        &metrics.bands.spans(BandKind::Track),
+        |offset, px, gap| {
+            polar_band(
                 centre,
-                start_radius: outer + metrics.bands.label_px,
-                start_angle: sweep.start_angle.to_radians(),
-                sweep: sweep.total_angle.to_radians(),
-            },
-            band_px: metrics.bands.value_px,
-            thickness_px: bar_thickness_px(metrics.arc_px),
-        };
-        let tips = leaf_points(&polar_nodes);
-        value_marks(tree_nodes, &tips, axis, band, &options).insert_into(&mut spec);
+                sweep,
+                outer,
+                outer + offset,
+                px,
+                bar_thickness_px(metrics.arc_px, gap),
+            )
+        },
+    );
+    if let Some(axis) = legacy_axis {
+        let band = polar_band(
+            centre,
+            sweep,
+            outer,
+            outer + metrics.bands.offset_px(BandKind::Value),
+            metrics.bands.px(BandKind::Value),
+            thickness_px,
+        );
+        value_marks(
+            tree_nodes,
+            &leaf_tips,
+            axis,
+            band,
+            &options,
+            category_bar_colour(tree_nodes),
+        )
+        .insert_into(&mut spec, "");
     }
     Ok(spec)
+}
+
+/// Band geometry on the radial track starting at `start_radius` and spanning `band_px`.
+///
+/// Thickness follows the leaf arc, as for value bars. `leaf_radius` is the ring the leaves sit
+/// on, where the thickness is measured as an arc.
+fn polar_band(
+    centre: (f64, f64),
+    sweep: PolarSweep,
+    leaf_radius: f64,
+    start_radius: f64,
+    band_px: f64,
+    thickness_px: f64,
+) -> ValueBand {
+    ValueBand {
+        shape: BandShape::Radial {
+            centre,
+            start_radius,
+            leaf_radius,
+            start_angle: sweep.start_angle.to_radians(),
+            sweep: sweep.total_angle.to_radians(),
+        },
+        band_px,
+        thickness_px,
+    }
 }
 
 /// Most passes spent settling the label band against the tip font.
@@ -174,6 +243,7 @@ const BAND_SETTLE_PX: f64 = 0.5;
 /// Starting from no band and repeating the fit, each band is no larger than the last, so
 /// the sequence settles on the band the labels need at their final font. Labels are then
 /// fitted within that band, so none spill into the value band.
+#[allow(clippy::too_many_arguments)]
 fn size_polar_layout(
     tree_nodes: &Map<String, Value>,
     leaves: &[&str],
@@ -181,10 +251,19 @@ fn size_polar_layout(
     sweep: PolarSweep,
     options: &TreeRenderOptions,
     value_drawn: bool,
+    track_px: &[f64],
     cap_px: f64,
-) -> (PolarMetrics, TipLabels) {
+) -> Result<(PolarMetrics, TipLabels), String> {
     let mut label_px = 0.0;
-    let mut metrics = polar_metrics(plot, sweep, leaves.len(), options, value_drawn, label_px);
+    let mut metrics = polar_metrics(
+        plot,
+        sweep,
+        leaves.len(),
+        options,
+        value_drawn,
+        track_px,
+        label_px,
+    );
     let mut labels = fit_tip_labels(tree_nodes, leaves, metrics.font_px, cap_px);
     for _ in 0..MAX_BAND_PASSES {
         let band_px = label_band_px(labels.widest_px);
@@ -192,15 +271,65 @@ fn size_polar_layout(
             break;
         }
         label_px = band_px;
-        metrics = polar_metrics(plot, sweep, leaves.len(), options, value_drawn, label_px);
+        metrics = polar_metrics(
+            plot,
+            sweep,
+            leaves.len(),
+            options,
+            value_drawn,
+            track_px,
+            label_px,
+        );
         let room_px = cap_px.min(label_px - LABEL_BAND_PAD_PX);
         labels = fit_tip_labels(tree_nodes, leaves, metrics.font_px, room_px);
     }
-    (metrics, labels)
+    let half = plot.0.min(plot.1) / 2.0;
+    check_band_budget(&metrics.bands, half - PADDING_PX)?;
+    Ok((metrics, labels))
+}
+
+/// Arc length in pixels through the middle of the track at `track_index` in a polar tree.
+///
+/// Images on a track are drawn at its middle radius, so planning counts slots on that arc.
+/// The layout is sized the same way drawing does, so planning needs no layout to be built.
+/// The start angle does not change the arc length, so it is not an input. Errors when the bands
+/// do not fit, as drawing would.
+pub(super) fn polar_track_arc_px(
+    tree_nodes: &Map<String, Value>,
+    plot: (f64, f64),
+    total_angle: f64,
+    value_axis: Option<&AxisMeta>,
+    options: &TreeRenderOptions,
+    tracks: &[TreeTrack],
+    track_index: usize,
+) -> Result<f64, String> {
+    let sweep = PolarSweep {
+        total_angle,
+        start_angle: 0.0,
+        connector: Connector::Arc,
+        hole_px: CENTRE_HOLE_PX,
+    };
+    let nodes = layout_nodes_from_tree_nodes(tree_nodes);
+    let leaves = leaf_ids(&nodes);
+    let half = plot.0.min(plot.1) / 2.0;
+    let cap_px = label_cap_px(options.tip_label_width, half, POLAR_AUTO_LABEL_SHARE);
+    let value_drawn = legacy_value_axis(value_axis, tracks).is_some();
+    let (metrics, _) = size_polar_layout(
+        tree_nodes,
+        &leaves,
+        plot,
+        sweep,
+        options,
+        value_drawn,
+        &track_widths(tracks, half),
+        cap_px,
+    )?;
+    let outer = outer_radius(plot.0, plot.1, metrics.bands.clone());
+    Ok(metrics.bands.track_centre_radius(outer, track_index) * total_angle.to_radians())
 }
 
 /// Bands, leaf arc length, and tip font for a polar layout of `plot` pixels with `label_px` of label space.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct PolarMetrics {
     bands: TreeBands,
     /// Arc length in pixels between neighbouring leaves on the leaf ring.
@@ -215,11 +344,12 @@ fn polar_metrics(
     leaf_count: usize,
     options: &TreeRenderOptions,
     value_drawn: bool,
+    track_px: &[f64],
     label_px: f64,
 ) -> PolarMetrics {
     let half = plot.0.min(plot.1) / 2.0;
-    let bands = tree_bands(label_px, half, options, value_drawn);
-    let outer = outer_radius(plot.0, plot.1, bands);
+    let bands = tree_bands(label_px, half, options, value_drawn, track_px);
+    let outer = outer_radius(plot.0, plot.1, bands.clone());
     let arc_px = outer * sweep.total_angle.to_radians() / leaf_count.max(1) as f64;
     let font_px = options
         .font_size
@@ -233,9 +363,9 @@ fn polar_metrics(
 
 /// Tip label anchors and dotted leaders for the leaves of a polar layout.
 ///
-/// Leaves without a fitted label get no tip or leader. With `TipAlignment::Labels` every
-/// label sits on a shared ring just beyond the outer ring, and a leader runs from its tip
-/// out to that ring. Otherwise labels sit just past their tips.
+/// Leaves without a fitted label get no tip or leader. When `options.labels_in_column()`
+/// every label sits on a shared ring beyond the bands, and a leader runs from its tip out
+/// to that ring. Otherwise labels sit just past their tips.
 fn polar_tip_marks(
     polar_nodes: &[LayoutNode],
     centre: (f64, f64),
@@ -251,20 +381,19 @@ fn polar_tip_marks(
             let text = labels.text.get(&node.taxon_id)?;
             let angle = (node.y - centre.1).atan2(node.x - centre.0);
             let (rotation, align) = label_orientation(angle, options.label_orientation);
-            let (x, y) = match options.alignment {
-                TipAlignment::Labels => {
-                    let anchor = (
-                        centre.0 + label_radius * angle.cos(),
-                        centre.1 + label_radius * angle.sin(),
-                    );
-                    let leader = leader_path((node.x, node.y), anchor);
-                    leaders.push(json!({ "d": leader }));
-                    anchor
-                }
-                TipAlignment::None | TipAlignment::Tips | TipAlignment::Ultrametric => (
+            let (x, y) = if options.labels_in_column() {
+                let anchor = (
+                    centre.0 + label_radius * angle.cos(),
+                    centre.1 + label_radius * angle.sin(),
+                );
+                let leader = leader_path((node.x, node.y), anchor);
+                leaders.push(json!({ "d": leader }));
+                anchor
+            } else {
+                (
                     node.x + LABEL_OFFSET_PX * angle.cos(),
                     node.y + LABEL_OFFSET_PX * angle.sin(),
-                ),
+                )
             };
             Some(json!({
                 "x": x,
@@ -334,7 +463,7 @@ pub(super) fn validate_angles(total_angle: f64, start_angle: f64) -> Result<(), 
 /// Radius of the leaf ring, leaving room outside it for the tip labels, value band, axis labels, and plot padding.
 fn outer_radius(width: f64, height: f64, bands: TreeBands) -> f64 {
     let half = width.min(height) / 2.0;
-    (half - bands.label_px - bands.value_px - bands.axis_px - PADDING_PX).max(0.0)
+    (half - bands.total_px() - PADDING_PX).max(0.0)
 }
 
 /// Scale each node's cumulative depth onto `[hole, outer]`, so the root sits at `hole`.
@@ -452,6 +581,9 @@ pub(super) fn label_orientation(angle: f64, orientation: LabelOrientation) -> (f
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::tree_layout::Band;
+    use crate::report::tree_layout::TipBandOrder;
+    use crate::report::tree_phylopic::{CreditMode, PhylopicTrack};
     use proptest::prelude::*;
 
     const WIDTH: f64 = 800.0;
@@ -502,9 +634,10 @@ mod tests {
     /// Label band only, with no value or axis band: the layout the tests were written against.
     fn label_bands() -> TreeBands {
         TreeBands {
-            label_px: 0.25 * WIDTH.min(HEIGHT) / 2.0,
-            value_px: 0.0,
-            axis_px: 0.0,
+            bands: vec![Band {
+                kind: BandKind::Label,
+                px: 0.25 * WIDTH.min(HEIGHT) / 2.0,
+            }],
         }
     }
 
@@ -586,6 +719,29 @@ mod tests {
         let outer = outer_radius(WIDTH, HEIGHT, label_bands());
         assert!((radius_of(by_id(&laid_out, "b")) - outer).abs() < 1e-9);
         assert!((radius_of(by_id(&laid_out, "a1")) - outer * 2.0 / 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn track_arc_px_for_a_phylopic_track_shrinks_as_the_image_grows_but_stays_positive() {
+        let options = TreeRenderOptions::default();
+        let nodes = Map::new();
+        let arc_for = |size_px: f64| {
+            let tracks = [TreeTrack::Phylopic(PhylopicTrack {
+                rank: "genus".to_string(),
+                size_px,
+                credits: CreditMode::Footer,
+                rotate: false,
+                scale_on_rotate: true,
+            })];
+            polar_track_arc_px(&nodes, (1200.0, 1200.0), 330.0, None, &options, &tracks, 0).unwrap()
+        };
+        let small = arc_for(30.0);
+        let large = arc_for(80.0);
+        assert!(large > 0.0, "arc at 80 px was {large}");
+        assert!(
+            large < small,
+            "arc at 80 px ({large}) should be below arc at 30 px ({small})"
+        );
     }
 
     #[test]
@@ -713,6 +869,7 @@ mod tests {
             360.0,
             -90.0,
             None,
+            &[],
             TreeRenderOptions::with_alignment(TipAlignment::Labels),
         )
         .unwrap();
@@ -734,6 +891,32 @@ mod tests {
     }
 
     #[test]
+    fn value_first_places_labels_on_shared_ring_with_leaders() {
+        let tree_nodes = json!({
+            "r": {"scientific_name": "Root", "children": {"a": true, "b": true}},
+            "a": {"scientific_name": "Alpha", "children": {}, "branch_length": 1.0},
+            "b": {"scientific_name": "Beta", "children": {}, "branch_length": 3.0}
+        });
+        let map = tree_nodes.as_object().unwrap();
+        let options = TreeRenderOptions {
+            band_order: TipBandOrder::ValueFirst,
+            ..TreeRenderOptions::default()
+        };
+
+        let spec = circ_tree_vega(map, 800, 600, None, 360.0, -90.0, None, &[], options).unwrap();
+
+        let tips = spec["data"][1]["values"].as_array().unwrap();
+        let leaders = spec["data"][2]["values"].as_array().unwrap();
+        let (cx, cy) = centre();
+        assert_eq!(leaders.len(), 2);
+        let radii: Vec<f64> = tips
+            .iter()
+            .map(|tip| (tip["x"].as_f64().unwrap() - cx).hypot(tip["y"].as_f64().unwrap() - cy))
+            .collect();
+        assert!((radii[0] - radii[1]).abs() < 1e-6);
+    }
+
+    #[test]
     fn settled_label_band_matches_fitted_labels() {
         let tree_nodes = json!({
             "r": {"scientific_name": "Root", "children": {"a": true, "b": true, "c": true}},
@@ -749,7 +932,7 @@ mod tests {
             connector: Connector::Arc,
             hole_px: CENTRE_HOLE_PX,
         };
-        for cap_px in [400.0, 60.0] {
+        for cap_px in [120.0, 60.0] {
             let (metrics, labels) = size_polar_layout(
                 map,
                 &leaves,
@@ -757,11 +940,13 @@ mod tests {
                 sweep,
                 &TreeRenderOptions::default(),
                 true,
+                &[],
                 cap_px,
-            );
+            )
+            .unwrap();
             assert!(labels.widest_px <= cap_px);
             let band = label_band_px(labels.widest_px);
-            assert!((metrics.bands.label_px - band).abs() < BAND_SETTLE_PX);
+            assert!((metrics.bands.px(BandKind::Label) - band).abs() < BAND_SETTLE_PX);
         }
     }
 

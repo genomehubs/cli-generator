@@ -14,12 +14,11 @@
 use std::collections::{BTreeSet, HashMap};
 
 use genomehubs_query::query::chain::{chain_ref_errors, ChainRef, NamedQuerySpec};
-use genomehubs_query::query::{SearchIndex, SearchQuery};
+use genomehubs_query::query::{parse_attribute_expression, SearchIndex, SearchQuery};
 use serde_json::{json, Map, Value as JsonValue};
 use serde_yaml::{Mapping, Value as YamlValue};
 
 use crate::es_metadata::MetadataCache;
-use crate::report::filter_expr::{parse_filter_string, FilterTerm};
 use crate::AppState;
 
 /// Returns the cache group key (also the index name in the attributes index) for a search index.
@@ -299,29 +298,16 @@ fn named_query_names(query: &SearchQuery) -> (Vec<NamedQueryNames>, Vec<String>)
             continue;
         }
         let index = spec.index.as_ref().unwrap_or(&query.index);
-        match parse_filter_string(expr) {
-            Ok(terms) => names.push(NamedQueryNames {
+        match parse_attribute_expression(expr) {
+            Ok(expression) => names.push(NamedQueryNames {
                 key: key.clone(),
                 group_key: index_key(index),
-                names: terms
-                    .iter()
-                    .map(|term| filter_term_field(term).to_string())
-                    .collect(),
+                names: vec![expression.name],
             }),
             Err(message) => errors.push(format!("named query '{key}': {message}")),
         }
     }
     (names, errors)
-}
-
-/// Returns the field name a filter term refers to.
-fn filter_term_field(term: &FilterTerm) -> &str {
-    match term {
-        FilterTerm::NumericRange { field, .. }
-        | FilterTerm::AggRange { field, .. }
-        | FilterTerm::KeywordMatch { field, .. }
-        | FilterTerm::Exists { field } => field,
-    }
 }
 
 /// Returns the names error for one named query, prefixed with its key, or `None` when all names are known.
@@ -643,7 +629,7 @@ mod tests {
     #[test]
     fn named_query_filter_parse_error_is_reported() {
         let query = report_query(
-            "index: taxon\nnamed_queries:\n  queryA:\n    filter_expr: genome_size>abc\n",
+            "index: taxon\nnamed_queries:\n  queryA:\n    filter_expr: genome_size>1 AND c_value>2\n",
         );
         let (named, errors) = named_query_names(&query);
         assert!(named.is_empty());

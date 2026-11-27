@@ -6,18 +6,28 @@
 
 pub mod axis;
 pub mod bounds;
+pub mod cat_alias;
+pub mod cat_select;
 pub mod display;
 pub mod hybrid;
 pub mod layout;
+pub mod palette;
 pub mod plot_spec;
 pub mod positional;
 pub mod spec_builder;
+pub mod tree_bar_track;
 pub mod tree_bars;
 pub mod tree_category;
+pub mod tree_heatmap;
 pub mod tree_layout;
+pub mod tree_phylopic;
 pub mod tree_polar;
+pub mod tree_ramp;
 pub mod tree_rect;
 pub mod tree_ring;
+pub mod tree_stacked;
+pub mod tree_track;
+pub mod tree_value_axis;
 
 pub use axis::{
     AxisOpts, AxisRole, AxisSpec, AxisSummary, DateInterval, Scale, SortMode, ValueType,
@@ -80,7 +90,7 @@ impl ReportType {
             Self::Histogram => &["x"],
             Self::Scatter => &["x", "y"],
             Self::Map => &[],
-            Self::Tree => &["rank"],
+            Self::Tree => &[],
             Self::CountPerRank => &["query"],
             Self::Sources => &[],
             Self::Arc => &["x"],
@@ -117,7 +127,6 @@ pub fn report_yaml_from_url_params(url: &str) -> Result<(String, String, String)
         ("x", "x"),
         ("y", "y"),
         ("cat", "cat"),
-        ("rank", "rank"),
         ("xOpts", "x_opts"),
         ("yOpts", "y_opts"),
         ("catOpts", "cat_opts"),
@@ -179,6 +188,7 @@ pub fn plot_spec_to_render_json(input: &str) -> String {
 /// `font_size` and `font_scale` are resolved against the canvas. Setting both is an error.
 /// A `category_display` mode that does not suit `style` is also an error.
 fn tree_render_options(
+    display: &serde_json::Value,
     tree: &serde_json::Value,
     style: &str,
     width: f64,
@@ -189,12 +199,7 @@ fn tree_render_options(
     let label_orientation = tree_layout::LabelOrientation::parse(
         tree.get("label_orientation").and_then(|v| v.as_str()),
     )?;
-    let font_size = tree_layout::resolve_font_size(
-        tree.get("font_size").and_then(|v| v.as_f64()),
-        tree.get("font_scale").and_then(|v| v.as_f64()),
-        width,
-        height,
-    )?;
+    let font_size = tree_font_size(display, tree, width, height)?;
     let category_display = tree_layout::CategoryDisplay::resolve(
         tree.get("category_display").and_then(|v| v.as_str()),
         style == "ring",
@@ -205,16 +210,80 @@ fn tree_render_options(
     );
     let tip_label_width =
         tree_layout::resolve_tip_label_width(tree.get("tip_label_width").and_then(|v| v.as_f64()))?;
+    let band_order = tree_layout::TipBandOrder::parse(band_order_names(tree)?.as_deref())?;
     Ok(tree_layout::TreeRenderOptions {
         alignment,
+        band_order,
         label_orientation,
         font_size,
         category_display,
         value_display,
         tip_label_width,
         reserve_axis_labels: tree.get("total_angle").and_then(|v| v.as_f64()) != Some(360.0),
-        hide_error_bars: flag(tree, "hide_error_bars"),
+        error_bar_width: tree_layout::parse_error_bar_width(tree)?.unwrap_or_default(),
+        bar_gap_px: tree_layout::resolve_bar_gap_px(tree_layout::optional_number(
+            tree,
+            "bar_gap_px",
+        )?)?,
+        ramp: tree_ramp::parse_ramp_colours(tree.get("ramp").and_then(|ramp| ramp.get("colours")))?,
+        track_gap_px: tree_layout::resolve_track_gap_px(tree_layout::optional_number(
+            tree,
+            "track_gap_px",
+        )?)?,
+        dot_size_px: tree_layout::resolve_dot_size_px(tree_layout::optional_number(
+            tree,
+            "dot_size_px",
+        )?)?,
+        hide_tip_dots: false,
     })
+}
+
+/// Read `band_order` from the tree options as a list of names; `None` when it is absent or null.
+///
+/// Errors when the value is not a list of strings. Names are checked by `TipBandOrder::parse`.
+fn band_order_names(tree: &serde_json::Value) -> Result<Option<Vec<&str>>, String> {
+    let Some(value) = tree.get("band_order").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let entries = value
+        .as_array()
+        .ok_or("band_order must be a list of \"label\" and \"value\"")?;
+    entries
+        .iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .ok_or_else(|| "band_order entries must be strings".to_string())
+        })
+        .collect::<Result<Vec<&str>, String>>()
+        .map(Some)
+}
+
+/// Tree label font size in pixels.
+///
+/// `display.tree` `font_size` or `font_scale` wins. When neither is set, the top-level
+/// `display.font_size` applies in pixels, as the Vega-Lite renderer uses it.
+fn tree_font_size(
+    display: &serde_json::Value,
+    tree: &serde_json::Value,
+    width: f64,
+    height: f64,
+) -> Result<Option<f64>, String> {
+    let tree_size = tree_layout::resolve_font_size(
+        tree.get("font_size").and_then(|v| v.as_f64()),
+        tree.get("font_scale").and_then(|v| v.as_f64()),
+        width,
+        height,
+    )?;
+    if tree_size.is_some() {
+        return Ok(tree_size);
+    }
+    tree_layout::resolve_font_size(
+        display.get("font_size").and_then(|v| v.as_f64()),
+        None,
+        width,
+        height,
+    )
 }
 
 /// Value display for `style`; `arc` has no rectangular form, so it falls back to `bar` on `rect`.
@@ -228,13 +297,8 @@ fn rect_value_display(
     value_display
 }
 
-/// Read a boolean `key` from a tree display object; a missing or non-boolean value is `false`.
-fn flag(tree: &serde_json::Value, key: &str) -> bool {
-    tree.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
-}
-
 /// Read the value axis from the spec's `y` entry; `None` when the entry is absent or null.
-fn tree_value_axis(spec_val: &serde_json::Value) -> Result<Option<plot_spec::AxisMeta>, String> {
+fn y_axis_meta(spec_val: &serde_json::Value) -> Result<Option<plot_spec::AxisMeta>, String> {
     match spec_val.get("y") {
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(axis) => serde_json::from_value(axis.clone())
@@ -243,15 +307,79 @@ fn tree_value_axis(spec_val: &serde_json::Value) -> Result<Option<plot_spec::Axi
     }
 }
 
+/// Read each value-track field's axis from `/data/valueAxes`; empty when absent or null.
+fn value_axes(
+    spec_val: &serde_json::Value,
+) -> Result<std::collections::BTreeMap<String, plot_spec::AxisMeta>, String> {
+    match spec_val.pointer("/data/valueAxes") {
+        None | Some(serde_json::Value::Null) => Ok(std::collections::BTreeMap::new()),
+        Some(axes) => {
+            serde_json::from_value(axes.clone()).map_err(|e| format!("invalid valueAxes: {e}"))
+        }
+    }
+}
+
+/// Add a legend for each category-track field, skipping a field that repeats the axis legend.
+fn add_track_legends(
+    spec: &mut serde_json::Value,
+    track_legends: &[(String, Vec<(String, String)>)],
+    axis_field: Option<&str>,
+) {
+    for (index, (field, entries)) in track_legends.iter().enumerate() {
+        if axis_field == Some(field.as_str()) {
+            continue;
+        }
+        let scale = format!("{}_track{index}", tree_category::CATEGORY_SCALE);
+        tree_category::add_category_legend(spec, entries, field, &scale);
+    }
+}
+
+/// Ordered legend labels of a category-track `field` from `/data/treeCatLabels`; empty when absent.
+fn tree_cat_labels(spec_val: &serde_json::Value, field: &str) -> Vec<String> {
+    spec_val
+        .pointer("/data/treeCatLabels")
+        .and_then(|labels| labels.get(field))
+        .and_then(serde_json::Value::as_array)
+        .map(|labels| {
+            labels
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether tip dots would repeat a category track: the dots colour by the report's category field,
+/// so a category track on that same field already shows them.
+fn dots_repeat_category_track(
+    spec_val: &serde_json::Value,
+    tracks: &[tree_track::TreeTrack],
+) -> bool {
+    let Some(dot_field) = spec_val
+        .pointer("/data/catBounds/field")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return false;
+    };
+    tree_track::category_track_fields(tracks).contains(&dot_field)
+}
+
 /// Convert a tree `PlotSpec` JSON string into a Vega v6 specification JSON string.
 ///
 /// Chooses the layout from `display.tree`: `tree_style` is `"rect"` (default), `"circ"`, `"radial"`, or `"ring"`.
 /// `total_angle` (default `360.0`) applies to `"circ"`, `"radial"`, and `"ring"`. `start_angle` (default `-90.0`) applies to `"circ"`, `"radial"`, and `"ring"`.
 /// `tip_alignment` is `"none"` (default), `"tips"`, `"ultrametric"`, or `"labels"`. It applies to `"rect"`, `"circ"`, and `"radial"`.
+/// `band_order` is `["label", "value"]` (default) or `["value", "label"]`, the tip-side bands listed from the tips outward. It applies to `"rect"`, `"circ"`, and `"radial"`; `"ring"` has no tip labels.
 /// `label_orientation` is `"flip"` (default) or `"continuous"`. It applies to `"circ"`, `"radial"`, and `"ring"`.
 /// `font_size` sets label size in pixels, and `font_scale` sets it as a share of the shorter canvas side. Set at most one.
+/// When neither is set on `display.tree`, the top-level `display.font_size` is used in pixels.
 /// `value_display` is `"bar"` (default), `"arc"` (falls back to `"bar"` on `"rect"`), `"ramp"`, or `"none"`. It draws the spec's `y` axis as bars, arcs, or a colour ramp with a legend.
-/// `tip_label_width` caps tip label width in pixels; `0` hides tip labels. `hide_error_bars` is a boolean that defaults to `false`.
+/// `tip_label_width` caps tip label width in pixels; `0` hides tip labels. `error_bar_width` sets the length in pixels of the min and max markers on value bar error bars: `0` draws no error bars, `1` draws a bare line, and unset keeps markers as tall as the bar. `hide_error_bars: true` is the same as `error_bar_width: 0`.
+/// `bar_gap_px` sets the gap between adjacent bars or arcs in pixels; `0` fills the row and unset keeps the default fill. `ramp.colours` is a two-colour hex array (low, high) for value ramp tiles and heatmaps.
+/// `tracks` is an optional list of tip tracks, drawn in list order in every layout. Each band sits beside the tips, before the value band. Each entry has a `kind`. `"binary"` has a required `field` and optional `colours` (a two-colour array: present, absent) and `width_px`; it draws one present/absent cell per tip. `"stacked"` has a required `fields` list and optional `width_px`, `total`, or `max_total`; each entry is a field name or an object with `field`, `label`, and `colour` (`name` and `color` are aliases). It draws one bar per tip, split by field share. `"heatmap"` has a required `fields` list and optional `width_px`, `scale` (`"linear"`, `"log10"`, `"log2"`, or `"sqrt"`), `min`, `max` (which override the data extremes; `min` must be below `max`), and `colours` (a two-colour hex array); it draws one coloured cell per tip and field on one shared domain, with one colour ramp legend whose title wraps the field names. `"value"` draws the spec's `y` axis per tip, with optional `display` (`"bar"` default, `"arc"`, or `"ramp"`), `width_px` (defaults to a share of the layout), `colour` (`"category"` default, `"palette"`, or a `#rrggbb` colour), `bar_gap_px`, `hide_error_bars`, and `error_bar_width` (per-track overrides of the top-level options); a ramp track adds its own legend. `"category"` draws each tip's category colour as one cell, with optional `width_px`, `colour` (same options), `bin_count`, and `show_other`. When any `"value"` track is listed, it replaces the legacy `value_display` band, and a `"value"` track needs a `y` axis.
+/// A `"phylopic"` track has a required `rank` and optional `size_px` (default `16`). It draws the PhyloPic image stored on each node of that rank, so it needs images attached from the API. It is supported on every tree style, and at most one is allowed per tree. `rotate: true` turns each image to point outward; it applies to `"circ"`, `"radial"`, and `"ring"` only, and errors on other styles. `scale_on_rotate: false` keeps turned images at their upright size instead of shrinking them to fit; it needs `rotate: true`.
+/// The tip bands (tracks, label, and value band) must fit within 90% of the space beside the tips; a larger budget is an error.
 /// Circular layouts reserve space for axis labels when gridlines are drawn, unless `total_angle` is explicitly `360`.
 /// A spec without `treeNodes` yields an empty tree sized from `display`.
 /// Returns an error JSON on failure, including an unknown `tree_style`.
@@ -289,25 +417,69 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
         .and_then(|v| v.as_object())
         .cloned()
         .unwrap_or_default();
-    let options = match tree_render_options(tree, style, width as f64, height as f64) {
+    let mut options = match tree_render_options(display, tree, style, width as f64, height as f64) {
         Ok(options) => options,
         Err(e) => return serde_json::json!({"error": e}).to_string(),
     };
-    let value_axis = match tree_value_axis(spec_val) {
+    let palette = match palette::categorical_palette(display.get("color_scheme")) {
+        Ok(palette) => palette,
+        Err(e) => return serde_json::json!({"error": e}).to_string(),
+    };
+    let mut tracks = match tree_track::parse_tree_tracks(tree, &palette) {
+        Ok(track) => track,
+        Err(e) => return serde_json::json!({"error": e}).to_string(),
+    };
+    if let Err(e) = tree_track::check_phylopic_rotation(&tracks, style) {
+        return serde_json::json!({"error": e}).to_string();
+    }
+    let value_axis = match y_axis_meta(spec_val) {
         Ok(axis) => axis,
         Err(e) => return serde_json::json!({"error": e}).to_string(),
     };
     let value_axis = value_axis.as_ref();
+    let field_axes = match value_axes(spec_val) {
+        Ok(axes) => axes,
+        Err(e) => return serde_json::json!({"error": e}).to_string(),
+    };
+    tree_track::attach_value_axes(&mut tracks, &field_axes);
+    options.hide_tip_dots = dots_repeat_category_track(spec_val, &tracks);
+    let track_legends: Vec<(String, Vec<(String, String)>)> =
+        tree_track::category_track_fields(&tracks)
+            .into_iter()
+            .map(|field| {
+                let labels = tree_cat_labels(spec_val, field);
+                let names = spec_val
+                    .pointer("/data/treeCatNames")
+                    .and_then(|names| names.get(field));
+                let entries = tree_category::annotate_field_colours(
+                    &mut tree_nodes,
+                    field,
+                    &labels,
+                    names,
+                    &palette,
+                );
+                (field.to_string(), entries)
+            })
+            .collect();
     let legend = tree_category::annotate_category_colours(
         &mut tree_nodes,
         spec_val.pointer("/data/catBounds"),
+        &palette,
     );
-    let legend_title = spec_val
+    let axis_field = spec_val
         .pointer("/data/catBounds/field")
-        .and_then(|v| v.as_str())
-        .unwrap_or("category");
+        .and_then(|v| v.as_str());
+    let legend_title = axis_field.unwrap_or("category");
     let rendered = match style {
-        "rect" => tree_rect::rect_tree_vega(&tree_nodes, width, height, title, value_axis, options),
+        "rect" => tree_rect::rect_tree_vega(
+            &tree_nodes,
+            width,
+            height,
+            title,
+            value_axis,
+            &tracks,
+            options,
+        ),
         "circ" => tree_polar::circ_tree_vega(
             &tree_nodes,
             width,
@@ -316,6 +488,7 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
             total_angle,
             start_angle,
             value_axis,
+            &tracks,
             options,
         ),
         "radial" => tree_polar::radial_tree_vega(
@@ -326,6 +499,7 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
             total_angle,
             start_angle,
             value_axis,
+            &tracks,
             options,
         ),
         "ring" => tree_ring::ring_tree_vega(
@@ -336,22 +510,126 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
             total_angle,
             start_angle,
             value_axis,
+            &tracks,
             options,
         ),
         other => Err(format!("unknown tree_style: {other}")),
     };
     match rendered {
         Ok(mut spec) => {
-            tree_category::add_category_legend(&mut spec, &legend, legend_title);
-            if let Some(axis) =
-                value_axis.filter(|_| options.value_display == tree_layout::ValueDisplay::Ramp)
+            tree_category::add_category_legend(
+                &mut spec,
+                &legend,
+                legend_title,
+                tree_category::CATEGORY_SCALE,
+            );
+            add_track_legends(&mut spec, &track_legends, axis_field);
+            if let Some(axis) = tree_track::legacy_value_axis(value_axis, &tracks)
+                .filter(|_| options.value_display == tree_layout::ValueDisplay::Ramp)
             {
-                tree_bars::add_ramp_legend(&mut spec, axis);
+                tree_bars::add_ramp_legend(&mut spec, axis, options.ramp, tree_bars::RAMP_SCALE);
             }
             spec.to_string()
         }
         Err(e) => serde_json::json!({"error": e}).to_string(),
     }
+}
+
+/// Plan the PhyloPic images of a tree `PlotSpec` that has a `phylopic` track.
+///
+/// Returns `Ok(None)` when the tree has no `phylopic` track. Otherwise the plan has as many slots as
+/// images fit beside the tips: the ring length comes from the same layout sizing that drawing uses,
+/// divided by the track's `size_px`. Candidates are the nodes of the track's `rank`, each with its
+/// position around the ring. Errors for invalid options and for unknown tree styles.
+pub fn tree_phylopic_plan(
+    spec_val: &serde_json::Value,
+) -> Result<Option<tree_phylopic::PhylopicSlotPlan>, String> {
+    let display = spec_val.get("display").unwrap_or(&serde_json::Value::Null);
+    let width = display.get("width").and_then(|v| v.as_u64()).unwrap_or(600) as f64;
+    let height = display
+        .get("height")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(400) as f64;
+    let tree = display.get("tree").unwrap_or(&serde_json::Value::Null);
+    let style = tree
+        .get("tree_style")
+        .and_then(|v| v.as_str())
+        .unwrap_or("rect");
+    let total_angle = tree
+        .get("total_angle")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(360.0);
+    let palette = palette::categorical_palette(display.get("color_scheme"))?;
+    let tracks = tree_track::parse_tree_tracks(tree, &palette)?;
+    let Some((track_index, track)) = tree_track::phylopic_track(&tracks) else {
+        return Ok(None);
+    };
+    tree_track::check_phylopic_rotation(&tracks, style)?;
+    let options = tree_render_options(display, tree, style, width, height)?;
+    let no_nodes = serde_json::Map::new();
+    let tree_nodes = spec_val
+        .pointer("/data/treeNodes")
+        .and_then(serde_json::Value::as_object)
+        .unwrap_or(&no_nodes);
+    let value_axis = y_axis_meta(spec_val)?;
+    let (spacing, extent_px, wraps) = match style {
+        "rect" => (
+            tree_phylopic::RingSpacing::Linear,
+            height - 2.0 * tree_rect::PADDING_PX,
+            false,
+        ),
+        "circ" | "radial" => (
+            tree_phylopic::RingSpacing::Angular,
+            tree_polar::polar_track_arc_px(
+                tree_nodes,
+                (width, height),
+                total_angle,
+                value_axis.as_ref(),
+                &options,
+                &tracks,
+                track_index,
+            )?,
+            total_angle >= 360.0,
+        ),
+        "ring" => (
+            tree_phylopic::RingSpacing::Angular,
+            tree_ring::ring_track_arc_px(
+                (width, height),
+                total_angle,
+                value_axis.as_ref(),
+                &options,
+                &tracks,
+                track_index,
+            )?,
+            total_angle >= 360.0,
+        ),
+        other => {
+            return Err(format!(
+                "phylopic tracks are not supported for tree_style \"{other}\"; use rect, circ, radial, or ring"
+            ))
+        }
+    };
+    let candidates = tree_phylopic::ring_candidates(tree_nodes, spacing, &track.rank)?;
+    let plan = tree_phylopic::PhylopicSlotPlan::new(candidates, extent_px, track.size_px);
+    Ok(Some(if wraps { plan.wrap_around() } else { plan }))
+}
+
+/// Whether the spec's `phylopic` track turns its images, so their SVG markup must be attached.
+///
+/// Reads the track's `rotate` key directly. Invalid tracks report as not rotating; `tree_phylopic_plan` reports them.
+pub fn tree_phylopic_rotates(spec_val: &serde_json::Value) -> bool {
+    let tree = spec_val
+        .pointer("/display/tree")
+        .unwrap_or(&serde_json::Value::Null);
+    tree.get("tracks")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|tracks| {
+            tracks.iter().find(|track| {
+                track.get("kind").and_then(serde_json::Value::as_str) == Some("phylopic")
+            })
+        })
+        .and_then(|track| tree_phylopic::parse_phylopic_track(track).ok())
+        .is_some_and(|track| track.rotate)
 }
 
 /// Return the `PlotSpec` object from a bare spec or a full `/report` response.
@@ -3414,6 +3692,27 @@ mod tests {
     }
 
     #[test]
+    fn render_dispatch_rejects_unknown_band_order() {
+        let out = tree_vega_for(serde_json::json!({"band_order": ["value", "track"]}));
+        assert!(out["error"].as_str().unwrap().contains("band_order"));
+    }
+
+    #[test]
+    fn render_dispatch_accepts_value_first_for_every_style() {
+        for style in ["rect", "circ", "radial"] {
+            let out = tree_vega_for(
+                serde_json::json!({"tree_style": style, "band_order": ["value", "label"]}),
+            );
+            assert!(out.get("error").is_none(), "{style}: {out}");
+            assert_eq!(out["data"][2]["name"], "leaders");
+        }
+        let ring = tree_vega_for(
+            serde_json::json!({"tree_style": "ring", "band_order": ["value", "label"]}),
+        );
+        assert!(ring.get("error").is_none(), "ring: {ring}");
+    }
+
+    #[test]
     fn render_dispatch_applies_font_size_to_every_style() {
         for style in ["rect", "circ", "radial"] {
             let out = tree_vega_for(serde_json::json!({"tree_style": style, "font_size": 8}));
@@ -3426,11 +3725,104 @@ mod tests {
     }
 
     #[test]
+    fn render_dispatch_uses_display_font_size_when_tree_font_unset() {
+        let spec = serde_json::json!({
+            "report_type": "tree",
+            "display": {"width": 800, "height": 600, "font_size": 9, "tree": {}},
+            "data": {"treeNodes": {
+                "r": {"children": {"a": {}}},
+                "a": {"scientific_name": "A", "branch_length": 1.0}
+            }}
+        });
+        let out: serde_json::Value =
+            serde_json::from_str(&plot_spec_to_render_json(&spec.to_string())).unwrap();
+        assert!(out.get("error").is_none(), "{out}");
+        assert!(
+            out.to_string().contains("\"fontSize\":{\"value\":9.0}"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn render_dispatch_prefers_tree_font_size_over_display_font_size() {
+        let spec = serde_json::json!({
+            "report_type": "tree",
+            "display": {"width": 800, "height": 600, "font_size": 9, "tree": {"font_size": 7}},
+            "data": {"treeNodes": {
+                "r": {"children": {"a": {}}},
+                "a": {"scientific_name": "A", "branch_length": 1.0}
+            }}
+        });
+        let out: serde_json::Value =
+            serde_json::from_str(&plot_spec_to_render_json(&spec.to_string())).unwrap();
+        assert!(
+            out.to_string().contains("\"fontSize\":{\"value\":7.0}"),
+            "{out}"
+        );
+        assert!(
+            !out.to_string().contains("\"fontSize\":{\"value\":9.0}"),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn render_dispatch_accepts_font_scale_for_every_style() {
         for style in ["rect", "circ", "radial", "ring"] {
             let out = tree_vega_for(serde_json::json!({"tree_style": style, "font_scale": 0.02}));
             assert!(out.get("error").is_none(), "{style}: {out}");
         }
+    }
+
+    #[test]
+    fn phylopic_plan_accepts_ring_trees() {
+        let spec = serde_json::json!({
+            "report_type": "tree",
+            "display": {"width": 800, "height": 800, "tree": {
+                "tree_style": "ring",
+                "tracks": [{"kind": "phylopic", "rank": "genus", "size_px": 16}]
+            }},
+            "data": {"treeNodes": {
+                "r": {"taxon_rank": "family", "children": {"c": {}, "v": {}}},
+                "c": {"taxon_rank": "genus", "scientific_name": "Canis", "branch_length": 1.0},
+                "v": {"taxon_rank": "genus", "scientific_name": "Vulpes", "branch_length": 1.0}
+            }}
+        });
+        let plan = tree_phylopic_plan(&spec).unwrap().expect("phylopic track");
+        assert!(plan.slot_count() > 0);
+    }
+
+    #[test]
+    fn tree_phylopic_rotates_reads_the_phylopic_track() {
+        let spec = |track: serde_json::Value| serde_json::json!({"display": {"tree": {"tracks": [track]}}});
+        assert!(tree_phylopic_rotates(&spec(
+            serde_json::json!({"kind": "phylopic", "rank": "genus", "rotate": true})
+        )));
+        assert!(!tree_phylopic_rotates(&spec(
+            serde_json::json!({"kind": "phylopic", "rank": "genus"})
+        )));
+        assert!(!tree_phylopic_rotates(&spec(
+            serde_json::json!({"kind": "value"})
+        )));
+        assert!(!tree_phylopic_rotates(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn ring_tree_with_phylopic_track_renders() {
+        let spec = serde_json::json!({
+            "report_type": "tree",
+            "display": {"width": 800, "height": 800, "tree": {
+                "tree_style": "ring",
+                "tracks": [{"kind": "phylopic", "rank": "genus", "size_px": 16}]
+            }},
+            "data": {"treeNodes": {
+                "r": {"taxon_rank": "family", "children": {"c": {}, "v": {}}},
+                "c": {"taxon_rank": "genus", "scientific_name": "Canis", "branch_length": 1.0},
+                "v": {"taxon_rank": "genus", "scientific_name": "Vulpes", "branch_length": 1.0}
+            }}
+        });
+        let out: serde_json::Value =
+            serde_json::from_str(&plot_spec_to_vega_json(&spec.to_string())).unwrap();
+        assert!(out.get("error").is_none(), "{out}");
     }
 
     #[test]

@@ -130,15 +130,23 @@ impl FieldStorage {
     /// root      x: /aggregations/{agg_name}/{bucket_type}/buckets
     /// ```
     pub fn main_bucket_path(&self, agg_name: &str, bucket_type: &str) -> String {
+        format!("{}/buckets", self.sibling_agg_path(agg_name, bucket_type))
+    }
+
+    /// JSON pointer to a named aggregation placed beside the main bucket agg (`agg_name`).
+    ///
+    /// Points at the aggregation object itself (no `/buckets` suffix), so it suits
+    /// single-bucket aggs such as `filter`.
+    pub fn sibling_agg_path(&self, agg_name: &str, sibling: &str) -> String {
         match self {
             FieldStorage::Attribute { .. } => {
-                format!("/aggregations/{}/by_key/{}/buckets", agg_name, bucket_type)
+                format!("/aggregations/{}/by_key/{}", agg_name, sibling)
             }
             FieldStorage::Lineage { .. } => {
-                format!("/aggregations/{}/at_rank/{}/buckets", agg_name, bucket_type)
+                format!("/aggregations/{}/at_rank/{}", agg_name, sibling)
             }
             FieldStorage::Root { .. } => {
-                format!("/aggregations/{}/{}/buckets", agg_name, bucket_type)
+                format!("/aggregations/{}/{}", agg_name, sibling)
             }
         }
     }
@@ -298,6 +306,40 @@ pub fn get_attribute_value_field(
         }
     }
     Err(format!("field '{}' not found in metadata", field))
+}
+
+/// Return the `constraint.enum` values for an attribute, in declared order.
+///
+/// The declared order is best-first, so it defines comparisons such as `>` and `<`.
+/// Returns `Ok(None)` when the attribute is cached but declares no enum.
+pub fn get_attribute_enum(
+    field: &str,
+    cache: &Option<std::sync::Arc<tokio::sync::RwLock<MetadataCache>>>,
+) -> Result<Option<Vec<String>>, String> {
+    if let Some(lock) = cache {
+        if let Ok(c) = lock.try_read() {
+            if let Value::Object(groups) = &c.attr_types {
+                for (_, group) in groups {
+                    if let Value::Object(fields) = group {
+                        if let Some(Value::Object(meta)) = fields.get(field) {
+                            return Ok(enum_from_metadata(meta));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Err(format!("field '{}' not found in metadata", field))
+}
+
+/// Read the non-empty string list at `constraint.enum` from one attribute's metadata.
+fn enum_from_metadata(meta: &serde_json::Map<String, Value>) -> Option<Vec<String>> {
+    let items = meta.get("constraint")?.get("enum")?.as_array()?;
+    let values: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect();
+    (!values.is_empty()).then_some(values)
 }
 
 // ── Agg block builders ───────────────────────────────────────────────────────

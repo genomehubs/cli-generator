@@ -135,8 +135,27 @@ async fn resolve_taxon(
     taxon_id: &str,
     taxonomy: &str,
 ) -> Result<PhylopicRecord, String> {
+    match lookup_taxon_image(state, taxon_id, taxonomy).await? {
+        Some(record) => Ok(record),
+        None => Err(format!("no image found for taxon_id {taxon_id}")),
+    }
+}
+
+/// Look up a taxon's image, using the cache first.
+///
+/// `Ok(None)` means PhyloPic has no image for the taxon. That answer is cached, so the taxon is
+/// not queried again until the PhyloPic build changes. `Err` means the lookup itself failed and
+/// nothing was cached.
+pub(crate) async fn lookup_taxon_image(
+    state: &AppState,
+    taxon_id: &str,
+    taxonomy: &str,
+) -> Result<Option<PhylopicRecord>, String> {
     if let Some(record) = state.phylopic_cache.read().await.get(taxon_id) {
-        return Ok(record.clone());
+        return Ok(Some(record.clone()));
+    }
+    if state.phylopic_cache.read().await.is_miss(taxon_id) {
+        return Ok(None);
     }
 
     let build = state.phylopic_cache.read().await.current_build;
@@ -149,10 +168,15 @@ async fn resolve_taxon(
                 .write()
                 .await
                 .insert(taxon_id.to_string(), record.clone());
-            Ok(record)
+            Ok(Some(record))
         }
         Err(phylopic_client::PhylopicError::NotFound) => {
-            Err(format!("no image found for taxon_id {taxon_id}"))
+            state
+                .phylopic_cache
+                .write()
+                .await
+                .record_miss(taxon_id.to_string());
+            Ok(None)
         }
         Err(e) => Err(e.to_string()),
     }

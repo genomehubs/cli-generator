@@ -104,7 +104,26 @@ fn send_json(method: &str, url: &str, request: reqwest::blocking::RequestBuilder
         .with_context(|| format!("HTTP {method} {url}"))?
         .error_for_status()
         .with_context(|| format!("non-2xx response from {url}"))?;
-    response.json().context("deserialising JSON response")
+    let body: Value = response.json().context("deserialising JSON response")?;
+    if let Some(message) = api_failure_message(&body) {
+        bail!("{method} {url} failed: {message}");
+    }
+    Ok(body)
+}
+
+/// Return the error message when an API envelope reports `status.success` as `false`.
+///
+/// Bodies without a `status.success` boolean are not failures and return `None`.
+fn api_failure_message(body: &Value) -> Option<String> {
+    let status = body.get("status")?;
+    if status.get("success").and_then(Value::as_bool) != Some(false) {
+        return None;
+    }
+    let message = status
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("request failed without an error message");
+    Some(message.to_string())
 }
 
 /// Send a GET to `{api_base}/v3/{endpoint}` with the given query parameters.
@@ -776,6 +795,25 @@ fn field_map(fields: Vec<FieldDef>) -> HashMap<String, FieldDef> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn api_failure_message_reports_error_text() {
+        let body = json!({"status": {"success": false, "error": "bad filter"}});
+        assert_eq!(api_failure_message(&body).as_deref(), Some("bad filter"));
+    }
+
+    #[test]
+    fn api_failure_message_defaults_when_error_text_missing() {
+        let body = json!({"status": {"success": false}});
+        assert!(api_failure_message(&body).is_some());
+    }
+
+    #[test]
+    fn api_failure_message_ignores_successful_and_unstructured_bodies() {
+        assert!(api_failure_message(&json!({"status": {"success": true}})).is_none());
+        assert!(api_failure_message(&json!({"results": []})).is_none());
+    }
 
     fn runtime_with_default_index(default_index: Option<&str>) -> RuntimeConfig {
         RuntimeConfig {

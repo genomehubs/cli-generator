@@ -5,6 +5,7 @@
 //! not used. A missing length counts as 1.0, which makes an all-default tree report
 //! hop counts.
 
+use super::tree_ramp::RampColours;
 use std::collections::{HashMap, HashSet};
 
 /// How tip positions are chosen for a tree report.
@@ -122,18 +123,133 @@ impl ValueDisplay {
     }
 }
 
-/// Pixel space reserved beside the tree for tip labels, value marks, and axis labels.
+/// Which tip-side band comes first: labels nearest the tips, or values nearest the tips.
 ///
-/// For rectangular layouts the first two bands are widths. For polar and ring layouts
-/// all three are radial depths measured inward from the canvas edge.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// The axis always follows the value band, so the value side is `Value` then `Axis`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TipBandOrder {
+    /// Labels sit nearest the tips, so node-aligned labels stay at their tips.
+    #[default]
+    LabelFirst,
+    /// Values sit nearest the tips and labels sit outward, in a column joined to their tips by leaders.
+    ValueFirst,
+}
+
+impl TipBandOrder {
+    /// Parse the `band_order` display option; a missing value means `["label", "value"]`.
+    ///
+    /// The list runs from the tips outward and must name `"label"` and `"value"` once each.
+    pub fn parse(names: Option<&[&str]>) -> Result<Self, String> {
+        match names {
+            None | Some(["label", "value"]) => Ok(Self::LabelFirst),
+            Some(["value", "label"]) => Ok(Self::ValueFirst),
+            Some(other) => Err(format!(
+                "band_order must list \"label\" and \"value\" once each, got {other:?}"
+            )),
+        }
+    }
+}
+
+/// What a tip-associated band holds; each kind is drawn and positioned separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BandKind {
+    /// Tip labels.
+    Label,
+    /// Empty space between the tips and the first band beside them; nothing is drawn in it.
+    TipGap,
+    /// Tip track cells; each track has its own band, and the bands sit before the value band.
+    Track,
+    /// Empty space between two adjacent tip tracks; nothing is drawn in it.
+    TrackGap,
+    /// Value bars or the colour ramp.
+    Value,
+    /// Axis tick labels beyond the value band; zero when no gridlines are drawn.
+    Axis,
+}
+
+/// One band of pixel space beside the tree.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Band {
+    /// What the band holds.
+    pub kind: BandKind,
+    /// Width in pixels for rectangular layouts, radial depth for polar and ring layouts.
+    pub px: f64,
+}
+
+/// Pixel space reserved beside the tree, ordered outward from the tips.
+///
+/// The first band sits nearest the tips. For polar and ring layouts the last band sits at
+/// the canvas edge.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct TreeBands {
-    /// Space for tip labels, outermost.
-    pub label_px: f64,
-    /// Space for value bars or the colour ramp, between the tree and the labels.
-    pub value_px: f64,
-    /// Space for axis tick labels beyond the value band; zero when no gridlines are drawn.
-    pub axis_px: f64,
+    /// Bands from the tips outward.
+    pub bands: Vec<Band>,
+}
+
+impl TreeBands {
+    /// Total pixels of all bands of `kind`; zero when there are none.
+    pub fn px(&self, kind: BandKind) -> f64 {
+        self.bands
+            .iter()
+            .filter(|band| band.kind == kind)
+            .fold(0.0, |total, band| total + band.px)
+    }
+
+    /// Total pixels of every band, from the tips to the outermost edge.
+    pub fn total_px(&self) -> f64 {
+        self.bands.iter().fold(0.0, |total, band| total + band.px)
+    }
+
+    /// Pixels of the bands between the tips and the first band of `kind`; zero when there is none.
+    pub fn offset_px(&self, kind: BandKind) -> f64 {
+        match self.bands.iter().position(|band| band.kind == kind) {
+            Some(index) => self.bands[..index]
+                .iter()
+                .fold(0.0, |total, band| total + band.px),
+            None => 0.0,
+        }
+    }
+
+    /// Radius of the middle of the track at `track_index`, for a leaf ring at `leaf_radius`.
+    ///
+    /// Returns zero when there is no such track, so no image slots are planned on it.
+    pub fn track_centre_radius(&self, leaf_radius: f64, track_index: usize) -> f64 {
+        self.spans(BandKind::Track)
+            .get(track_index)
+            .map_or(0.0, |&(offset, px)| leaf_radius + offset + px / 2.0)
+    }
+
+    /// Offset from the tips and width of each band of `kind`, in band order.
+    pub fn spans(&self, kind: BandKind) -> Vec<(f64, f64)> {
+        let mut offset = 0.0;
+        let mut spans = Vec::new();
+        for band in &self.bands {
+            if band.kind == kind {
+                spans.push((offset, band.px));
+            }
+            offset += band.px;
+        }
+        spans
+    }
+}
+
+/// Largest share of the space beside the tree that the tip bands may take.
+pub(super) const MAX_BAND_SHARE: f64 = 0.9;
+
+/// Check that the bands in `bands` take at most [`MAX_BAND_SHARE`] of `available_px`.
+///
+/// `available_px` is the room the bands share with the tree. Returns an error naming both
+/// totals when the bands take more, so the tree always keeps some room to draw.
+pub(super) fn check_band_budget(bands: &TreeBands, available_px: f64) -> Result<(), String> {
+    let used_px = bands.total_px();
+    let limit_px = MAX_BAND_SHARE * available_px;
+    if used_px <= limit_px {
+        return Ok(());
+    }
+    Err(format!(
+        "tip bands take {used_px:.1} px, more than {:.0}% of the {available_px:.1} px available; reduce the track widths, label width, or value band",
+        MAX_BAND_SHARE * 100.0
+    ))
 }
 
 /// Display options shared by every tree layout.
@@ -141,6 +257,8 @@ pub struct TreeBands {
 pub struct TreeRenderOptions {
     /// Tip placement for `"rect"`, `"circ"`, and `"radial"` layouts.
     pub alignment: TipAlignment,
+    /// Whether labels or values sit nearest the tips.
+    pub band_order: TipBandOrder,
     /// Label rotation for `"circ"`, `"radial"`, and `"ring"` layouts.
     pub label_orientation: LabelOrientation,
     /// Label font size in pixels; `None` keeps each layout's default size.
@@ -153,8 +271,18 @@ pub struct TreeRenderOptions {
     pub tip_label_width: Option<f64>,
     /// Whether circular layouts reserve space for axis tick labels when gridlines are drawn.
     pub reserve_axis_labels: bool,
-    /// Whether value bars omit their min-max whiskers.
-    pub hide_error_bars: bool,
+    /// Width of the min and max markers on value bar error bars; `Px(0.0)` draws no error bars.
+    pub error_bar_width: ErrorBarWidth,
+    /// Gap in pixels between adjacent bars or arcs; `None` keeps the default bar fill.
+    pub bar_gap_px: Option<f64>,
+    /// Two-colour ramp for value ramp tiles.
+    pub ramp: RampColours,
+    /// Empty space in pixels between adjacent tip tracks; `None` keeps `DEFAULT_TRACK_GAP_PX`.
+    pub track_gap_px: Option<f64>,
+    /// Diameter in pixels of category dots; `None` keeps `DEFAULT_DOT_DIAMETER_PX`.
+    pub dot_size_px: Option<f64>,
+    /// Whether category dots are hidden, for example when a category track already shows the same field.
+    pub hide_tip_dots: bool,
 }
 
 impl TreeRenderOptions {
@@ -170,14 +298,138 @@ impl TreeRenderOptions {
     pub fn labels_hidden(&self) -> bool {
         self.tip_label_width == Some(0.0)
     }
+
+    /// Whether tip labels sit in the label column, joined to their tips by leaders.
+    ///
+    /// Labels at their tips would sit over the bars when values come first, so they move to the column.
+    pub fn labels_in_column(&self) -> bool {
+        self.alignment == TipAlignment::Labels || self.band_order == TipBandOrder::ValueFirst
+    }
+
+    /// Gap in pixels between adjacent tip tracks, defaulting to `DEFAULT_TRACK_GAP_PX`.
+    pub fn track_gap(&self) -> f64 {
+        self.track_gap_px.unwrap_or(DEFAULT_TRACK_GAP_PX)
+    }
+
+    /// Diameter and visibility of category dots.
+    pub(super) fn dot_style(&self) -> DotStyle {
+        DotStyle {
+            diameter_px: self.dot_size_px.unwrap_or(DEFAULT_DOT_DIAMETER_PX),
+            shown: !self.hide_tip_dots,
+        }
+    }
+}
+
+/// Diameter in pixels of a category dot, when none is configured.
+pub(super) const DEFAULT_DOT_DIAMETER_PX: f64 = 6.0;
+/// Empty space in pixels between adjacent tip tracks, when none is configured.
+pub(super) const DEFAULT_TRACK_GAP_PX: f64 = 10.0;
+
+/// How category dots are drawn: their diameter in pixels and whether they are shown.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct DotStyle {
+    /// Diameter of each dot in pixels.
+    pub(super) diameter_px: f64,
+    /// Whether dots are drawn at all.
+    pub(super) shown: bool,
+}
+
+impl Default for DotStyle {
+    fn default() -> Self {
+        Self {
+            diameter_px: DEFAULT_DOT_DIAMETER_PX,
+            shown: true,
+        }
+    }
+}
+
+/// Width of the min and max markers on a value bar's error bar.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum ErrorBarWidth {
+    /// Markers as tall as the bar, the default.
+    #[default]
+    Bar,
+    /// Markers this many pixels long; `0` draws no error bars and `1` draws a bare line.
+    Px(f64),
+}
+
+impl ErrorBarWidth {
+    /// Whether error bars are drawn at all.
+    pub fn draws_whiskers(self) -> bool {
+        self != ErrorBarWidth::Px(0.0)
+    }
+}
+
+/// Read the error bar width from `error_bar_width` (pixels) or the boolean `hide_error_bars`.
+///
+/// `error_bar_width` wins when both are set. Returns `None` when neither key is present, so a
+/// track inherits the tree-level width. `hide_error_bars: false` restores the default markers.
+pub fn parse_error_bar_width(object: &serde_json::Value) -> Result<Option<ErrorBarWidth>, String> {
+    if let Some(px) = optional_number(object, "error_bar_width")? {
+        if !(px.is_finite() && px >= 0.0) {
+            return Err(format!("error_bar_width must be zero or more, got {px}"));
+        }
+        return Ok(Some(ErrorBarWidth::Px(px)));
+    }
+    match object
+        .get("hide_error_bars")
+        .filter(|value| !value.is_null())
+    {
+        None => Ok(None),
+        Some(serde_json::Value::Bool(true)) => Ok(Some(ErrorBarWidth::Px(0.0))),
+        Some(serde_json::Value::Bool(false)) => Ok(Some(ErrorBarWidth::Bar)),
+        Some(other) => Err(format!(
+            "hide_error_bars must be true or false, got {other}"
+        )),
+    }
 }
 
 /// Resolve `tip_label_width` in pixels; a value must be finite and not negative.
 pub fn resolve_tip_label_width(value: Option<f64>) -> Result<Option<f64>, String> {
+    resolve_non_negative_px("tip_label_width", value)
+}
+
+/// Resolve `bar_gap_px` in pixels; a value must be finite and not negative.
+pub fn resolve_bar_gap_px(value: Option<f64>) -> Result<Option<f64>, String> {
+    resolve_non_negative_px("bar_gap_px", value)
+}
+
+/// Read an optional `bar_gap_px` from a track's `config`, validated as a tree-level gap is.
+pub fn parse_bar_gap_px(config: &serde_json::Value) -> Result<Option<f64>, String> {
+    resolve_bar_gap_px(optional_number(config, "bar_gap_px")?)
+}
+
+/// Resolve `track_gap_px` in pixels; a value must be finite and not negative.
+pub fn resolve_track_gap_px(value: Option<f64>) -> Result<Option<f64>, String> {
+    resolve_non_negative_px("track_gap_px", value)
+}
+
+/// Resolve `dot_size_px` in pixels; a value must be finite and positive.
+pub fn resolve_dot_size_px(value: Option<f64>) -> Result<Option<f64>, String> {
     match value {
         None => Ok(None),
-        Some(width) if width.is_finite() && width >= 0.0 => Ok(Some(width)),
-        Some(width) => Err(format!("tip_label_width must be zero or more, got {width}")),
+        Some(px) if px.is_finite() && px > 0.0 => Ok(Some(px)),
+        Some(px) => Err(format!("dot_size_px must be positive, got {px}")),
+    }
+}
+
+/// Check that `value`, if set, is finite and not negative; `name` labels the error.
+fn resolve_non_negative_px(name: &str, value: Option<f64>) -> Result<Option<f64>, String> {
+    match value {
+        None => Ok(None),
+        Some(px) if px.is_finite() && px >= 0.0 => Ok(Some(px)),
+        Some(px) => Err(format!("{name} must be zero or more, got {px}")),
+    }
+}
+
+/// Read the optional number `key` from `object`; absent and `null` both give `None`.
+pub fn optional_number(object: &serde_json::Value, key: &str) -> Result<Option<f64>, String> {
+    match object.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| format!("{key} must be a number, got {value}")),
     }
 }
 
@@ -390,6 +642,124 @@ mod tests {
             parent_id: parent_id.map(str::to_string),
             branch_length,
         }
+    }
+
+    fn bands_of(total_px: f64) -> TreeBands {
+        TreeBands {
+            bands: vec![Band {
+                kind: BandKind::Track,
+                px: total_px,
+            }],
+        }
+    }
+
+    #[test]
+    fn band_budget_accepts_bands_up_to_the_share_limit() {
+        assert!(check_band_budget(&bands_of(90.0), 100.0).is_ok());
+        assert!(check_band_budget(&bands_of(0.0), 100.0).is_ok());
+    }
+
+    #[test]
+    fn band_budget_rejects_bands_over_the_share_limit() {
+        let error = check_band_budget(&bands_of(90.5), 100.0).unwrap_err();
+        assert!(error.contains("90.5 px"), "{error}");
+        assert!(error.contains("90%"), "{error}");
+    }
+
+    #[test]
+    fn band_budget_rejects_bands_when_nothing_is_available() {
+        assert!(check_band_budget(&bands_of(1.0), 0.0).is_err());
+    }
+
+    #[test]
+    fn parse_error_bar_width_reads_width_then_hide_flag() {
+        assert_eq!(parse_error_bar_width(&serde_json::json!({})), Ok(None));
+        assert_eq!(
+            parse_error_bar_width(&serde_json::json!({"error_bar_width": 1.5})),
+            Ok(Some(ErrorBarWidth::Px(1.5)))
+        );
+        assert_eq!(
+            parse_error_bar_width(&serde_json::json!({"hide_error_bars": true})),
+            Ok(Some(ErrorBarWidth::Px(0.0)))
+        );
+        assert_eq!(
+            parse_error_bar_width(&serde_json::json!({"hide_error_bars": false})),
+            Ok(Some(ErrorBarWidth::Bar))
+        );
+        assert_eq!(
+            parse_error_bar_width(
+                &serde_json::json!({"error_bar_width": 4, "hide_error_bars": true})
+            ),
+            Ok(Some(ErrorBarWidth::Px(4.0)))
+        );
+    }
+
+    #[test]
+    fn parse_error_bar_width_rejects_negative_and_non_boolean_values() {
+        assert!(parse_error_bar_width(&serde_json::json!({"error_bar_width": -1})).is_err());
+        assert!(parse_error_bar_width(&serde_json::json!({"hide_error_bars": "yes"})).is_err());
+    }
+
+    #[test]
+    fn error_bar_width_draws_whiskers_unless_zero() {
+        assert!(ErrorBarWidth::Bar.draws_whiskers());
+        assert!(ErrorBarWidth::Px(1.0).draws_whiskers());
+        assert!(!ErrorBarWidth::Px(0.0).draws_whiskers());
+    }
+
+    #[test]
+    fn bar_gap_resolves_absent_and_non_negative_values() {
+        assert_eq!(resolve_bar_gap_px(None), Ok(None));
+        assert_eq!(resolve_bar_gap_px(Some(0.0)), Ok(Some(0.0)));
+        assert!(resolve_bar_gap_px(Some(-1.0)).is_err());
+        assert!(resolve_bar_gap_px(Some(f64::NAN)).is_err());
+    }
+
+    #[test]
+    fn track_gap_defaults_to_ten_and_resolves_non_negative_values() {
+        assert_eq!(TreeRenderOptions::default().track_gap(), 10.0);
+        assert_eq!(resolve_track_gap_px(None), Ok(None));
+        assert_eq!(resolve_track_gap_px(Some(0.0)), Ok(Some(0.0)));
+        assert!(resolve_track_gap_px(Some(-1.0)).is_err());
+        assert!(resolve_track_gap_px(Some(f64::INFINITY)).is_err());
+    }
+
+    #[test]
+    fn dot_size_defaults_to_six_and_resolves_positive_values() {
+        assert_eq!(resolve_dot_size_px(None), Ok(None));
+        assert_eq!(resolve_dot_size_px(Some(9.0)), Ok(Some(9.0)));
+        assert!(resolve_dot_size_px(Some(0.0)).is_err());
+        assert!(resolve_dot_size_px(Some(-2.0)).is_err());
+        assert!(resolve_dot_size_px(Some(f64::NAN)).is_err());
+        assert_eq!(
+            TreeRenderOptions::default().dot_style(),
+            DotStyle::default()
+        );
+    }
+
+    #[test]
+    fn hidden_tip_dots_clear_the_dot_style_shown_flag() {
+        let options = TreeRenderOptions {
+            hide_tip_dots: true,
+            dot_size_px: Some(4.0),
+            ..TreeRenderOptions::default()
+        };
+        assert_eq!(
+            options.dot_style(),
+            DotStyle {
+                diameter_px: 4.0,
+                shown: false
+            }
+        );
+    }
+
+    #[test]
+    fn optional_number_reads_numbers_and_treats_null_as_absent() {
+        let object = serde_json::json!({"a": 2, "b": null, "c": "x"});
+        assert_eq!(optional_number(&object, "a"), Ok(Some(2.0)));
+        assert_eq!(optional_number(&object, "b"), Ok(None));
+        assert_eq!(optional_number(&object, "missing"), Ok(None));
+        assert!(optional_number(&object, "c").is_err());
     }
 
     #[test]
@@ -666,6 +1036,103 @@ mod tests {
         };
         assert!(hidden.labels_hidden());
         assert!(!TreeRenderOptions::default().labels_hidden());
+    }
+
+    #[test]
+    fn band_order_parses_label_and_value_orders_and_rejects_others() {
+        assert_eq!(TipBandOrder::parse(None), Ok(TipBandOrder::LabelFirst));
+        assert_eq!(
+            TipBandOrder::parse(Some(&["label", "value"][..])),
+            Ok(TipBandOrder::LabelFirst)
+        );
+        assert_eq!(
+            TipBandOrder::parse(Some(&["value", "label"][..])),
+            Ok(TipBandOrder::ValueFirst)
+        );
+        assert!(TipBandOrder::parse(Some(&["value"][..])).is_err());
+        assert!(TipBandOrder::parse(Some(&["label", "label"][..])).is_err());
+        assert!(TipBandOrder::parse(Some(&["label", "value", "track"][..])).is_err());
+    }
+
+    #[test]
+    fn track_centre_radius_is_the_middle_of_each_track_from_the_leaf_ring() {
+        let bands = TreeBands {
+            bands: vec![
+                Band {
+                    kind: BandKind::Track,
+                    px: 40.0,
+                },
+                Band {
+                    kind: BandKind::Track,
+                    px: 20.0,
+                },
+            ],
+        };
+        assert_eq!(bands.track_centre_radius(10.0, 0), 30.0);
+        assert_eq!(bands.track_centre_radius(10.0, 1), 60.0);
+        assert_eq!(bands.track_centre_radius(10.0, 2), 0.0);
+    }
+
+    #[test]
+    fn offset_px_sums_only_the_bands_before_the_first_of_a_kind() {
+        let bands = TreeBands {
+            bands: vec![
+                Band {
+                    kind: BandKind::Value,
+                    px: 30.0,
+                },
+                Band {
+                    kind: BandKind::Axis,
+                    px: 10.0,
+                },
+                Band {
+                    kind: BandKind::Label,
+                    px: 100.0,
+                },
+            ],
+        };
+
+        assert_eq!(bands.offset_px(BandKind::Value), 0.0);
+        assert_eq!(bands.offset_px(BandKind::Label), 40.0);
+        assert_eq!(TreeBands::default().offset_px(BandKind::Label), 0.0);
+    }
+
+    #[test]
+    fn spans_give_each_track_its_own_offset_and_width() {
+        let bands = TreeBands {
+            bands: vec![
+                Band {
+                    kind: BandKind::Track,
+                    px: 12.0,
+                },
+                Band {
+                    kind: BandKind::Label,
+                    px: 100.0,
+                },
+                Band {
+                    kind: BandKind::Track,
+                    px: 8.0,
+                },
+            ],
+        };
+
+        assert_eq!(
+            bands.spans(BandKind::Track),
+            vec![(0.0, 12.0), (112.0, 8.0)]
+        );
+        assert_eq!(bands.spans(BandKind::Value), Vec::new());
+    }
+
+    #[test]
+    fn labels_join_column_when_aligned_or_values_come_first() {
+        let value_first = TreeRenderOptions {
+            band_order: TipBandOrder::ValueFirst,
+            ..TreeRenderOptions::default()
+        };
+
+        assert!(!TreeRenderOptions::default().labels_in_column());
+        assert!(TreeRenderOptions::with_alignment(TipAlignment::Labels).labels_in_column());
+        assert!(value_first.labels_in_column());
     }
 
     proptest! {

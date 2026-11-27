@@ -221,7 +221,10 @@ pub async fn post_report(
             report_types::run_count_per_rank_report(&state, &idx, &base_query, &report_config).await
         }
         "sources" => report_types::run_sources_report(&state, &idx, &base_query).await,
-        "tree" => report_types::run_tree_report(&state, &idx, &base_query, &report_config).await,
+        "tree" => {
+            let tracks = req.display.as_ref().and_then(|d| d.pointer("/tree/tracks"));
+            report_types::run_tree_report(&state, &idx, &base_query, &report_config, tracks).await
+        }
         "map" => report_types::run_map_report(&state, &idx, &base_query, &report_config).await,
         "arc" => {
             use crate::report::arc::{run_arc_report, ArcConfig};
@@ -246,7 +249,7 @@ pub async fn post_report(
     // Return response (optionally include a minimal PlotSpec when requested)
     match result {
         Ok((hits, took, report_data)) => {
-            let plot_spec_value: Option<Value> =
+            let mut plot_spec_value: Option<Value> =
                 if req.include_plot_spec.unwrap_or(false) || req.display.is_some() {
                     match crate::report::spec_builder::build_plot_spec(
                         report_type,
@@ -259,6 +262,18 @@ pub async fn post_report(
                 } else {
                     None
                 };
+
+            if let ("tree", Some(spec)) = (report_type, plot_spec_value.as_mut()) {
+                if let Err(e) =
+                    crate::report::tree_phylopic::attach_tree_phylopics(&state, spec).await
+                {
+                    return Json(ReportResponse {
+                        status: ApiStatus::error(e),
+                        report: Value::Null,
+                        plot_spec: None,
+                    });
+                }
+            }
 
             Json(ReportResponse {
                 status: ApiStatus::query_ok(hits, took),

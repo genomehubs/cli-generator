@@ -1,0 +1,103 @@
+# Phase 19: Tree and Report Display Polish
+
+**Depends on:** Phase 6 (tree reports), Phase 14 (PhyloPic integration)
+**Blocks:** nothing downstream
+**Estimated scope:** mini phase; changes in `genomehubs-query` report modules, `scripts/spec_to_image.py`, and the `plot_to_spec` path
+
+---
+
+## Goal
+
+Collect small fixes and features for tree and stacked reports, in the order they should land.
+Each item lists the intended behaviour and any decisions already made. Open questions are at the end.
+
+---
+
+## Work items
+
+### 1. Axis and legend (quick fixes)
+
+- Make axis and legend font sizes configurable, with larger defaults. Current sizes are too small.
+- Centre axis labels on their tick or gridline.
+- Stop axis and gridlines at the inner edge of the widest bar, so they no longer run under the outermost bars (mainly rect).
+- Support axis and gridlines on stacked charts.
+
+### 2. Ticks and gridlines
+
+- `ticks: [ ... ]` sets explicit tick positions.
+- `ticks: []` hides the axis.
+- Omitting `ticks` keeps the default ticks.
+- `gridline_style` accepts `none`, `default`, `dash`, or `invert`.
+  - `none`: no gridlines.
+  - `default`: the current light grey lines.
+  - `dash`: dashed lines.
+  - `invert`: shades the area between all gridlines. The effect is a plain light grey background with white gridlines.
+
+### 3. Query: compound `count_filter`
+
+- Support `AND` in `count_filter`, for example `long_list=DTOL AND assembly_level=chromosome`.
+- `AND` only for this phase. `OR` is out of scope.
+- Parsing belongs in `genomehubs-query`.
+
+### 4. Tree rendering
+
+- Add a root branch on rect and circ trees, so the root node is visible.
+- Add a `line_thickness` parameter for tree lines.
+- Add optional internal node labels, truncated to fit their branch.
+- Add a scale flag to `scripts/spec_to_image.py` for PNG output.
+
+### 5. PhyloPic range indicator
+
+- Draw an arc or line that shows the span of tips covered by a PhyloPic.
+
+### 6. Stacked shapes
+
+- Add `pie` and `donut` options for stacked values.
+- Radius reflects the magnitude against a reference value, chosen by the scaling option:
+  - `max_total`: the reference is the largest value in the dataset.
+  - `total`: the reference is the user-specified number.
+
+### 7. Value display: dot
+
+- Add `dot` alongside `bar` and `ramp`.
+- Dot radius scales with the value.
+
+### 8. Category labels (largest item)
+
+- Add a `kind: category` track with `label_px`.
+- The coloured arc uses `width_px - label_px`. The text uses `label_px`.
+- Validation:
+  - `label_px == width_px`: draw no coloured arcs.
+  - `label_px > width_px`: error.
+- Applies to rect trees and to polar and ring trees.
+- Labels run across adjacent tips that share a category, oriented perpendicular to the tip labels.
+- Row count comes from `label_px` relative to the label font size: `rows = floor(label_px / label_font_size)`.
+- Overlap handling:
+  - If one row fits, truncate labels to avoid overlap.
+  - If more rows fit, move overflowing labels outward one row at a time until they no longer overlap.
+- Row 1 holds the largest contiguous category group, closest to the primary category arc or rect. No underline.
+- Outer rows are labels moved to a new row, further from the coloured arc or rect. Each outer label gets a 2 px underline in its category colour.
+- On polar and ring layouts, labels follow the curvature of the band.
+
+---
+
+## Suggested order
+
+1. Items 1 and 2 (small, visible wins).
+2. Items 3 to 5 (compound filter, tree and PhyloPic changes).
+3. Stacked shapes (item 6) and dot values (item 7).
+4. Category labels (item 8), last because they need the most layout work.
+
+---
+
+## Open questions
+
+- Category labels: row rule `rows = floor(label_px / label_font_size)` is confirmed in essence. Exact rounding and minimum row height are to be checked during implementation.
+
+---
+
+## Verification
+
+- Each new function needs a unit test. Property tests where an invariant applies.
+- Category label validation: an error test for `label_px > width_px`, and a no-arc test for `label_px == width_px`.
+- After template or report changes, run `bash scripts/dev_site.sh` and render the tree examples to PNG for a visual check.

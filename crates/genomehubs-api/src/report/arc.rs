@@ -206,8 +206,9 @@ pub async fn run_arc_report(
     if config.ranks.is_some() {
         return run_per_rank_report(client, es_base, index, base_query, config, cache).await;
     }
-    let feature_ref_filter = filter_expr_to_es_query(
-        &combine_terms(&config.feature_term, &config.reference_term),
+    let feature_ref_filter = feature_reference_filter(
+        &config.feature_term,
+        &config.reference_term,
         base_query,
         cache,
     )?;
@@ -305,8 +306,8 @@ async fn run_rings_report(
             .reference_term
             .as_deref()
             .unwrap_or(&config.reference_term);
-        let combined = combine_terms(&ring.feature_term, ring_ref);
-        let ring_filter = filter_expr_to_es_query(&combined, base_query, cache)?;
+        let ring_filter =
+            feature_reference_filter(&ring.feature_term, ring_ref, base_query, cache)?;
         queries.push(ring_filter);
     }
 
@@ -408,7 +409,6 @@ fn per_rank_queries(
     cache: &CacheRef,
 ) -> Result<Vec<Value>, String> {
     let ranks = config.ranks.as_deref().unwrap_or(&[]);
-    let feature_ref_term = combine_terms(&config.feature_term, &config.reference_term);
     let mut queries = Vec::with_capacity(ranks.len() * per_rank_stride(config));
     for rank in ranks {
         let rank_base = rank_scoped_base_query(base_query, rank);
@@ -417,8 +417,9 @@ fn per_rank_queries(
             &rank_base,
             cache,
         )?);
-        queries.push(filter_expr_to_es_query(
-            &feature_ref_term,
+        queries.push(feature_reference_filter(
+            &config.feature_term,
+            &config.reference_term,
             &rank_base,
             cache,
         )?);
@@ -561,6 +562,19 @@ fn combine_terms(a: &str, b: &str) -> String {
     }
 }
 
+/// Compile the feature-within-reference filter by chaining the reference filter, then the feature filter.
+///
+/// Each term is compiled on its own, so the shared filter grammar never sees ` AND `.
+fn feature_reference_filter(
+    feature_term: &str,
+    reference_term: &str,
+    base_query: &Value,
+    cache: &CacheRef,
+) -> Result<Value, String> {
+    let reference_filter = filter_expr_to_es_query(reference_term, base_query, cache)?;
+    filter_expr_to_es_query(feature_term, &reference_filter, cache)
+}
+
 /// Compute numerator / denominator as f64, returning 0.0 when denominator is 0.
 fn safe_fraction(numerator: u64, denominator: u64) -> f64 {
     if denominator == 0 {
@@ -600,6 +614,13 @@ mod tests {
     #[test]
     fn safe_fraction_zero_denominator() {
         assert_eq!(safe_fraction(5, 0), 0.0);
+    }
+
+    #[test]
+    fn feature_reference_filter_with_empty_terms_returns_base() {
+        let base = json!({ "match_all": {} });
+        let filter = feature_reference_filter("", "", &base, &None).unwrap();
+        assert_eq!(filter, base);
     }
 
     #[test]

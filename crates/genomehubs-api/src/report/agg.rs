@@ -439,11 +439,87 @@ pub fn build_nested_attribute_scatter_agg(
     // Inject yHistograms into the inner agg.
     inject_y_histograms_into_agg(&mut final_agg, agg_name, &x_storage, x_agg_type, x_with_y);
 
+    if let Some(other_agg) =
+        build_x_other_agg(x_spec, x_bounds, &x_value_field, &y_histogram_sub_agg)
+    {
+        inject_x_other_into_agg(&mut final_agg, agg_name, &x_storage, other_agg);
+    }
+
     if let Some(cat_hist) = category_histograms_opt {
         inject_category_histograms(&mut final_agg, agg_name, &x_storage, cat_hist);
     }
 
     Ok(final_agg)
+}
+
+/// Bucket key for the keyword x catch-all bucket (documents outside the chosen values).
+pub const X_OTHER_BUCKET_KEY: &str = "other";
+
+/// Build the sibling `filter` agg that counts x documents outside `fixed_terms`.
+///
+/// Returns `None` unless the x axis is keyword or rank valued, `show_other` is set,
+/// and a chosen term list exists (with no list, "not chosen" would match everything).
+pub fn build_x_other_agg(
+    x_spec: &AxisSpec,
+    x_bounds: &BoundsResult,
+    value_field: &str,
+    y_sub_agg: &Value,
+) -> Option<Value> {
+    let is_keyword = matches!(x_spec.value_type, ValueType::Keyword | ValueType::TaxonRank);
+    if !is_keyword || !x_spec.opts.show_other || x_bounds.fixed_terms.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "filter": { "bool": { "must_not": [ { "terms": { value_field: x_bounds.fixed_terms } } ] } },
+        "aggs": { "yHistograms": y_sub_agg.clone() }
+    }))
+}
+
+/// Place the "other" agg beside the main x agg, inside the same container.
+fn inject_x_other_into_agg(
+    final_agg: &mut Value,
+    agg_name: &str,
+    x_storage: &FieldStorage,
+    other_agg: Value,
+) {
+    let container = x_storage.x_container_name();
+    let Some(aggs_obj) = final_agg
+        .get_mut(agg_name)
+        .and_then(|root| root.get_mut("aggs"))
+    else {
+        return;
+    };
+    let target = if container.is_empty() {
+        Some(aggs_obj)
+    } else {
+        aggs_obj
+            .get_mut(container)
+            .and_then(|inner| inner.get_mut("aggs"))
+    };
+    if let Some(target) = target {
+        target[X_OTHER_BUCKET_KEY] = other_agg;
+    }
+}
+
+/// Extract the keyword x "other" bucket, keyed as [`X_OTHER_BUCKET_KEY`].
+///
+/// Returns `None` when the agg is absent or matches no documents.
+pub fn extract_x_other_bucket(
+    resp: &Value,
+    x_storage: &FieldStorage,
+    agg_name: &str,
+) -> Option<Value> {
+    let path = x_storage.sibling_agg_path(agg_name, X_OTHER_BUCKET_KEY);
+    let mut bucket = resp.pointer(&path)?.clone();
+    let doc_count = bucket
+        .get("doc_count")
+        .and_then(|c| c.as_u64())
+        .unwrap_or(0);
+    if doc_count == 0 {
+        return None;
+    }
+    bucket["key"] = json!(X_OTHER_BUCKET_KEY);
+    Some(bucket)
 }
 
 /// Inject `x_with_y` (the x bucket agg including yHistograms sub-agg) into the built x agg.
@@ -663,5 +739,84 @@ fn geohash_precision_for_size(size: usize) -> u8 {
         51..=200 => 4,
         201..=1000 => 5,
         _ => 6,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use genomehubs_query::report::axis::AxisRole;
+
+    const VALUE_FIELD: &str = "attributes.keyword_value.raw";
+
+    fn keyword_spec(show_other: bool) -> AxisSpec {
+        let mut spec = AxisSpec::new("assembly_level", AxisRole::X, ValueType::Keyword);
+        spec.opts.show_other = show_other;
+        spec
+    }
+
+    fn keyword_bounds(terms: &[&str]) -> BoundsResult {
+        BoundsResult {
+            domain: None,
+            tick_count: terms.len(),
+            interval: None,
+            scale: Scale::Ordinal,
+            value_type: ValueType::Keyword,
+            fixed_terms: terms.iter().map(|t| t.to_string()).collect(),
+            cat_labels: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn other_agg_excludes_chosen_terms() {
+        let spec = keyword_spec(true);
+        let bounds = keyword_bounds(&["Scaffold", "Chromosome"]);
+        let other = build_x_other_agg(&spec, &bounds, VALUE_FIELD, &json!({})).expect("built");
+        assert_eq!(
+            other.pointer("/filter/bool/must_not/0/terms/attributes.keyword_value.raw"),
+            Some(&json!(["Scaffold", "Chromosome"]))
+        );
+    }
+
+    #[test]
+    fn other_agg_absent_when_show_other_off() {
+        let bounds = keyword_bounds(&["Scaffold"]);
+        assert!(
+            build_x_other_agg(&keyword_spec(false), &bounds, VALUE_FIELD, &json!({})).is_none()
+        );
+    }
+
+    #[test]
+    fn other_agg_absent_without_chosen_terms() {
+        let bounds = keyword_bounds(&[]);
+        assert!(build_x_other_agg(&keyword_spec(true), &bounds, VALUE_FIELD, &json!({})).is_none());
+    }
+
+    #[test]
+    fn other_agg_absent_for_numeric_axis() {
+        let mut spec = AxisSpec::new("genome_size", AxisRole::X, ValueType::Numeric);
+        spec.opts.show_other = true;
+        let bounds = keyword_bounds(&["1"]);
+        assert!(build_x_other_agg(&spec, &bounds, VALUE_FIELD, &json!({})).is_none());
+    }
+
+    #[test]
+    fn extract_other_bucket_returns_keyed_bucket() {
+        let storage = FieldStorage::Root {
+            es_field: "assembly_level".to_string(),
+        };
+        let resp = json!({"aggregations": {"x_agg": {"other": {"doc_count": 5}}}});
+        let bucket = extract_x_other_bucket(&resp, &storage, "x_agg").expect("bucket");
+        assert_eq!(bucket["key"], json!(X_OTHER_BUCKET_KEY));
+        assert_eq!(bucket["doc_count"], json!(5));
+    }
+
+    #[test]
+    fn extract_other_bucket_none_when_empty() {
+        let storage = FieldStorage::Root {
+            es_field: "assembly_level".to_string(),
+        };
+        let resp = json!({"aggregations": {"x_agg": {"other": {"doc_count": 0}}}});
+        assert!(extract_x_other_bucket(&resp, &storage, "x_agg").is_none());
     }
 }

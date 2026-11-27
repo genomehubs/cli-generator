@@ -1,24 +1,89 @@
 {
   "query": {
     "index": "taxon",
-    "taxa": ["Canidae", "Felidae"],
-    "taxon_filter_type": "tree"
+    "taxa": ["fragaria", "canidae", "poaceae"],
+    "taxon_filter_type": "tree",
+    "rank": "genus"
   },
   "params": {
     "taxonomy": "ncbi"
   },
   "display": {
-    "width": 900,
-    "height": 900,
+    "width": 1200,
+    "height": 1200,
+    "font_size": 24,
     "tree": {
-      "tree_style": "radial",
+      "font_size": 16,
+      "tree_style": "rect",
       "category_display": "dot",
-      "tip_alignment": "labels",
       "label_orientation": "continuous",
       "start_angle": 90,
-      "total_angle": 300,
+      "total_angle": 180,
       "value_display": "arc",
-      "hide_error_bars": true
+      "hide_error_bars": true,
+      "bar_gap_px": 2,
+      "tip_label_width": 0,
+      "tracks": [
+        {
+          "kind": "heatmap",
+          "fields": [
+            {
+              "field": "assembly_span",
+              "label": "Assembly Span"
+            },
+            {
+              "field": "genome_size",
+              "label": "Genome Size"
+            }
+          ],
+          "colours": ["#fff5eb", "#7f2704"],
+          "scale": "linear",
+          "width_px": 48
+        },
+        {
+          "kind": "stacked",
+          "fields": [
+            {
+              "field": "contig_n50",
+              "label": "Contig N50",
+              "colour": "#ff0000"
+            },
+            {
+              "field": "scaffold_n50",
+              "label": "Scaffold N50",
+              "colour": "#00ff00"
+            }
+          ],
+          "width_px": 48
+        },
+        {
+          "kind": "category",
+          "field": "assembly_level",
+          "width_px": 24
+        },
+        {
+          "kind": "value",
+          "field": "assembly_span",
+          "display": "arc",
+          "colour": "#4e79a7",
+          "scale": "linear",
+          "width_px": 80
+        },
+        {
+          "kind": "binary",
+          "field": "assembly_level",
+          "display": "arc",
+          "colours": ["#000000", "#cccccc"],
+          "width_px": 24
+        },
+        {
+          "kind": "value",
+          "field": "descendant_count",
+          "display": "arc",
+          "colour": "#59a14f",
+          "width_px": 80
+        }
+      ]
     }
   }
 }

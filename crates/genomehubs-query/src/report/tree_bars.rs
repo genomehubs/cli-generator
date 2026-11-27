@@ -9,24 +9,31 @@ use std::f64::consts::{PI, TAU};
 use serde_json::{json, Map, Value};
 
 use super::plot_spec::AxisMeta;
-use super::tree_category::{append_to, insert_layer, node_colour};
-use super::tree_layout::{TreeBands, TreeRenderOptions, ValueDisplay};
+use super::tree_category::{insert_layer, node_colour};
+use super::tree_layout::{
+    Band, BandKind, ErrorBarWidth, TipBandOrder, TreeBands, TreeRenderOptions, ValueDisplay,
+};
+use super::tree_ramp::{append_ramp_legend, ramp_scale, scale_fraction, RampColours};
 
-/// Gap between the tree and the first value mark, and between the last mark and the labels, in pixels.
-const VALUE_GAP_PX: f64 = 4.0;
+/// Gap between the tips and the first band beside them, in pixels.
+const TIP_GAP_PX: f64 = 10.0;
+/// Gap between the last value band and its axis tick labels, in pixels.
+const AXIS_LABEL_GAP_PX: f64 = 10.0;
 /// Share of the plot extent reserved for value bars and arcs.
 const BAR_BAND_FRACTION: f64 = 0.2;
 /// Radial depth reserved for axis tick labels beyond the value band, in pixels.
-const AXIS_LABEL_PX: f64 = TICK_FONT_PX + TICK_OFFSET_PX + VALUE_GAP_PX;
+const AXIS_LABEL_PX: f64 = TICK_FONT_PX + TICK_OFFSET_PX + AXIS_LABEL_GAP_PX;
 /// Share of the plot extent reserved for the colour ramp.
 const RAMP_BAND_FRACTION: f64 = 0.06;
 /// Bar colour for tips without a category colour.
-const DEFAULT_BAR_COLOUR: &str = "#4e79a7";
+pub(super) const DEFAULT_BAR_COLOUR: &str = "#4e79a7";
 const WHISKER_COLOUR: &str = "#333333";
 const WHISKER_WIDTH_PX: f64 = 1.0;
 /// Whisker end-cap half-length as a share of the bar thickness, with a floor of one pixel.
 const CAP_FRACTION: f64 = 0.5;
 const MIN_CAP_PX: f64 = 1.0;
+/// Error bar width in pixels at or below which the whisker is a bare line with no caps.
+const BARE_ERROR_BAR_PX: f64 = 1.0;
 const GRID_COLOUR: &str = "#d0d0d0";
 const GRID_WIDTH_PX: f64 = 0.5;
 const TICK_COLOUR: &str = "#666666";
@@ -37,16 +44,14 @@ const TICK_OFFSET_PX: f64 = 3.0;
 const BAR_ROW_FILL: f64 = 0.6;
 const MIN_BAR_PX: f64 = 1.0;
 const MAX_BAR_PX: f64 = 10.0;
-/// Low and high ends of the sequential colour ramp, as RGB.
-const RAMP_LOW: [f64; 3] = [247.0, 251.0, 255.0];
-const RAMP_HIGH: [f64; 3] = [8.0, 48.0, 107.0];
 /// Largest sweep drawn as one arc; a full turn stops just short so SVG keeps the arc.
 const MAX_ARC_SWEEP: f64 = TAU - 1e-4;
 const DATA_GRID: &str = "valueGrid";
 const DATA_BARS: &str = "valueBars";
 const DATA_ARCS: &str = "valueArcs";
 const DATA_TICKS: &str = "valueTicks";
-const RAMP_SCALE: &str = "valueRamp";
+/// Vega scale name of the legacy value ramp; value tracks append their index.
+pub(super) const RAMP_SCALE: &str = "valueRamp";
 
 /// Pixel width of the value band for `display` within a plot extent of `extent_px`.
 pub(super) fn value_band_px(display: ValueDisplay, extent_px: f64) -> f64 {
@@ -74,70 +79,105 @@ fn axis_label_px(options: &TreeRenderOptions, value_drawn: bool) -> f64 {
     }
 }
 
-/// Pixel space for a tree's label, value, and axis bands.
+/// Pixel space for a tree's label, track, value, and axis bands.
 ///
-/// `label_px` is the label space already fitted by the layout. The value band is sized
-/// from `extent_px` and reserved only when `value_drawn` is true.
+/// `label_px` is the label space already fitted by the layout, and `track_px` holds the width
+/// of each tip track in list order (empty when there are none). The value band is sized from
+/// `extent_px` and reserved only when `value_drawn` is true. The tracks always sit immediately
+/// before the value band. Bands run from the tips outward in `options.band_order`, and the
+/// axis always follows the value band.
 pub(super) fn tree_bands(
     label_px: f64,
     extent_px: f64,
     options: &TreeRenderOptions,
     value_drawn: bool,
+    track_px: &[f64],
 ) -> TreeBands {
     let value_px = if value_drawn {
         value_band_px(options.value_display, extent_px)
     } else {
         0.0
     };
+    let label = Band {
+        kind: BandKind::Label,
+        px: label_px,
+    };
+    let tracks = track_bands(track_px, options.track_gap());
+    let value = Band {
+        kind: BandKind::Value,
+        px: value_px,
+    };
+    let axis = Band {
+        kind: BandKind::Axis,
+        px: axis_label_px(options, value_drawn),
+    };
+    let bands: Vec<Band> = match options.band_order {
+        TipBandOrder::LabelFirst => std::iter::once(label)
+            .chain(tracks)
+            .chain([value, axis])
+            .collect(),
+        TipBandOrder::ValueFirst => tracks.into_iter().chain([value, axis, label]).collect(),
+    };
     TreeBands {
-        label_px,
-        value_px,
-        axis_px: axis_label_px(options, value_drawn),
+        bands: with_tip_gap(bands),
     }
 }
 
+/// Insert the tip gap before the first band that holds space and is not a label.
+///
+/// The gap separates the tips from the first band beside them. When no such band has width,
+/// nothing is inserted.
+fn with_tip_gap(mut bands: Vec<Band>) -> Vec<Band> {
+    let Some(index) = bands
+        .iter()
+        .position(|band| band.kind != BandKind::Label && band.px > 0.0)
+    else {
+        return bands;
+    };
+    bands.insert(
+        index,
+        Band {
+            kind: BandKind::TipGap,
+            px: TIP_GAP_PX,
+        },
+    );
+    bands
+}
+
+/// One track band per width, with a gap band of `gap_px` before every track after the first.
+fn track_bands(track_px: &[f64], gap_px: f64) -> Vec<Band> {
+    track_px
+        .iter()
+        .enumerate()
+        .flat_map(|(index, &px)| {
+            let gap = (index > 0).then_some(Band {
+                kind: BandKind::TrackGap,
+                px: gap_px,
+            });
+            gap.into_iter().chain(std::iter::once(Band {
+                kind: BandKind::Track,
+                px,
+            }))
+        })
+        .collect()
+}
+
 /// Thickness of a bar or tile for leaves spaced `row_px` apart.
-pub(super) fn bar_thickness_px(row_px: f64) -> f64 {
-    (row_px * BAR_ROW_FILL).clamp(MIN_BAR_PX, MAX_BAR_PX)
+///
+/// Without `gap_px` the bar fills [`BAR_ROW_FILL`] of the spacing, clamped to the bar limits.
+/// With `gap_px` the bar is the spacing less the gap, and is never thinner than one pixel.
+pub(super) fn bar_thickness_px(row_px: f64, gap_px: Option<f64>) -> f64 {
+    match gap_px {
+        None => (row_px * BAR_ROW_FILL).clamp(MIN_BAR_PX, MAX_BAR_PX),
+        Some(gap) => (row_px - gap).max(MIN_BAR_PX),
+    }
 }
 
 /// Map `value` to a fraction in `0.0..=1.0` of the axis domain, or `None` if it cannot be placed.
 ///
-/// Values outside the domain are clamped to the nearest end. Log scales reject
-/// non-positive values, and unknown scales (including `"proportion"`) yield `None`.
+/// Values outside the domain are clamped to the nearest end. See [`scale_fraction`].
 pub(super) fn value_fraction(value: f64, axis: &AxisMeta) -> Option<f64> {
-    let [low, high] = axis.domain;
-    let t_low = transform(&axis.scale, low)?;
-    let t_high = transform(&axis.scale, high)?;
-    let t_value = transform(&axis.scale, value)?;
-    let span = t_high - t_low;
-    if !span.is_finite() || span.abs() < f64::EPSILON {
-        return None;
-    }
-    Some(((t_value - t_low) / span).clamp(0.0, 1.0))
-}
-
-/// Apply the scale transform named `scale` to `value`.
-fn transform(scale: &str, value: f64) -> Option<f64> {
-    if !value.is_finite() {
-        return None;
-    }
-    match scale {
-        "linear" => Some(value),
-        "log10" => (value > 0.0).then(|| value.log10()),
-        "log2" => (value > 0.0).then(|| value.log2()),
-        "sqrt" => (value >= 0.0).then(|| value.sqrt()),
-        _ => None,
-    }
-}
-
-/// Hex colour on the sequential ramp for `fraction` in `0.0..=1.0`.
-pub(super) fn ramp_colour(fraction: f64) -> String {
-    let t = fraction.clamp(0.0, 1.0);
-    let channels: [u8; 3] = std::array::from_fn(|channel| {
-        (RAMP_LOW[channel] + (RAMP_HIGH[channel] - RAMP_LOW[channel]) * t).round() as u8
-    });
-    format!("#{:02x}{:02x}{:02x}", channels[0], channels[1], channels[2])
+    scale_fraction(value, &axis.scale, axis.domain)
 }
 
 /// Shape of a value band: where it starts and how it is laid out around the tree.
@@ -151,6 +191,8 @@ pub(super) enum BandShape {
     Radial {
         centre: (f64, f64),
         start_radius: f64,
+        /// Radius of the leaf ring, where a thickness is an arc length and sets the angular width.
+        leaf_radius: f64,
         start_angle: f64,
         sweep: f64,
     },
@@ -193,6 +235,7 @@ impl BandShape {
                 start_radius,
                 start_angle,
                 sweep,
+                ..
             } => {
                 let radius = start_radius + offset;
                 let sweep = sweep.min(MAX_ARC_SWEEP);
@@ -239,6 +282,27 @@ pub(super) fn polar_point(centre: (f64, f64), radius: f64, angle: f64) -> (f64, 
     )
 }
 
+/// SVG annular sector around `centre` from `inner` to `outer` radius, `half_angle` radians either side of `angle`.
+fn sector_path(centre: (f64, f64), inner: f64, outer: f64, angle: f64, half_angle: f64) -> String {
+    let (start, end) = (angle - half_angle, angle + half_angle);
+    let at = |radius: f64, theta: f64| polar_point(centre, radius, theta);
+    let (inner_start, inner_end) = (at(inner, start), at(inner, end));
+    let (outer_start, outer_end) = (at(outer, start), at(outer, end));
+    format!(
+        "M{:.2},{:.2}L{:.2},{:.2}A{outer:.2},{outer:.2} 0 0 1 {:.2},{:.2}L{:.2},{:.2}A{inner:.2},{inner:.2} 0 0 0 {:.2},{:.2}Z",
+        inner_start.0,
+        inner_start.1,
+        outer_start.0,
+        outer_start.1,
+        outer_end.0,
+        outer_end.1,
+        inner_end.0,
+        inner_end.1,
+        inner_start.0,
+        inner_start.1,
+    )
+}
+
 /// Geometry of the value band for one tree.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct ValueBand {
@@ -251,14 +315,52 @@ pub(super) struct ValueBand {
 }
 
 impl ValueBand {
-    /// Pixel length available for a full-scale value.
+    /// Point `offset_px` pixels into the band from the tip at `tip`, along the band's direction.
+    pub(super) fn point_at(&self, tip: (f64, f64), offset_px: f64) -> (f64, f64) {
+        self.shape.point(tip, offset_px)
+    }
+
+    /// Tip position at `fraction` (0.0 to 1.0) of the leaf span, on the leaf edge the band starts from.
+    ///
+    /// Linear bands run top to bottom across the leaf rows; radial bands sweep the leaf arc.
+    pub(super) fn tip_at_fraction(&self, fraction: f64) -> (f64, f64) {
+        match self.shape {
+            BandShape::Linear {
+                start_x,
+                top,
+                bottom,
+            } => (start_x, top + fraction * (bottom - top)),
+            BandShape::Radial {
+                centre,
+                leaf_radius,
+                start_angle,
+                sweep,
+                ..
+            } => polar_point(centre, leaf_radius, start_angle + sweep * fraction),
+        }
+    }
+
+    /// Pixel length available for a full-scale value: the whole band, which starts at the tips.
     fn length_px(&self) -> f64 {
-        (self.band_px - 2.0 * VALUE_GAP_PX).max(0.0)
+        self.band_px.max(0.0)
+    }
+
+    /// Whether the band is radial, where arcs can be drawn. A linear band draws bars instead.
+    pub(super) fn is_radial(&self) -> bool {
+        matches!(self.shape, BandShape::Radial { .. })
+    }
+
+    /// Clockwise angle in degrees from the centre to `tip`, or `None` on a linear band.
+    pub(super) fn radial_degrees(&self, tip: (f64, f64)) -> Option<f64> {
+        match self.shape {
+            BandShape::Linear { .. } => None,
+            BandShape::Radial { centre, .. } => Some(radial_angle(centre, tip).to_degrees()),
+        }
     }
 
     /// Pixel offset from the band start for a fraction of the full-scale length.
     fn offset(&self, fraction: f64) -> f64 {
-        VALUE_GAP_PX + fraction * self.length_px()
+        fraction * self.length_px()
     }
 
     /// SVG segment along the band for `tip`, from `from` to `to` fractions of full scale.
@@ -267,6 +369,50 @@ impl ValueBand {
             self.shape.point(tip, self.offset(from)),
             self.shape.point(tip, self.offset(to)),
         )
+    }
+
+    /// Half the angular width of a radial cell, from `thickness_px` measured on the leaf ring.
+    ///
+    /// A linear band has no angle, so it returns zero.
+    fn half_angle(&self) -> f64 {
+        match self.shape {
+            BandShape::Radial { leaf_radius, .. } if leaf_radius > 0.0 => {
+                self.thickness_px / 2.0 / leaf_radius
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// SVG path of the track region at `tip` from `from_px` to `to_px` along the band.
+    ///
+    /// A linear region is a centre-line segment, stroked by [`Self::region_mark`]. A radial region
+    /// is an annular sector `thickness_px` wide on the leaf ring, so neighbouring leaves meet with
+    /// no gap when the thickness fills the leaf spacing.
+    pub(super) fn region_path(&self, tip: (f64, f64), from_px: f64, to_px: f64) -> String {
+        match self.shape {
+            BandShape::Linear { .. } => {
+                segment(self.shape.point(tip, from_px), self.shape.point(tip, to_px))
+            }
+            BandShape::Radial {
+                centre,
+                start_radius,
+                ..
+            } => sector_path(
+                centre,
+                start_radius + from_px,
+                start_radius + to_px,
+                radial_angle(centre, tip),
+                self.half_angle(),
+            ),
+        }
+    }
+
+    /// Mark that draws the rows of `data_name` made by [`Self::region_path`] in their `colour`.
+    pub(super) fn region_mark(&self, data_name: &str) -> Value {
+        match self.shape {
+            BandShape::Linear { .. } => path_mark(data_name),
+            BandShape::Radial { .. } => fill_mark(data_name),
+        }
     }
 
     /// SVG cap across the band at `fraction`, `half` pixels to either side.
@@ -281,37 +427,14 @@ impl ValueBand {
 
     /// SVG wedge at `tip` from the band start out to `fraction` of full scale.
     ///
-    /// The wedge spans `thickness_px` across its outer edge. Returns `None` for a linear band.
+    /// The wedge is `thickness_px` wide on the leaf ring. Returns `None` for a linear band.
     fn wedge_path(&self, tip: (f64, f64), fraction: f64) -> Option<String> {
-        let BandShape::Radial {
-            centre,
-            start_radius,
-            ..
-        } = self.shape
-        else {
-            return None;
-        };
-        let inner = start_radius + self.offset(0.0);
-        let outer = start_radius + self.offset(fraction);
-        let angle = radial_angle(centre, tip);
-        let half_angle = self.thickness_px / 2.0 / outer;
-        let (start, end) = (angle - half_angle, angle + half_angle);
-        let at = |radius: f64, theta: f64| polar_point(centre, radius, theta);
-        let (inner_start, inner_end) = (at(inner, start), at(inner, end));
-        let (outer_start, outer_end) = (at(outer, start), at(outer, end));
-        Some(format!(
-            "M{:.2},{:.2}L{:.2},{:.2}A{outer:.2},{outer:.2} 0 0 1 {:.2},{:.2}L{:.2},{:.2}A{inner:.2},{inner:.2} 0 0 0 {:.2},{:.2}Z",
-            inner_start.0,
-            inner_start.1,
-            outer_start.0,
-            outer_start.1,
-            outer_end.0,
-            outer_end.1,
-            inner_end.0,
-            inner_end.1,
-            inner_start.0,
-            inner_start.1,
-        ))
+        match self.shape {
+            BandShape::Linear { .. } => None,
+            BandShape::Radial { .. } => {
+                Some(self.region_path(tip, self.offset(0.0), self.offset(fraction)))
+            }
+        }
     }
 }
 
@@ -330,24 +453,40 @@ pub(super) struct ValueMarks {
 
 impl ValueMarks {
     /// Add the gridline layer behind the tree, then the arc, bar, and tick layers over it.
-    pub(super) fn insert_into(self, spec: &mut Value) {
-        insert_layer(spec, DATA_GRID, self.grid, path_mark(DATA_GRID), 0);
-        insert_layer(spec, DATA_ARCS, self.arcs, fill_mark(DATA_ARCS), usize::MAX);
-        insert_layer(spec, DATA_BARS, self.bars, path_mark(DATA_BARS), usize::MAX);
-        insert_layer(spec, DATA_TICKS, self.ticks, tick_mark(), usize::MAX);
+    ///
+    /// `suffix` is appended to each Vega data name, so several value tracks can share a spec.
+    pub(super) fn insert_into(self, spec: &mut Value, suffix: &str) {
+        let grid = format!("{DATA_GRID}{suffix}");
+        let arcs = format!("{DATA_ARCS}{suffix}");
+        let bars = format!("{DATA_BARS}{suffix}");
+        let ticks = format!("{DATA_TICKS}{suffix}");
+        insert_layer(spec, &grid, self.grid, path_mark(&grid), 0);
+        insert_layer(spec, &arcs, self.arcs, fill_mark(&arcs), usize::MAX);
+        insert_layer(spec, &bars, self.bars, path_mark(&bars), usize::MAX);
+        insert_layer(spec, &ticks, self.ticks, tick_mark(&ticks), usize::MAX);
+    }
+}
+
+/// Colour of a value mark: the tip's category colour, or the default bar colour.
+pub(super) fn category_bar_colour(tree_nodes: &Map<String, Value>) -> impl Fn(&str) -> String + '_ {
+    move |taxon_id| {
+        node_colour(tree_nodes, taxon_id)
+            .unwrap_or(DEFAULT_BAR_COLOUR)
+            .to_string()
     }
 }
 
 /// Build the value marks for `tips`, given as `(taxon_id, tip position)` pairs.
 ///
-/// Tips without a numeric value for `axis.field` get no bar. Returns no marks when
-/// `options.value_display` is `Off` or the band has no room for a bar.
+/// Tips without a numeric value for `axis.field` get no bar. `colour_of` gives each tip's bar
+/// colour. Returns no marks when `options.value_display` is `Off` or the band has no room for a bar.
 pub(super) fn value_marks(
     tree_nodes: &Map<String, Value>,
     tips: &[(&str, (f64, f64))],
     axis: &AxisMeta,
     band: ValueBand,
     options: &TreeRenderOptions,
+    colour_of: impl Fn(&str) -> String,
 ) -> ValueMarks {
     if options.value_display == ValueDisplay::Off || band.length_px() <= 0.0 {
         return ValueMarks::default();
@@ -376,26 +515,31 @@ pub(super) fn value_marks(
         if options.value_display == ValueDisplay::Ramp {
             marks
                 .bars
-                .push(tile_row(band, *tip, &ramp_colour(fraction)));
+                .push(tile_row(band, *tip, &options.ramp.colour_at(fraction)));
             continue;
         }
-        let colour = node_colour(tree_nodes, taxon_id).unwrap_or(DEFAULT_BAR_COLOUR);
-        if options.value_display == ValueDisplay::Arc {
-            marks.arcs.extend(arc_row(band, *tip, fraction, colour));
+        let colour = colour_of(taxon_id);
+        if options.value_display == ValueDisplay::Arc && band.is_radial() {
+            marks.arcs.extend(arc_row(band, *tip, fraction, &colour));
         } else {
-            marks.bars.push(bar_row(band, *tip, fraction, colour));
+            marks.bars.push(bar_row(band, *tip, fraction, &colour));
         }
-        if !options.hide_error_bars {
-            marks
-                .bars
-                .extend(whisker_row(tree_nodes, taxon_id, axis, band, *tip));
+        if options.error_bar_width.draws_whiskers() {
+            marks.bars.extend(whisker_row(
+                tree_nodes,
+                taxon_id,
+                axis,
+                band,
+                *tip,
+                options.error_bar_width,
+            ));
         }
     }
     marks
 }
 
 /// Numeric `key` (for example `display_value`, `min`, or `max`) of `field` on `taxon_id`.
-fn leaf_number(
+pub(super) fn leaf_number(
     tree_nodes: &Map<String, Value>,
     taxon_id: &str,
     field: &str,
@@ -463,7 +607,7 @@ fn tile_row(band: ValueBand, tip: (f64, f64), colour: &str) -> Value {
     })
 }
 
-/// Whisker row from the tip's `min` to its `max`, with a cap at each end.
+/// Whisker row from the tip's `min` to its `max`, with a cap at each end when `width` draws caps.
 ///
 /// Returns `None` unless both bounds are numeric.
 fn whisker_row(
@@ -472,26 +616,41 @@ fn whisker_row(
     axis: &AxisMeta,
     band: ValueBand,
     tip: (f64, f64),
+    width: ErrorBarWidth,
 ) -> Option<Value> {
     let low = value_fraction(leaf_number(tree_nodes, taxon_id, &axis.field, "min")?, axis)?;
     let high = value_fraction(leaf_number(tree_nodes, taxon_id, &axis.field, "max")?, axis)?;
-    let cap_half = (band.thickness_px * CAP_FRACTION).max(MIN_CAP_PX);
-    let path = format!(
-        "{}{}{}",
-        band.span_path(tip, low, high),
-        band.cap_path(tip, low, cap_half),
-        band.cap_path(tip, high, cap_half)
-    );
+    let span = band.span_path(tip, low, high);
+    let path = match cap_half_px(band, width) {
+        Some(cap_half) => format!(
+            "{}{}{}",
+            span,
+            band.cap_path(tip, low, cap_half),
+            band.cap_path(tip, high, cap_half)
+        ),
+        None => span,
+    };
     Some(json!({"path": path, "colour": WHISKER_COLOUR, "width": WHISKER_WIDTH_PX}))
 }
 
+/// Half the length in pixels of each min and max cap, or `None` when the whisker has no caps.
+///
+/// The default `ErrorBarWidth::Bar` gives caps as tall as the bar, and a width of one pixel or less draws a bare line.
+fn cap_half_px(band: ValueBand, width: ErrorBarWidth) -> Option<f64> {
+    match width {
+        ErrorBarWidth::Bar => Some((band.thickness_px * CAP_FRACTION).max(MIN_CAP_PX)),
+        ErrorBarWidth::Px(px) if px > BARE_ERROR_BAR_PX => Some(px / 2.0),
+        ErrorBarWidth::Px(_) => None,
+    }
+}
+
 /// SVG `M`/`L` segment from `from` to `to`.
-fn segment(from: (f64, f64), to: (f64, f64)) -> String {
+pub(super) fn segment(from: (f64, f64), to: (f64, f64)) -> String {
     format!("M{:.2},{:.2}L{:.2},{:.2}", from.0, from.1, to.0, to.1)
 }
 
 /// Path mark that strokes each row's `path` in its `colour` and `width`.
-fn path_mark(data_name: &str) -> Value {
+pub(super) fn path_mark(data_name: &str) -> Value {
     json!({
         "type": "path",
         "from": {"data": data_name},
@@ -516,42 +675,27 @@ fn fill_mark(data_name: &str) -> Value {
     })
 }
 
-/// Add a sequential colour scale for the value ramp and a legend titled with the axis label.
+/// Add a sequential colour scale named `scale_name` for the value ramp, and a legend titled with the axis label.
 ///
-/// The scale follows `axis.scale` and `axis.domain`. Scales without a colour ramp are skipped.
-pub(super) fn add_ramp_legend(spec: &mut Value, axis: &AxisMeta) {
-    let Some(scale_type) = ramp_scale_type(&axis.scale) else {
-        return;
-    };
+/// The scale follows `axis.scale` and `axis.domain`, coloured by `ramp`. Scales without a
+/// colour ramp are skipped.
+pub(super) fn add_ramp_legend(
+    spec: &mut Value,
+    axis: &AxisMeta,
+    ramp: RampColours,
+    scale_name: &str,
+) {
     let title = axis.label.clone().unwrap_or_else(|| axis.field.clone());
-    let mut scale = scale_type;
-    scale["name"] = json!(RAMP_SCALE);
-    scale["domain"] = json!(axis.domain);
-    scale["range"] = json!([ramp_colour(0.0), ramp_colour(1.0)]);
-    append_to(spec, "scales", scale);
-    append_to(
-        spec,
-        "legends",
-        json!({"fill": RAMP_SCALE, "title": title, "orient": "bottom"}),
-    );
-}
-
-/// Vega scale type for a value-axis `scale`, or `None` when no ramp legend applies.
-fn ramp_scale_type(scale: &str) -> Option<Value> {
-    match scale {
-        "linear" => Some(json!({"type": "linear"})),
-        "sqrt" => Some(json!({"type": "sqrt"})),
-        "log10" => Some(json!({"type": "log", "base": 10})),
-        "log2" => Some(json!({"type": "log", "base": 2})),
-        _ => None,
+    if let Some(scale) = ramp_scale(scale_name, &axis.scale, axis.domain, ramp) {
+        append_ramp_legend(spec, scale, json!(title));
     }
 }
 
-/// Text mark that draws each tick row's `label` at its anchor.
-fn tick_mark() -> Value {
+/// Text mark that draws each tick row's `label` at its anchor, from the rows named `data_name`.
+fn tick_mark(data_name: &str) -> Value {
     json!({
         "type": "text",
-        "from": {"data": DATA_TICKS},
+        "from": {"data": data_name},
         "encode": {"enter": {
             "x": {"field": "x"},
             "y": {"field": "y"},
@@ -593,9 +737,40 @@ mod tests {
         TreeRenderOptions {
             alignment: TipAlignment::None,
             value_display: display,
-            hide_error_bars,
+            error_bar_width: if hide_error_bars {
+                ErrorBarWidth::Px(0.0)
+            } else {
+                ErrorBarWidth::Bar
+            },
             ..TreeRenderOptions::default()
         }
+    }
+
+    #[test]
+    fn cap_half_px_follows_error_bar_width() {
+        let band = linear_band();
+        assert_eq!(cap_half_px(band, ErrorBarWidth::Bar), Some(3.0));
+        assert_eq!(cap_half_px(band, ErrorBarWidth::Px(10.0)), Some(5.0));
+        assert_eq!(cap_half_px(band, ErrorBarWidth::Px(1.0)), None);
+        assert_eq!(cap_half_px(band, ErrorBarWidth::Px(0.0)), None);
+    }
+
+    #[test]
+    fn radial_degrees_is_clockwise_from_the_centre_and_none_on_linear_bands() {
+        let radial = ValueBand {
+            shape: BandShape::Radial {
+                centre: (0.0, 0.0),
+                start_radius: 10.0,
+                leaf_radius: 10.0,
+                start_angle: 0.0,
+                sweep: 1.0,
+            },
+            band_px: 5.0,
+            thickness_px: 5.0,
+        };
+        let degrees = radial.radial_degrees((0.0, 10.0)).unwrap();
+        assert!((degrees - 90.0).abs() < 1e-9, "{degrees}");
+        assert_eq!(linear_band().radial_degrees((100.0, 0.0)), None);
     }
 
     fn linear_band() -> ValueBand {
@@ -608,6 +783,29 @@ mod tests {
             band_px: 120.0,
             thickness_px: 6.0,
         }
+    }
+
+    #[test]
+    fn bar_thickness_without_gap_keeps_the_default_fill() {
+        assert_eq!(bar_thickness_px(10.0, None), 6.0);
+        assert_eq!(bar_thickness_px(20.0, None), MAX_BAR_PX);
+        assert_eq!(bar_thickness_px(1.0, None), MIN_BAR_PX);
+    }
+
+    #[test]
+    fn bar_thickness_with_zero_gap_fills_the_row() {
+        assert_eq!(bar_thickness_px(20.0, Some(0.0)), 20.0);
+    }
+
+    #[test]
+    fn bar_thickness_with_gap_leaves_the_gap_between_rows() {
+        assert_eq!(bar_thickness_px(20.0, Some(4.0)), 16.0);
+    }
+
+    #[test]
+    fn bar_thickness_with_large_gap_floors_at_one_pixel() {
+        assert_eq!(bar_thickness_px(20.0, Some(19.0)), MIN_BAR_PX);
+        assert_eq!(bar_thickness_px(20.0, Some(25.0)), MIN_BAR_PX);
     }
 
     #[test]
@@ -649,13 +847,6 @@ mod tests {
     }
 
     #[test]
-    fn ramp_colour_runs_from_light_to_dark() {
-        assert_eq!(ramp_colour(0.0), "#f7fbff");
-        assert_eq!(ramp_colour(1.0), "#08306b");
-        assert_eq!(ramp_colour(2.0), "#08306b");
-    }
-
-    #[test]
     fn value_band_is_zero_when_display_is_off() {
         assert_eq!(value_band_px(ValueDisplay::Off, 600.0), 0.0);
         assert_eq!(value_band_px(ValueDisplay::Bar, 600.0), 120.0);
@@ -679,6 +870,7 @@ mod tests {
             &axis("linear", [0.0, 100.0]),
             linear_band(),
             &options(ValueDisplay::Bar, true),
+            category_bar_colour(&nodes),
         );
         assert_eq!(marks.bars.len(), 1);
         assert_eq!(marks.bars[0]["width"], 6.0);
@@ -694,9 +886,10 @@ mod tests {
             &axis("linear", [0.0, 100.0]),
             linear_band(),
             &options(ValueDisplay::Bar, true),
+            category_bar_colour(&nodes),
         );
-        // Band length is 120 - 2 * 4 = 112; a full-scale value runs from x=104 to x=216.
-        assert_eq!(marks.bars[0]["path"], "M104.00,10.00L216.00,10.00");
+        // Band length is 120; a full-scale value runs from the tip at x=100 to x=220.
+        assert_eq!(marks.bars[0]["path"], "M100.00,10.00L220.00,10.00");
     }
 
     #[test]
@@ -711,6 +904,7 @@ mod tests {
             &meta,
             linear_band(),
             &options(ValueDisplay::Bar, false),
+            category_bar_colour(&nodes),
         );
         let hidden = value_marks(
             &nodes,
@@ -718,6 +912,7 @@ mod tests {
             &meta,
             linear_band(),
             &options(ValueDisplay::Bar, true),
+            category_bar_colour(&nodes),
         );
         assert_eq!(shown.bars.len(), 2);
         assert_eq!(hidden.bars.len(), 1);
@@ -735,10 +930,11 @@ mod tests {
             &axis("linear", [0.0, 100.0]),
             linear_band(),
             &options(ValueDisplay::Ramp, false),
+            category_bar_colour(&nodes),
         );
         assert_eq!(marks.bars.len(), 1);
         assert_eq!(marks.bars[0]["colour"], "#08306b");
-        assert_eq!(marks.bars[0]["path"], "M104.00,10.00L216.00,10.00");
+        assert_eq!(marks.bars[0]["path"], "M100.00,10.00L220.00,10.00");
     }
 
     #[test]
@@ -750,6 +946,7 @@ mod tests {
             &axis("linear", [0.0, 100.0]),
             linear_band(),
             &options(ValueDisplay::Off, false),
+            category_bar_colour(&nodes),
         );
         assert_eq!(marks, ValueMarks::default());
     }
@@ -765,6 +962,7 @@ mod tests {
             &meta,
             linear_band(),
             &options(ValueDisplay::Bar, false),
+            category_bar_colour(&tree(json!({}))),
         );
         assert_eq!(marks.grid.len(), 3);
         assert_eq!(marks.ticks.len(), 3);
@@ -778,15 +976,16 @@ mod tests {
             shape: BandShape::Radial {
                 centre: (0.0, 0.0),
                 start_radius: 100.0,
+                leaf_radius: 100.0,
                 start_angle: 0.0,
                 sweep: TAU,
             },
             band_px: 120.0,
             thickness_px: 4.0,
         };
-        // A tip at angle 0 on the x axis: the bar runs along x from radius 104 to 216.
+        // A tip at angle 0 on the x axis: the bar runs along x from radius 100 to 220.
         let path = band.span_path((150.0, 0.0), 0.0, 1.0);
-        assert_eq!(path, "M104.00,0.00L216.00,0.00");
+        assert_eq!(path, "M100.00,0.00L220.00,0.00");
     }
 
     #[test]
@@ -794,6 +993,7 @@ mod tests {
         let shape = BandShape::Radial {
             centre: (0.0, 0.0),
             start_radius: 100.0,
+            leaf_radius: 100.0,
             start_angle: 0.0,
             sweep: TAU,
         };
@@ -814,9 +1014,10 @@ mod tests {
             &meta,
             linear_band(),
             &options(ValueDisplay::Bar, true),
+            category_bar_colour(&nodes),
         );
         let mut spec = json!({"data": [], "marks": [{"type": "symbol"}]});
-        marks.insert_into(&mut spec);
+        marks.insert_into(&mut spec, "");
         let names: Vec<&str> = spec["data"]
             .as_array()
             .unwrap()
@@ -830,11 +1031,68 @@ mod tests {
         assert_eq!(marks_list[4]["type"], "text");
     }
 
+    #[test]
+    fn radial_half_angle_is_thickness_over_leaf_radius() {
+        let band = ValueBand {
+            shape: BandShape::Radial {
+                centre: (0.0, 0.0),
+                start_radius: 100.0,
+                leaf_radius: 200.0,
+                start_angle: 0.0,
+                sweep: TAU,
+            },
+            band_px: 120.0,
+            thickness_px: 50.0,
+        };
+        assert!((band.half_angle() - 0.125).abs() < 1e-12);
+    }
+
+    #[test]
+    fn radial_cells_of_adjacent_leaves_meet_when_thickness_fills_the_spacing() {
+        // Leaves 0.1 radians apart on a leaf ring of radius 200 are 20 px apart.
+        let band = ValueBand {
+            shape: BandShape::Radial {
+                centre: (0.0, 0.0),
+                start_radius: 100.0,
+                leaf_radius: 200.0,
+                start_angle: 0.0,
+                sweep: TAU,
+            },
+            band_px: 120.0,
+            thickness_px: 20.0,
+        };
+        assert!((2.0 * band.half_angle() - 0.1).abs() < 1e-12);
+    }
+
+    #[test]
+    fn radial_region_is_a_closed_sector_on_the_band() {
+        let path = radial_band().region_path((0.0, 200.0), 0.0, 120.0);
+        assert!(path.starts_with('M'));
+        assert!(path.ends_with('Z'));
+        assert_eq!(path.matches('A').count(), 2);
+    }
+
+    #[test]
+    fn linear_region_is_the_centre_line_segment() {
+        let path = linear_band().region_path((100.0, 10.0), 4.0, 116.0);
+        assert_eq!(path, "M104.00,10.00L216.00,10.00");
+    }
+
+    #[test]
+    fn region_mark_fills_radial_rows_and_strokes_linear_rows() {
+        let radial = radial_band().region_mark("rows");
+        assert!(radial["encode"]["enter"]["fill"].is_object());
+        assert!(radial["encode"]["enter"]["stroke"].is_null());
+        let linear = linear_band().region_mark("rows");
+        assert!(linear["encode"]["enter"]["stroke"].is_object());
+    }
+
     fn radial_band() -> ValueBand {
         ValueBand {
             shape: BandShape::Radial {
                 centre: (0.0, 0.0),
                 start_radius: 100.0,
+                leaf_radius: 100.0,
                 start_angle: 0.0,
                 sweep: TAU,
             },
@@ -858,6 +1116,7 @@ mod tests {
             &axis("linear", [0.0, 100.0]),
             radial_band(),
             &options(ValueDisplay::Arc, true),
+            category_bar_colour(&nodes),
         );
         assert_eq!(marks.arcs.len(), 1);
         assert!(marks.bars.is_empty());
@@ -865,7 +1124,7 @@ mod tests {
     }
 
     #[test]
-    fn arc_display_draws_no_wedges_on_linear_band() {
+    fn arc_display_falls_back_to_bars_on_linear_band() {
         let nodes = tree(json!({"a": {"fields": {"genome_size": {"display_value": 50.0}}}}));
         let marks = value_marks(
             &nodes,
@@ -873,8 +1132,60 @@ mod tests {
             &axis("linear", [0.0, 100.0]),
             linear_band(),
             &options(ValueDisplay::Arc, true),
+            category_bar_colour(&nodes),
         );
         assert!(marks.arcs.is_empty());
+        assert_eq!(marks.bars.len(), 1);
+    }
+
+    #[test]
+    fn tip_gap_follows_the_labels_and_precedes_the_first_drawn_band() {
+        let bands = with_tip_gap(vec![
+            Band {
+                kind: BandKind::Label,
+                px: 30.0,
+            },
+            Band {
+                kind: BandKind::Track,
+                px: 12.0,
+            },
+        ]);
+        let kinds: Vec<BandKind> = bands.iter().map(|band| band.kind).collect();
+        assert_eq!(kinds, [BandKind::Label, BandKind::TipGap, BandKind::Track]);
+        assert_eq!(bands[1].px, TIP_GAP_PX);
+    }
+
+    #[test]
+    fn tip_gap_is_not_added_when_no_band_has_width() {
+        let bands = vec![
+            Band {
+                kind: BandKind::Label,
+                px: 30.0,
+            },
+            Band {
+                kind: BandKind::Track,
+                px: 0.0,
+            },
+        ];
+        assert_eq!(with_tip_gap(bands.clone()), bands);
+    }
+
+    #[test]
+    fn track_bands_put_a_gap_before_every_track_after_the_first() {
+        let bands = track_bands(&[12.0, 8.0, 6.0], 5.0);
+        let kinds: Vec<BandKind> = bands.iter().map(|band| band.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                BandKind::Track,
+                BandKind::TrackGap,
+                BandKind::Track,
+                BandKind::TrackGap,
+                BandKind::Track
+            ]
+        );
+        assert_eq!(bands[1].px, 5.0);
+        assert!(track_bands(&[], 5.0).is_empty());
     }
 
     #[test]
@@ -894,6 +1205,7 @@ mod tests {
             &meta,
             linear_band(),
             &options(ValueDisplay::Ramp, true),
+            category_bar_colour(&nodes),
         );
         assert!(marks.grid.is_empty());
         assert!(marks.ticks.is_empty());
@@ -936,16 +1248,145 @@ mod tests {
             reserve_axis_labels: true,
             ..TreeRenderOptions::default()
         };
-        let bands = tree_bands(30.0, 600.0, &options, true);
-        assert_eq!(bands.label_px, 30.0);
-        assert_eq!(bands.value_px, value_band_px(ValueDisplay::Bar, 600.0));
-        assert_eq!(bands.axis_px, AXIS_LABEL_PX);
+        let bands = tree_bands(30.0, 600.0, &options, true, &[12.0]);
+        let kinds: Vec<BandKind> = bands.bands.iter().map(|band| band.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                BandKind::Label,
+                BandKind::TipGap,
+                BandKind::Track,
+                BandKind::Value,
+                BandKind::Axis
+            ]
+        );
+        assert_eq!(bands.px(BandKind::Label), 30.0);
+        assert_eq!(
+            bands.px(BandKind::Value),
+            value_band_px(ValueDisplay::Bar, 600.0)
+        );
+        assert_eq!(bands.px(BandKind::Axis), AXIS_LABEL_PX);
+    }
+
+    #[test]
+    fn tree_bands_value_first_puts_value_and_axis_before_label() {
+        let options = TreeRenderOptions {
+            value_display: ValueDisplay::Bar,
+            reserve_axis_labels: true,
+            band_order: TipBandOrder::ValueFirst,
+            ..TreeRenderOptions::default()
+        };
+        let bands = tree_bands(30.0, 600.0, &options, true, &[12.0]);
+        let kinds: Vec<BandKind> = bands.bands.iter().map(|band| band.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                BandKind::TipGap,
+                BandKind::Track,
+                BandKind::Value,
+                BandKind::Axis,
+                BandKind::Label
+            ]
+        );
+        assert_eq!(
+            bands.offset_px(BandKind::Label),
+            TIP_GAP_PX + bands.px(BandKind::Track) + bands.px(BandKind::Value) + AXIS_LABEL_PX
+        );
+    }
+
+    #[test]
+    fn track_band_sits_between_labels_and_value_band() {
+        let options = TreeRenderOptions {
+            value_display: ValueDisplay::Bar,
+            ..TreeRenderOptions::default()
+        };
+        let bands = tree_bands(30.0, 600.0, &options, true, &[12.0]);
+        let kinds: Vec<BandKind> = bands.bands.iter().map(|band| band.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                BandKind::Label,
+                BandKind::TipGap,
+                BandKind::Track,
+                BandKind::Value,
+                BandKind::Axis
+            ]
+        );
+        assert_eq!(bands.px(BandKind::Track), 12.0);
+        assert_eq!(bands.offset_px(BandKind::Track), 30.0 + TIP_GAP_PX);
+        assert_eq!(bands.offset_px(BandKind::Value), 42.0 + TIP_GAP_PX);
+    }
+
+    #[test]
+    fn track_band_sits_before_value_band_when_value_first() {
+        let options = TreeRenderOptions {
+            value_display: ValueDisplay::Bar,
+            band_order: TipBandOrder::ValueFirst,
+            ..TreeRenderOptions::default()
+        };
+        let bands = tree_bands(30.0, 600.0, &options, true, &[12.0]);
+        let kinds: Vec<BandKind> = bands.bands.iter().map(|band| band.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                BandKind::TipGap,
+                BandKind::Track,
+                BandKind::Value,
+                BandKind::Axis,
+                BandKind::Label
+            ]
+        );
+        assert_eq!(bands.offset_px(BandKind::Track), TIP_GAP_PX);
+        assert_eq!(bands.offset_px(BandKind::Value), TIP_GAP_PX + 12.0);
+    }
+
+    #[test]
+    fn gap_separates_adjacent_tracks_only() {
+        let options = TreeRenderOptions::default();
+        let gap = options.track_gap();
+        let bands = tree_bands(0.0, 600.0, &options, false, &[12.0, 8.0]);
+        assert_eq!(bands.px(BandKind::TrackGap), gap);
+        assert_eq!(
+            bands.spans(BandKind::Track),
+            vec![(TIP_GAP_PX, 12.0), (TIP_GAP_PX + 12.0 + gap, 8.0)]
+        );
+        let single = tree_bands(0.0, 600.0, &options, false, &[12.0]);
+        assert_eq!(single.px(BandKind::TrackGap), 0.0);
+    }
+
+    #[test]
+    fn total_px_sums_every_band() {
+        let options = TreeRenderOptions {
+            value_display: ValueDisplay::Bar,
+            ..TreeRenderOptions::default()
+        };
+        let bands = tree_bands(30.0, 600.0, &options, true, &[12.0]);
+        let summed: f64 = bands.bands.iter().map(|band| band.px).sum();
+        assert_eq!(bands.total_px(), summed);
+        assert!(bands.total_px() >= 42.0);
+    }
+
+    #[test]
+    fn px_is_zero_for_absent_band_kind() {
+        let bands = TreeBands {
+            bands: vec![Band {
+                kind: BandKind::Label,
+                px: 12.0,
+            }],
+        };
+        assert_eq!(bands.px(BandKind::Label), 12.0);
+        assert_eq!(bands.px(BandKind::Value), 0.0);
     }
 
     #[test]
     fn ramp_legend_adds_scale_and_legend_for_numeric_axes() {
         let mut spec = json!({"scales": [], "legends": []});
-        add_ramp_legend(&mut spec, &axis("log10", [1.0, 100.0]));
+        add_ramp_legend(
+            &mut spec,
+            &axis("log10", [1.0, 100.0]),
+            RampColours::default(),
+            RAMP_SCALE,
+        );
         assert_eq!(spec["scales"][0]["name"], RAMP_SCALE);
         assert_eq!(spec["scales"][0]["type"], "log");
         assert_eq!(spec["legends"][0]["fill"], RAMP_SCALE);
@@ -954,7 +1395,12 @@ mod tests {
     #[test]
     fn ramp_legend_skipped_for_proportion_axis() {
         let mut spec = json!({"scales": [], "legends": []});
-        add_ramp_legend(&mut spec, &axis("proportion", [0.0, 1.0]));
+        add_ramp_legend(
+            &mut spec,
+            &axis("proportion", [0.0, 1.0]),
+            RampColours::default(),
+            RAMP_SCALE,
+        );
         assert!(spec["scales"].as_array().unwrap().is_empty());
         assert!(spec["legends"].as_array().unwrap().is_empty());
     }

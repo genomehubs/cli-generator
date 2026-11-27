@@ -5,10 +5,10 @@
 //! interior positions spaced evenly in scaled space, so a midpoint gridline is
 //! the midpoint of a log or square-root scale, not of the raw values.
 
+use super::axis::{AxisSpec, Scale, ValueType};
+use super::display::TickLabelPlacement;
+use super::plot_spec::AxisMeta;
 use chrono::TimeZone;
-use genomehubs_query::report::axis::{AxisSpec, Scale, ValueType};
-use genomehubs_query::report::display::TickLabelPlacement;
-use genomehubs_query::report::plot_spec::AxisMeta;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
@@ -18,7 +18,7 @@ const DEFAULT_GRIDLINES: usize = 1;
 /// Parse a timestamp as milliseconds since the epoch in UTC.
 ///
 /// Accepts RFC 3339, `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS`, and `YYYY-MM-DD HH:MM:SS`.
-pub(crate) fn parse_date_ms(text: &str) -> Option<f64> {
+pub fn parse_date_ms(text: &str) -> Option<f64> {
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(text) {
         return Some(dt.timestamp_millis() as f64);
     }
@@ -37,11 +37,21 @@ fn naive_to_ms(naive: chrono::NaiveDateTime) -> f64 {
         .timestamp_millis() as f64
 }
 
+/// Key under which the report pipeline stores the tree value axis in report data.
+pub const REPORT_KEY: &str = "valueAxis";
+
+/// Value axis stored under [`REPORT_KEY`] in report data; `None` when absent or malformed.
+pub fn axis_from_report(report_data: &Value) -> Option<AxisMeta> {
+    report_data
+        .get(REPORT_KEY)
+        .and_then(|axis| serde_json::from_value(axis.clone()).ok())
+}
+
 /// Build the `valueAxis` for a tree metric from the leaf values of `spec.field`.
 ///
 /// Returns `Ok(None)` when no leaf has a numeric value. Returns an error for
 /// unsupported scales, unparseable `min` or `max`, or a `max` below `min`.
-pub(crate) fn tree_value_axis(
+pub fn tree_value_axis(
     spec: &AxisSpec,
     tree_nodes: &BTreeMap<String, Map<String, Value>>,
 ) -> Result<Option<AxisMeta>, String> {
@@ -262,7 +272,7 @@ fn two_decimals(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use genomehubs_query::report::axis::AxisRole;
+    use crate::report::axis::AxisRole;
 
     fn numeric_spec() -> AxisSpec {
         AxisSpec::new("genome_size", AxisRole::Y, ValueType::Numeric)
@@ -286,6 +296,12 @@ mod tests {
         assert_eq!(parse_date_ms("1970-01-02"), Some(86_400_000.0));
         assert_eq!(parse_date_ms("1970-01-01T00:00:01Z"), Some(1000.0));
         assert_eq!(parse_date_ms("not a date"), None);
+    }
+
+    #[test]
+    fn axis_from_report_ignores_absent_and_malformed_axis() {
+        assert!(axis_from_report(&serde_json::json!({})).is_none());
+        assert!(axis_from_report(&serde_json::json!({REPORT_KEY: "not an axis"})).is_none());
     }
 
     #[test]

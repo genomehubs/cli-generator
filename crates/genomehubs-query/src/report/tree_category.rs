@@ -1,35 +1,30 @@
 //! Category colouring for tree reports.
 //!
-//! A node's `cat` label is mapped to a colour from [`CATEGORY_PALETTE`] in the order
-//! of `catBounds.labels`, so tree colours match histogram colours. Each renderer
-//! reads the node's `catColour` and draws it as a ring fill, branch stroke, dot, or
-//! box, as selected by `category_display`.
+//! A node's `cat` label is mapped to a colour from the categorical palette (see
+//! [`super::palette::categorical_palette`]) in the order of `catBounds.labels`, so tree
+//! colours match histogram colours. Each renderer reads the node's `catColour` and
+//! draws it as a ring fill, branch stroke, dot, or box, as selected by `category_display`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use serde_json::{json, Map, Value};
 
-use super::tree_layout::CategoryDisplay;
+use super::tree_layout::{CategoryDisplay, DotStyle};
 use super::tree_rect::LayoutNode;
 
-/// Colours assigned to categories in order, matching Vega's `category10` scheme.
-pub(super) const CATEGORY_PALETTE: [&str; 10] = [
-    "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2", "#7f7f7f",
-    "#bcbd22", "#17becf",
-];
 /// Node key holding the category colour once [`annotate_category_colours`] has run.
 pub(super) const CAT_COLOUR_KEY: &str = "catColour";
+/// Node key holding each category-track field's colour, keyed by field name.
+const FIELD_COLOURS_KEY: &str = "fieldColours";
 /// Stroke colour for branches and tips without a category.
 pub(super) const PLAIN_COLOUR: &str = "#555555";
 /// Name of the Vega ordinal scale that maps category labels to colours.
-const CATEGORY_SCALE: &str = "category";
+pub(super) const CATEGORY_SCALE: &str = "category";
 /// Vega data set holding the dot rows.
 const DOT_DATA: &str = "categoryDots";
 /// Vega data set holding the box rows.
 const BOX_DATA: &str = "categoryBoxes";
-/// Diameter of a category dot in pixels.
-const DOT_DIAMETER_PX: f64 = 6.0;
 /// Gap in pixels between a clade's outermost nodes and its box edge.
 const BOX_PADDING_PX: f64 = 6.0;
 /// Fill opacity of a category box; the stroke carries the colour.
@@ -54,6 +49,8 @@ pub(super) struct CategoryMarks {
     boxes: Vec<Value>,
     /// Shape of each row in `boxes`.
     shape: BoxShape,
+    /// Diameter and visibility of the dots in `dots`.
+    dot_style: DotStyle,
 }
 
 impl CategoryMarks {
@@ -67,29 +64,38 @@ impl CategoryMarks {
                 .get("marks")
                 .and_then(Value::as_array)
                 .map_or(0, |marks| marks.len().saturating_sub(1));
-            insert_layer(spec, DOT_DATA, self.dots, dot_mark(), label_index);
+            insert_layer(
+                spec,
+                DOT_DATA,
+                self.dots,
+                dot_mark(self.dot_style.diameter_px),
+                label_index,
+            );
         }
     }
 }
 
 /// Return the palette colour for the category at `index`, cycling past the end.
-fn palette_colour(index: usize) -> &'static str {
-    CATEGORY_PALETTE[index % CATEGORY_PALETTE.len()]
+///
+/// `palette` must not be empty; [`super::palette::categorical_palette`] never returns one.
+fn palette_colour(index: usize, palette: &[String]) -> &str {
+    &palette[index % palette.len()]
 }
 
-/// Colour every categorised node and return the legend as `(label, colour)` pairs.
+/// Colour every categorised node from `palette` and return the legend as `(label, colour)` pairs.
 ///
 /// Labels keep the order of `catBounds.labels`; labels missing from it follow in
 /// sorted order. Nodes without a `cat` get no `catColour`.
 pub(super) fn annotate_category_colours(
     tree_nodes: &mut Map<String, Value>,
     cat_bounds: Option<&Value>,
+    palette: &[String],
 ) -> Vec<(String, String)> {
     let order = category_order(tree_nodes, cat_bounds);
     let colour_of: HashMap<&str, &str> = order
         .iter()
         .enumerate()
-        .map(|(index, label)| (label.as_str(), palette_colour(index)))
+        .map(|(index, label)| (label.as_str(), palette_colour(index, palette)))
         .collect();
     for node in tree_nodes.values_mut().filter_map(Value::as_object_mut) {
         let colour = node
@@ -101,11 +107,26 @@ pub(super) fn annotate_category_colours(
             node.insert(CAT_COLOUR_KEY.to_string(), json!(colour));
         }
     }
+    let names = cat_bounds.and_then(|bounds| bounds.get("names"));
     order
         .iter()
         .enumerate()
-        .map(|(index, label)| (label.clone(), palette_colour(index).to_string()))
+        .map(|(index, label)| {
+            (
+                display_name(names, label),
+                palette_colour(index, palette).to_string(),
+            )
+        })
         .collect()
+}
+
+/// The display name of `key` from a `names` object mapping keys to names; the key when unnamed.
+fn display_name(names: Option<&Value>, key: &str) -> String {
+    names
+        .and_then(|names| names.get(key))
+        .and_then(Value::as_str)
+        .unwrap_or(key)
+        .to_string()
 }
 
 /// Category labels in legend order: `catBounds.labels` first, then any other labels sorted.
@@ -162,6 +183,69 @@ pub(super) fn node_colour<'a>(
     tree_nodes.get(taxon_id)?.get(CAT_COLOUR_KEY)?.as_str()
 }
 
+/// The colour of `taxon_id` for the category track on `field`, if it has one.
+pub(super) fn field_colour<'a>(
+    tree_nodes: &'a Map<String, Value>,
+    taxon_id: &str,
+    field: &str,
+) -> Option<&'a str> {
+    tree_nodes
+        .get(taxon_id)?
+        .get(FIELD_COLOURS_KEY)?
+        .get(field)?
+        .as_str()
+}
+
+/// Colour every node's `fieldColours[field]` from its `catLabels[field]`, and return the legend.
+///
+/// `labels` is the field's ordered legend (`treeCatLabels`), so each label takes the palette
+/// colour at its position there. `names` maps each label to its display name (`treeCatNames`).
+/// Nodes without a label for `field` get no colour.
+pub(super) fn annotate_field_colours(
+    tree_nodes: &mut Map<String, Value>,
+    field: &str,
+    labels: &[String],
+    names: Option<&Value>,
+    palette: &[String],
+) -> Vec<(String, String)> {
+    let colour_of: HashMap<&str, &str> = labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| (label.as_str(), palette_colour(index, palette)))
+        .collect();
+    for node in tree_nodes.values_mut().filter_map(Value::as_object_mut) {
+        let colour = node_field_label(node, field)
+            .and_then(|label| colour_of.get(label))
+            .copied();
+        if let Some(colour) = colour {
+            set_field_colour(node, field, colour);
+        }
+    }
+    labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| {
+            (
+                display_name(names, label),
+                palette_colour(index, palette).to_string(),
+            )
+        })
+        .collect()
+}
+
+/// The `catLabels` entry of `node` for `field`, if it has one.
+fn node_field_label<'a>(node: &'a Map<String, Value>, field: &str) -> Option<&'a str> {
+    node.get("catLabels")?.get(field)?.as_str()
+}
+
+/// Store `colour` as the node's colour for `field` under `fieldColours`.
+fn set_field_colour(node: &mut Map<String, Value>, field: &str, colour: &str) {
+    let colours = node.entry(FIELD_COLOURS_KEY).or_insert_with(|| json!({}));
+    if let Some(colours) = colours.as_object_mut() {
+        colours.insert(field.to_string(), json!(colour));
+    }
+}
+
 /// Link rows for a rectangular or polar layout, each carrying its stroke `colour`.
 ///
 /// In `Branch` mode both paths of a node take that node's category colour. Every
@@ -196,15 +280,23 @@ fn branch_colour<'a>(
 }
 
 /// Dot and box rows for `display`; `Fill` and `Branch` add no extra marks.
+///
+/// Dots are left out when `dot_style` hides them.
 pub(super) fn category_marks(
     tree_nodes: &Map<String, Value>,
     points: &[LayoutNode],
     display: CategoryDisplay,
     shape: BoxShape,
+    dot_style: DotStyle,
 ) -> CategoryMarks {
     match display {
         CategoryDisplay::Dot => CategoryMarks {
-            dots: dot_rows(tree_nodes, points),
+            dots: if dot_style.shown {
+                dot_rows(tree_nodes, points)
+            } else {
+                Vec::new()
+            },
+            dot_style,
             ..CategoryMarks::default()
         },
         CategoryDisplay::Box => CategoryMarks {
@@ -408,8 +500,8 @@ fn box_mark(shape: BoxShape) -> Value {
     }
 }
 
-/// Vega circle symbol mark drawn on each categorised node.
-fn dot_mark() -> Value {
+/// Vega circle symbol mark drawn on each categorised node, `diameter_px` across.
+fn dot_mark(diameter_px: f64) -> Value {
     json!({
         "type": "symbol",
         "from": {"data": DOT_DATA},
@@ -417,7 +509,7 @@ fn dot_mark() -> Value {
             "x": {"field": "x"},
             "y": {"field": "y"},
             "shape": {"value": "circle"},
-            "size": {"value": DOT_DIAMETER_PX * DOT_DIAMETER_PX},
+            "size": {"value": diameter_px * diameter_px},
             "fill": {"field": "colour"}
         }}
     })
@@ -453,10 +545,16 @@ pub(super) fn append_to(spec: &mut Value, key: &str, entry: Value) {
     }
 }
 
-/// Add an ordinal colour scale and a bottom legend for `entries`, titled `title`.
+/// Add an ordinal colour scale named `scale` and a bottom legend for `entries`, titled `title`.
 ///
-/// Does nothing when there are no entries.
-pub(super) fn add_category_legend(spec: &mut Value, entries: &[(String, String)], title: &str) {
+/// Does nothing when there are no entries. Each legend needs its own `scale` name so that
+/// the axis legend and each category-track legend keep separate domains.
+pub(super) fn add_category_legend(
+    spec: &mut Value,
+    entries: &[(String, String)],
+    title: &str,
+    scale: &str,
+) {
     if entries.is_empty() {
         return;
     }
@@ -466,7 +564,7 @@ pub(super) fn add_category_legend(spec: &mut Value, entries: &[(String, String)]
         spec,
         "scales",
         json!({
-            "name": CATEGORY_SCALE,
+            "name": scale,
             "type": "ordinal",
             "domain": labels,
             "range": colours
@@ -475,13 +573,14 @@ pub(super) fn add_category_legend(spec: &mut Value, entries: &[(String, String)]
     append_to(
         spec,
         "legends",
-        json!({"fill": CATEGORY_SCALE, "title": title, "orient": "bottom"}),
+        json!({"fill": scale, "title": title, "orient": "bottom"}),
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::palette::categorical_palette;
 
     fn tree(value: Value) -> Map<String, Value> {
         value.as_object().cloned().unwrap()
@@ -505,8 +604,9 @@ mod tests {
 
     #[test]
     fn palette_cycles_after_last_colour() {
-        assert_eq!(palette_colour(10), palette_colour(0));
-        assert_ne!(palette_colour(1), palette_colour(0));
+        let palette = categorical_palette(None).unwrap();
+        assert_eq!(palette_colour(10, &palette), palette_colour(0, &palette));
+        assert_ne!(palette_colour(1, &palette), palette_colour(0, &palette));
     }
 
     #[test]
@@ -517,17 +617,37 @@ mod tests {
             "c": {}
         }));
         let bounds = json!({"labels": ["x", "y"]});
+        let palette = categorical_palette(None).unwrap();
 
-        let legend = annotate_category_colours(&mut nodes, Some(&bounds));
+        let legend = annotate_category_colours(&mut nodes, Some(&bounds), &palette);
 
-        assert_eq!(nodes["a"]["catColour"], json!(palette_colour(1)));
-        assert_eq!(nodes["b"]["catColour"], json!(palette_colour(0)));
+        assert_eq!(nodes["a"]["catColour"], json!(palette_colour(1, &palette)));
+        assert_eq!(nodes["b"]["catColour"], json!(palette_colour(0, &palette)));
         assert!(nodes["c"].get(CAT_COLOUR_KEY).is_none());
         assert_eq!(
             legend,
             vec![
-                ("x".to_string(), palette_colour(0).to_string()),
-                ("y".to_string(), palette_colour(1).to_string())
+                ("x".to_string(), palette_colour(0, &palette).to_string()),
+                ("y".to_string(), palette_colour(1, &palette).to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn annotate_uses_custom_palette() {
+        let mut nodes = tree(json!({"a": {"cat": "x"}, "b": {"cat": "y"}}));
+        let bounds = json!({"labels": ["y", "x"]});
+        let palette = vec!["#000000".to_string(), "#ffffff".to_string()];
+
+        let legend = annotate_category_colours(&mut nodes, Some(&bounds), &palette);
+
+        assert_eq!(nodes["a"]["catColour"], json!("#ffffff"));
+        assert_eq!(nodes["b"]["catColour"], json!("#000000"));
+        assert_eq!(
+            legend,
+            vec![
+                ("y".to_string(), "#000000".to_string()),
+                ("x".to_string(), "#ffffff".to_string())
             ]
         );
     }
@@ -536,11 +656,13 @@ mod tests {
     fn annotate_appends_unlisted_labels_in_sorted_order() {
         let mut nodes = tree(json!({"a": {"cat": "z"}, "b": {"cat": "m"}}));
 
-        let legend = annotate_category_colours(&mut nodes, None);
+        let palette = categorical_palette(None).unwrap();
+
+        let legend = annotate_category_colours(&mut nodes, None, &palette);
 
         assert_eq!(legend[0].0, "m");
         assert_eq!(legend[1].0, "z");
-        assert_eq!(nodes["b"]["catColour"], json!(palette_colour(0)));
+        assert_eq!(nodes["b"]["catColour"], json!(palette_colour(0, &palette)));
     }
 
     #[test]
@@ -583,13 +705,124 @@ mod tests {
             "marks": [{"type": "path"}, {"type": "text"}]
         });
 
-        category_marks(&nodes, &points, CategoryDisplay::Dot, BoxShape::Rect)
-            .insert_into(&mut spec);
+        category_marks(
+            &nodes,
+            &points,
+            CategoryDisplay::Dot,
+            BoxShape::Rect,
+            DotStyle::default(),
+        )
+        .insert_into(&mut spec);
 
         assert_eq!(spec["data"][1]["values"].as_array().unwrap().len(), 1);
         assert_eq!(spec["data"][1]["values"][0]["x"], json!(1.0));
         assert_eq!(spec["marks"][1]["type"], json!("symbol"));
         assert_eq!(spec["marks"][2]["type"], json!("text"));
+    }
+
+    #[test]
+    fn hidden_dots_add_no_dot_layer() {
+        let nodes = tree(json!({"a": {"catColour": "#ff0000"}}));
+        let points = vec![layout_node("a", 1.0, 2.0, None)];
+        let hidden = DotStyle {
+            shown: false,
+            ..DotStyle::default()
+        };
+        let mut spec = json!({
+            "data": [{"name": "links", "values": []}],
+            "marks": [{"type": "path"}, {"type": "text"}]
+        });
+
+        category_marks(
+            &nodes,
+            &points,
+            CategoryDisplay::Dot,
+            BoxShape::Rect,
+            hidden,
+        )
+        .insert_into(&mut spec);
+
+        assert_eq!(spec["marks"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn dot_size_sets_symbol_area() {
+        let nodes = tree(json!({"a": {"catColour": "#ff0000"}}));
+        let points = vec![layout_node("a", 1.0, 2.0, None)];
+        let large = DotStyle {
+            diameter_px: 10.0,
+            ..DotStyle::default()
+        };
+        let mut spec = json!({
+            "data": [{"name": "links", "values": []}],
+            "marks": [{"type": "path"}, {"type": "text"}]
+        });
+
+        category_marks(&nodes, &points, CategoryDisplay::Dot, BoxShape::Rect, large)
+            .insert_into(&mut spec);
+
+        assert_eq!(
+            spec["marks"][1]["encode"]["enter"]["size"]["value"],
+            json!(100.0)
+        );
+    }
+
+    #[test]
+    fn field_colours_follow_the_legend_order_per_field() {
+        let mut nodes = tree(json!({
+            "a": {"catLabels": {"rank": "species"}},
+            "b": {"catLabels": {"rank": "genus"}},
+            "c": {}
+        }));
+        let labels = vec!["genus".to_string(), "species".to_string()];
+        let palette = vec!["#111111".to_string(), "#222222".to_string()];
+
+        annotate_field_colours(&mut nodes, "rank", &labels, None, &palette);
+
+        assert_eq!(field_colour(&nodes, "a", "rank"), Some("#222222"));
+        assert_eq!(field_colour(&nodes, "b", "rank"), Some("#111111"));
+        assert_eq!(field_colour(&nodes, "c", "rank"), None);
+    }
+
+    #[test]
+    fn field_legend_shows_names_for_keys_in_legend_order() {
+        let mut nodes = tree(json!({"a": {"catLabels": {"genus": "9606"}}}));
+        let labels = vec!["9606".to_string(), "9615".to_string()];
+        let names = json!({"9606": "dog", "9615": "Felis"});
+        let palette = vec!["#111111".to_string(), "#222222".to_string()];
+
+        let legend = annotate_field_colours(&mut nodes, "genus", &labels, Some(&names), &palette);
+
+        assert_eq!(
+            legend,
+            vec![
+                ("dog".to_string(), "#111111".to_string()),
+                ("Felis".to_string(), "#222222".to_string()),
+            ]
+        );
+        assert_eq!(field_colour(&nodes, "a", "genus"), Some("#111111"));
+    }
+
+    #[test]
+    fn category_legend_shows_names_from_catbounds() {
+        let mut nodes = tree(json!({"a": {"cat": "9606"}}));
+        let bounds = json!({"labels": ["9606"], "names": {"9606": "dog"}});
+        let palette = vec!["#111111".to_string()];
+
+        let legend = annotate_category_colours(&mut nodes, Some(&bounds), &palette);
+
+        assert_eq!(legend, vec![("dog".to_string(), "#111111".to_string())]);
+    }
+
+    #[test]
+    fn legend_uses_the_scale_name_it_is_given() {
+        let mut spec = json!({"marks": []});
+        let entries = vec![("x".to_string(), "#1f77b4".to_string())];
+
+        add_category_legend(&mut spec, &entries, "genus", "category_track0");
+
+        assert_eq!(spec["scales"][0]["name"], json!("category_track0"));
+        assert_eq!(spec["legends"][0]["fill"], json!("category_track0"));
     }
 
     #[test]
@@ -613,7 +846,13 @@ mod tests {
             layout_node("c", 5.0, 10.0, None),
         ];
 
-        let marks = category_marks(&nodes, &points, CategoryDisplay::Box, BoxShape::Rect);
+        let marks = category_marks(
+            &nodes,
+            &points,
+            CategoryDisplay::Box,
+            BoxShape::Rect,
+            DotStyle::default(),
+        );
 
         assert_eq!(marks.boxes.len(), 2);
         assert_eq!(marks.boxes[0]["x"], json!(-1.0));
@@ -634,6 +873,7 @@ mod tests {
                 json!({"x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0, "colour": "#000000"}),
             ],
             shape: BoxShape::Rect,
+            dot_style: DotStyle::default(),
         };
 
         marks.insert_into(&mut spec);
@@ -659,6 +899,7 @@ mod tests {
             &points,
             CategoryDisplay::Box,
             BoxShape::Sector { centre: (0.0, 0.0) },
+            DotStyle::default(),
         );
         let row = &marks.boxes[0];
 
@@ -689,6 +930,7 @@ mod tests {
                 json!({"x": 0.0, "y": 0.0, "innerRadius": 1.0, "outerRadius": 2.0, "startAngle": 0.0, "endAngle": 1.0, "colour": "#000000"}),
             ],
             shape: BoxShape::Sector { centre: (0.0, 0.0) },
+            dot_style: DotStyle::default(),
         };
 
         marks.insert_into(&mut spec);
@@ -702,11 +944,23 @@ mod tests {
         let points = vec![layout_node("a", 0.0, 0.0, None)];
 
         assert_eq!(
-            category_marks(&nodes, &points, CategoryDisplay::Fill, BoxShape::Rect),
+            category_marks(
+                &nodes,
+                &points,
+                CategoryDisplay::Fill,
+                BoxShape::Rect,
+                DotStyle::default()
+            ),
             CategoryMarks::default()
         );
         assert_eq!(
-            category_marks(&nodes, &points, CategoryDisplay::Branch, BoxShape::Rect),
+            category_marks(
+                &nodes,
+                &points,
+                CategoryDisplay::Branch,
+                BoxShape::Rect,
+                DotStyle::default()
+            ),
             CategoryMarks::default()
         );
     }
@@ -719,7 +973,7 @@ mod tests {
             ("y".to_string(), "#ff7f0e".to_string()),
         ];
 
-        add_category_legend(&mut spec, &entries, "genus");
+        add_category_legend(&mut spec, &entries, "genus", CATEGORY_SCALE);
 
         assert_eq!(spec["scales"][0]["domain"], json!(["x", "y"]));
         assert_eq!(spec["scales"][0]["range"], json!(["#1f77b4", "#ff7f0e"]));
@@ -731,7 +985,7 @@ mod tests {
     fn legend_is_skipped_without_entries() {
         let mut spec = json!({"marks": []});
 
-        add_category_legend(&mut spec, &[], "genus");
+        add_category_legend(&mut spec, &[], "genus", CATEGORY_SCALE);
 
         assert!(spec.get("legends").is_none());
     }

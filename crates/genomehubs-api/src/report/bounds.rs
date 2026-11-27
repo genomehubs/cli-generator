@@ -6,6 +6,7 @@
 //! All field-type detection delegates to [`crate::report::field`].
 
 use genomehubs_query::report::axis::{DateInterval, Scale, ValueType};
+use genomehubs_query::report::cat_select::select_categories;
 use genomehubs_query::report::{AxisSpec, BoundsResult};
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -239,31 +240,9 @@ async fn compute_keyword_bounds(
     base_query: &Value,
     cache: &Option<std::sync::Arc<tokio::sync::RwLock<MetadataCache>>>,
 ) -> Result<BoundsResult, String> {
-    // Use fixed_values if provided in opts; skip ES round-trip
-    if !spec.opts.fixed_values.is_empty() {
-        let labels: Vec<String> = spec
-            .opts
-            .fixed_values
-            .iter()
-            .map(|(_, label)| label.clone())
-            .collect();
-        let values: Vec<String> = spec
-            .opts
-            .fixed_values
-            .iter()
-            .map(|(val, _)| val.clone())
-            .collect();
-        return Ok(BoundsResult {
-            domain: None,
-            tick_count: labels.len(),
-            interval: None,
-            scale: Scale::Ordinal,
-            value_type: spec.value_type,
-            fixed_terms: values,
-            cat_labels: labels,
-        });
-    }
-
+    // Fixed values are always kept. Fetch enough ranked terms to fill the
+    // remaining slots even when some fixed values also appear in the top terms.
+    let fetch_size = spec.opts.size + spec.opts.fixed_values.len();
     let is_attr = is_attribute(&spec.field, cache);
     let is_rk = is_rank(&spec.field, cache);
 
@@ -283,7 +262,7 @@ async fn compute_keyword_bounds(
                                 "top_terms": {
                                     "terms": {
                                         "field": "lineage.taxon_id",
-                                        "size": spec.opts.size,
+                                        "size": fetch_size,
                                         "min_doc_count": 0
                                     }
                                 }
@@ -307,7 +286,7 @@ async fn compute_keyword_bounds(
                                 "top_terms": {
                                     "terms": {
                                         "field": "attributes.keyword_value.raw",
-                                        "size": spec.opts.size,
+                                        "size": fetch_size,
                                         "min_doc_count": 0
                                     }
                                 }
@@ -325,7 +304,7 @@ async fn compute_keyword_bounds(
                 "top_terms": {
                     "terms": {
                         "field": format!("{}.keyword", &spec.field),
-                        "size": spec.opts.size,
+                        "size": fetch_size,
                         "min_doc_count": 0
                     }
                 }
@@ -365,15 +344,39 @@ async fn compute_keyword_bounds(
         })
         .collect();
 
+    let fixed: Vec<String> = spec
+        .opts
+        .fixed_values
+        .iter()
+        .map(|(val, _)| val.clone())
+        .collect();
+    let chosen = select_categories(&fixed, &terms, spec.opts.size, spec.opts.sort);
+    let labels: Vec<String> = chosen
+        .iter()
+        .map(|val| label_for_value(val, &spec.opts.fixed_values))
+        .collect();
+
     Ok(BoundsResult {
         domain: None,
-        tick_count: terms.len(),
+        tick_count: chosen.len(),
         interval: None,
         scale: Scale::Ordinal,
         value_type: spec.value_type,
-        fixed_terms: terms.clone(),
-        cat_labels: terms,
+        fixed_terms: chosen,
+        cat_labels: labels,
     })
+}
+
+/// Display label for a chosen value: the configured label when the value is fixed, otherwise the value.
+///
+/// Matching ignores case, because a fixed value takes the stored casing of the matched term.
+fn label_for_value(value: &str, fixed_values: &[(String, String)]) -> String {
+    let folded = value.to_lowercase();
+    fixed_values
+        .iter()
+        .find(|(val, _)| val.to_lowercase() == folded)
+        .map(|(_, label)| label.clone())
+        .unwrap_or_else(|| value.to_string())
 }
 
 async fn compute_geo_bounds(

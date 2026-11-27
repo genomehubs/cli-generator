@@ -4,8 +4,14 @@
 //! and returns structured report data.
 
 use chrono::Datelike;
+use genomehubs_query::query::parse_attribute_expression;
 use genomehubs_query::query::{QueryParams, SearchQuery};
-use genomehubs_query::report::axis::{AxisInput, AxisRole, AxisSpec, AxisSummary, ValueType};
+use genomehubs_query::report::axis::{
+    AxisInput, AxisRole, AxisSpec, AxisSummary, SortMode, ValueType,
+};
+use genomehubs_query::report::cat_alias::{group_aliases, group_for, CatGroup};
+use genomehubs_query::report::cat_select::select_categories;
+use genomehubs_query::report::BoundsResult;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -13,13 +19,17 @@ use crate::es_client;
 use crate::index_name;
 use crate::report::agg::{
     agg_builder_for, build_nested_attribute_histogram_with_categories,
-    build_nested_attribute_scatter_agg, x_bucket_agg_name,
+    build_nested_attribute_scatter_agg, extract_x_other_bucket, x_bucket_agg_name,
+    X_OTHER_BUCKET_KEY,
 };
 use crate::report::bounds::compute_bounds;
-use crate::report::field::{resolve_field_storage, FieldStorage};
+use crate::report::field::{is_attribute, is_rank, resolve_field_storage, FieldStorage};
+use crate::report::filter_expr::{attribute_condition_to_es_query, CacheRef};
 use crate::report::pipeline::{Pipeline, ReportContext, ScaleStep};
-use crate::report::tree_value_axis::{parse_date_ms, tree_value_axis};
 use crate::AppState;
+use genomehubs_query::report::plot_spec::AxisMeta;
+use genomehubs_query::report::tree_track;
+use genomehubs_query::report::tree_value_axis::{parse_date_ms, tree_value_axis, REPORT_KEY};
 
 fn value_type_to_string(v: ValueType) -> &'static str {
     match v {
@@ -792,14 +802,36 @@ pub async fn run_tree_report(
     index: &str,
     base_query: &Value,
     report_config: &serde_yaml::Value,
+    tracks: Option<&Value>,
 ) -> Result<(u64, u64, Value), String> {
     use std::collections::{BTreeMap, HashSet};
 
     const MAX_TREE_NODES: usize = 100_000;
     const PAGE_SIZE: usize = 500;
 
+    if report_config.get("rank").is_some() {
+        return Err(
+            "report type 'tree' does not accept 'rank'; set the rank in the query".to_string(),
+        );
+    }
+
     // --- Collect metric field specs from `axes` entries with position: y ---
-    let tree_field_specs = resolve_tree_field_specs(parse_tree_y_axes(report_config)?, state).await;
+    // Optional: count descendants of a specific rank per tree node (e.g. count_rank: species).
+    let count_rank: Option<String> = report_config
+        .get("count_rank")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let count_bands = parse_count_bands(tracks, &state.cache)?;
+    if count_rank.is_none() && (tracks_use_descendant_count(tracks) || !count_bands.is_empty()) {
+        return Err(format!(
+            "value tracks that draw descendant counts ('{DESCENDANT_COUNT_FIELD}' or a '{COUNT_FILTER_KEY}' band) need 'count_rank' in the report config"
+        ));
+    }
+
+    let y_inputs = parse_tree_y_axes(report_config)?;
+    let y_field: Option<String> = y_inputs.first().map(|input| input.field.clone());
+    let tree_inputs = add_track_inputs(y_inputs, tracks)?;
+    let tree_field_specs = resolve_tree_field_specs(tree_inputs, state, &count_bands).await;
 
     // --- Cat axis: resolve full AxisSpec + bounds (same pipeline as histogram) ---
     let cat_spec_opt = resolve_axis_spec(AxisRole::Cat, report_config, state).await;
@@ -822,15 +854,35 @@ pub async fn run_tree_report(
         _ => None,
     };
     let cat_field: Option<String> = cat_spec_opt.as_ref().map(|s| s.field.clone());
-    let cat_labels: Vec<String> = cat_bounds_opt
+    // Alias groups merge several raw values under one shared label (v2 `val@alias`).
+    let cat_groups: Vec<CatGroup> = cat_spec_opt
         .as_ref()
-        .map(|b| fold_case_labels(&b.cat_labels))
+        .map(|spec| group_aliases(&spec.opts.fixed_values))
         .unwrap_or_default();
+    let cat_labels: Vec<String> = if cat_groups.is_empty() {
+        cat_bounds_opt
+            .as_ref()
+            .map(|b| fold_case_labels(&b.cat_labels))
+            .unwrap_or_default()
+    } else {
+        group_labels(&cat_groups)
+    };
     let attr_cat_field: Option<&str> = if cat_is_rank {
         None
     } else {
         cat_field.as_deref()
     };
+    let axis_binning = attr_cat_field.map(|field| CatBinning {
+        field: field.to_string(),
+        labels: cat_labels.clone(),
+        groups: cat_groups.clone(),
+        show_other: false,
+    });
+    let cats = CatBindings {
+        tracks: track_cat_binnings(state, index, base_query, tracks, axis_binning.as_ref()).await?,
+        axis: axis_binning,
+    };
+    let rank_fields = rank_track_fields(state, tracks);
 
     // --- Optional propagation rank for cat labels ---
     let cat_rank: Option<String> = report_config
@@ -856,12 +908,6 @@ pub async fn run_tree_report(
         }
         ranks
     };
-
-    // Optional: count descendants of a specific rank per tree node (e.g. count_rank: species).
-    let count_rank: Option<String> = report_config
-        .get("count_rank")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
 
     // --- Step 1: Find LCA ---
     let (lca_id, lca_name, lca_rank, lca_parent, total_hits, lca_took) =
@@ -916,8 +962,7 @@ pub async fn run_tree_report(
                     src,
                     &lca_id,
                     &tree_field_specs,
-                    attr_cat_field,
-                    &cat_labels,
+                    &cats,
                     &mut tree_nodes,
                     &mut direct_results,
                 );
@@ -936,17 +981,12 @@ pub async fn run_tree_report(
 
     // --- Step 3: Status filter — run second paginated search, collect matching IDs ---
     let status_node_ids: Option<HashSet<String>> = if let Some(ref filter_str) = status_filter_str {
-        let filter_clause = match crate::report::filter_expr::filter_expr_to_es_query(
+        let filter_clause = crate::report::filter_expr::filter_expr_to_es_query(
             filter_str,
             base_query,
             &state.cache,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("[tree] invalid status_filter '{}': {}", filter_str, e);
-                base_query.clone()
-            }
-        };
+        )
+        .map_err(|message| format!("invalid status_filter '{filter_str}': {message}"))?;
         let mut ids: HashSet<String> = HashSet::new();
         let mut sa: Option<Value> = None;
         loop {
@@ -985,12 +1025,37 @@ pub async fn run_tree_report(
         None
     };
 
-    // --- Step 4: Assign rank categories, then propagate cat labels up to cat_rank ancestors ---
-    if let Some(rank) = cat_field.as_deref().filter(|_| cat_is_rank) {
-        apply_rank_categories(&mut tree_nodes, &lca_id, rank);
+    // --- Step 3b: Subtree tip counts, read by rank-track binning ---
+    compute_subtree_counts(&mut tree_nodes, &lca_id, &direct_results);
+
+    // --- Step 4: Key rank categories by taxon ID, then propagate cat labels up to cat_rank ancestors ---
+    let rank_cat: Option<(String, RankCats)> =
+        cat_field.as_deref().filter(|_| cat_is_rank).map(|rank| {
+            (
+                rank.to_string(),
+                rank_categories(&tree_nodes, rank, &cat_groups),
+            )
+        });
+    if let Some((rank, rank_cats)) = &rank_cat {
+        apply_rank_categories(&mut tree_nodes, &lca_id, rank, rank_cats);
     }
     if let Some(ref rank) = cat_rank {
         propagate_cat_to_rank(&mut tree_nodes, &lca_id, rank);
+    }
+    let mut rank_track_cats: Vec<(String, RankCats)> = Vec::new();
+    for field in &rank_fields {
+        let entry = track_entry(tracks, field);
+        let groups = alias_groups(field, entry)?;
+        let mut cats = rank_categories(&tree_nodes, field, &groups);
+        let input = category_axis_input(field, entry)?;
+        if let Some(bin_count) = input.bin_count {
+            let show_other = input.show_other.unwrap_or(false);
+            cats = bin_rank_categories(cats, &tree_nodes, bin_count, show_other);
+        }
+        rank_track_cats.push((field.clone(), cats));
+    }
+    for (field, rank_cats) in &rank_track_cats {
+        apply_rank_track_labels(&mut tree_nodes, &lca_id, field, rank_cats);
     }
 
     // --- Step 5: Collapse monotypic nodes ---
@@ -1021,6 +1086,7 @@ pub async fn run_tree_report(
             &lca_id,
             rank,
             candidate_slice,
+            &count_bands,
         )
         .await?;
         took_total += descendant_counts.took;
@@ -1029,22 +1095,36 @@ pub async fn run_tree_report(
                 node.insert("descendant_count".to_string(), json!(count));
             }
         }
+        for (taxon_id, band_totals) in descendant_counts.band_counts {
+            if let Some(node) = tree_nodes.get_mut(&taxon_id) {
+                let band_values: serde_json::Map<String, Value> = count_bands
+                    .iter()
+                    .zip(band_totals)
+                    .map(|(band, total)| (band.field.clone(), json!(total)))
+                    .collect();
+                node.insert(COUNT_BANDS_KEY.to_string(), Value::Object(band_values));
+            }
+        }
     }
 
-    // --- Step 7: Compute subtree counts ---
-    compute_subtree_counts(&mut tree_nodes, &lca_id, &direct_results);
+    apply_tree_status(
+        &mut tree_nodes,
+        status_node_ids.as_ref(),
+        !tree_field_specs.is_empty(),
+    );
+    insert_descendant_count_fields(&mut tree_nodes);
 
     // --- Step 8: Compute tree depths from LCA ---
     let (max_depth, min_depth) = compute_tree_depths(&tree_nodes, &lca_id);
 
     // --- Step 9: Build response ---
-    // Tip-bar value axis: taxon index with a metric axis only.
-    let value_axis = match tree_field_specs.first() {
-        Some(spec) if is_taxon_index(index) => tree_value_axis(spec, &tree_nodes)?,
-        _ => None,
+    // Value axes: one per value-track field plus the y field; taxon indexes only.
+    let value_axes = if is_taxon_index(index) {
+        value_track_axes(tracks, y_field.as_deref(), &tree_field_specs, &tree_nodes)?
+    } else {
+        std::collections::BTreeMap::new()
     };
-    let rank_cat_labels: Option<Vec<String>> =
-        cat_is_rank.then(|| distinct_cat_labels(&tree_nodes));
+    let value_axis = y_field.as_deref().and_then(|field| value_axes.get(field));
     let lca = json!({
         "taxon_id": lca_id,
         "scientific_name": lca_name,
@@ -1055,36 +1135,37 @@ pub async fn run_tree_report(
         "parent": lca_parent
     });
 
-    let mut tree_nodes_json = serde_json::Map::new();
-    for (id, mut node) in tree_nodes {
-        // status=1: node appears in status_filter results OR (no filter) has field data.
-        // status=0: no match or no fields when fields/status_filter are not set.
-        let status: u8 = match &status_node_ids {
-            Some(ids) => u8::from(ids.contains(&id)),
-            None => u8::from(!tree_field_specs.is_empty() && node.contains_key("fields")),
-        };
-        node.insert("status".to_string(), json!(status));
-        tree_nodes_json.insert(id, Value::Object(node));
-    }
+    let tree_nodes_json: serde_json::Map<String, Value> = tree_nodes
+        .into_iter()
+        .map(|(id, node)| (id, Value::Object(node)))
+        .collect();
 
     let mut report_data = json!({
         "lca": lca,
         "treeNodes": tree_nodes_json
     });
 
-    // Include catBounds in the response when a cat axis was resolved
-    if let (Some(cat_spec), Some(labels)) = (&cat_spec_opt, &rank_cat_labels) {
+    // Include catBounds in the response when a cat axis was resolved.
+    // `labels` are colour keys (taxon IDs for ranks); `names` maps each key to its display name.
+    if let (Some(cat_spec), Some((_, rank_cats))) = (&cat_spec_opt, &rank_cat) {
+        let keys = rank_cats.ordered_keys();
         report_data["catBounds"] = json!({
             "field": cat_spec.field,
-            "domain": labels,
-            "labels": labels,
+            "domain": keys,
+            "labels": keys,
+            "names": rank_cats.names_json(),
             "scale": "ordinal"
         });
     } else if let (Some(cat_spec), Some(cat_bounds)) = (&cat_spec_opt, &cat_bounds_opt) {
+        let domain = if cat_groups.is_empty() {
+            json!(cat_bounds.domain)
+        } else {
+            json!(cat_labels)
+        };
         report_data["catBounds"] = json!({
             "field": cat_spec.field,
-            "domain": cat_bounds.domain,
-            "labels": fold_case_labels(&cat_bounds.cat_labels),
+            "domain": domain,
+            "labels": cat_labels,
             "scale": format!("{:?}", cat_spec.opts.scale).to_lowercase()
         });
     }
@@ -1095,8 +1176,17 @@ pub async fn run_tree_report(
     }
 
     if let Some(axis) = value_axis {
-        report_data["valueAxis"] = json!(axis);
+        report_data[REPORT_KEY] = json!(axis);
     }
+    report_data["valueAxes"] = json!(value_axes);
+    let mut cat_track_labels = track_cat_labels_json(&cats.tracks);
+    let mut cat_track_names = serde_json::Map::new();
+    for (field, rank_cats) in &rank_track_cats {
+        cat_track_labels[field.as_str()] = json!(rank_cats.ordered_keys());
+        cat_track_names.insert(field.clone(), rank_cats.names_json());
+    }
+    report_data["treeCatLabels"] = cat_track_labels;
+    report_data["treeCatNames"] = Value::Object(cat_track_names);
 
     Ok((total_hits, took_total, report_data))
 }
@@ -1467,11 +1557,44 @@ fn parse_tree_y_axes(report_config: &serde_yaml::Value) -> Result<Vec<AxisInput>
     Ok(inputs)
 }
 
+/// Append an input for each tip-track field not already listed in `inputs`.
+///
+/// Track fields are fetched like metric fields so their values reach the node `fields`.
+fn add_track_inputs(
+    mut inputs: Vec<AxisInput>,
+    tracks: Option<&Value>,
+) -> Result<Vec<AxisInput>, String> {
+    let Some(tracks) = tracks else {
+        return Ok(inputs);
+    };
+    for field in genomehubs_query::report::tree_track::track_field_names(tracks) {
+        if inputs.iter().any(|input| input.field == field) {
+            continue;
+        }
+        let input = serde_json::from_value(json!({"field": field, "position": "y"}))
+            .map_err(|e| format!("invalid track field '{field}': {e}"))?;
+        inputs.push(input);
+    }
+    Ok(inputs)
+}
+
 /// Resolve each tree metric entry into a full [`AxisSpec`], inferring its value type from metadata.
-async fn resolve_tree_field_specs(inputs: Vec<AxisInput>, state: &Arc<AppState>) -> Vec<AxisSpec> {
+///
+/// Descendant counts and count band labels are numeric and are not metadata attributes.
+async fn resolve_tree_field_specs(
+    inputs: Vec<AxisInput>,
+    state: &Arc<AppState>,
+    count_bands: &[CountBand],
+) -> Vec<AxisSpec> {
     let mut specs = Vec::with_capacity(inputs.len());
     for input in inputs {
-        let inferred = infer_value_type_async(&input.field, &state.cache).await;
+        let is_count_field = input.field == DESCENDANT_COUNT_FIELD
+            || count_bands.iter().any(|band| band.field == input.field);
+        let inferred = if is_count_field {
+            ValueType::Numeric
+        } else {
+            infer_value_type_async(&input.field, &state.cache).await
+        };
         specs.push(input.into_spec(inferred));
     }
     specs
@@ -1594,6 +1717,262 @@ async fn find_tree_lca(
     ))
 }
 
+/// Category labels for one field, used to bin tree nodes into categories.
+///
+/// When `groups` is set, raw values are mapped to their group's label; `labels` lists those labels.
+/// When `show_other` is set, values that match no label fall into the `other` bucket.
+#[derive(Clone)]
+struct CatBinning {
+    field: String,
+    labels: Vec<String>,
+    groups: Vec<CatGroup>,
+    show_other: bool,
+}
+
+/// Label of the bucket that collects values outside the binned labels.
+const OTHER_LABEL: &str = "other";
+
+/// Category-track entry keys that set the bins of a category track.
+const CATEGORY_BIN_KEYS: [&str; 3] = ["values", "bin_count", "show_other"];
+
+/// Category binnings for the tree: the report cat axis and each category-track field.
+#[derive(Default)]
+struct CatBindings {
+    axis: Option<CatBinning>,
+    tracks: Vec<CatBinning>,
+}
+
+/// Value axes for the y field and every value-track field, each bounded by its own spec.
+fn value_track_axes(
+    tracks: Option<&Value>,
+    y_field: Option<&str>,
+    specs: &[AxisSpec],
+    tree_nodes: &std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
+) -> Result<std::collections::BTreeMap<String, AxisMeta>, String> {
+    let mut fields: Vec<String> = y_field.map(str::to_string).into_iter().collect();
+    if let Some(tracks) = tracks {
+        fields.extend(tree_track::track_field_names_of_kind(tracks, "value"));
+    }
+    let mut axes = std::collections::BTreeMap::new();
+    for field in fields {
+        let Some(spec) = specs.iter().find(|spec| spec.field == field) else {
+            continue;
+        };
+        if let Some(axis) = tree_value_axis(spec, tree_nodes)? {
+            axes.insert(field, axis);
+        }
+    }
+    Ok(axes)
+}
+
+/// Category binnings for each category-track field, bounded the same way as the report cat axis.
+///
+/// A track on the axis field reuses the axis binning, so both use the same labels and aliases.
+async fn track_cat_binnings(
+    state: &Arc<AppState>,
+    index: &str,
+    base_query: &Value,
+    tracks: Option<&Value>,
+    axis: Option<&CatBinning>,
+) -> Result<Vec<CatBinning>, String> {
+    let Some(tracks) = tracks else {
+        return Ok(vec![]);
+    };
+    let mut binnings = Vec::new();
+    for field in tree_track::track_field_names_of_kind(tracks, "category") {
+        // Rank fields are labelled by taxon ID from the tree itself (see `rank_track_fields`).
+        if is_rank(&field, &state.cache) {
+            continue;
+        }
+        let entry = track_entry(Some(tracks), &field);
+        if let Some(shared) = shared_axis_binning(axis, &field, declares_own_binning(entry)) {
+            binnings.push(shared.clone());
+            continue;
+        }
+        let input = category_axis_input(&field, entry)?;
+        let has_bin_count = input.bin_count.is_some();
+        let show_other = input.show_other.unwrap_or(false);
+        let inferred = infer_value_type_async(&field, &state.cache).await;
+        let spec = input.into_spec(inferred);
+        let declared = group_aliases(&spec.opts.fixed_values);
+        let bounds = compute_bounds(
+            &state.client,
+            &state.es_base,
+            index,
+            &spec,
+            base_query,
+            &state.cache,
+        )
+        .await?;
+        // `bin_count` on a track with declared values fills the bins left after those values.
+        let groups = if has_bin_count && !declared.is_empty() {
+            fill_track_groups(declared, &bounds)
+        } else {
+            declared
+        };
+        let labels = if groups.is_empty() {
+            fold_case_labels(&bounds.cat_labels)
+        } else {
+            group_labels(&groups)
+        };
+        binnings.push(CatBinning {
+            field,
+            labels: labels_with_other(labels, show_other),
+            groups,
+            show_other,
+        });
+    }
+    Ok(binnings)
+}
+
+/// The axis binning a category track reuses: the axis itself when it draws `field` and the track declares no `values`.
+fn shared_axis_binning<'a>(
+    axis: Option<&'a CatBinning>,
+    field: &str,
+    has_own_values: bool,
+) -> Option<&'a CatBinning> {
+    axis.filter(|axis| axis.field == field && !has_own_values)
+}
+
+/// The category-track entry for `field` in the `tracks` config, when it has one.
+fn track_entry<'a>(tracks: Option<&'a Value>, field: &str) -> Option<&'a Value> {
+    tracks?.as_array()?.iter().find(|entry| {
+        entry.get("kind").and_then(Value::as_str) == Some("category")
+            && entry.get("field").and_then(Value::as_str) == Some(field)
+    })
+}
+
+/// Whether a category-track entry sets its own bins, which stops it sharing the axis binning.
+fn declares_own_binning(entry: Option<&Value>) -> bool {
+    entry.is_some_and(|entry| CATEGORY_BIN_KEYS.iter().any(|key| entry.get(key).is_some()))
+}
+
+/// Parse a category field and its optional `values`, `bin_count`, and `show_other` into an axis input.
+fn category_axis_input(field: &str, entry: Option<&Value>) -> Result<AxisInput, String> {
+    let mut input = json!({"field": field, "position": "cat"});
+    for key in CATEGORY_BIN_KEYS {
+        if let Some(value) = entry.and_then(|entry| entry.get(key)) {
+            input[key] = value.clone();
+        }
+    }
+    serde_json::from_value(input)
+        .map_err(|e| format!("invalid category field options for '{field}': {e}"))
+}
+
+/// Alias groups declared by a category field's `values`; empty when none are declared.
+fn alias_groups(field: &str, entry: Option<&Value>) -> Result<Vec<CatGroup>, String> {
+    let input = category_axis_input(field, entry)?;
+    let spec = input.into_spec(ValueType::Keyword);
+    Ok(group_aliases(&spec.opts.fixed_values))
+}
+
+/// The labels of `groups`, in order.
+fn group_labels(groups: &[CatGroup]) -> Vec<String> {
+    groups.iter().map(|group| group.label.clone()).collect()
+}
+
+/// Extend a track's declared `groups` with one single-term group per bounds term that no declared group lists.
+fn fill_track_groups(mut groups: Vec<CatGroup>, bounds: &BoundsResult) -> Vec<CatGroup> {
+    let fill: Vec<CatGroup> = bounds
+        .fixed_terms
+        .iter()
+        .zip(&bounds.cat_labels)
+        .filter(|(term, _)| group_for(term, &groups).is_none())
+        .map(|(term, label)| CatGroup {
+            key: term.clone(),
+            label: label.clone(),
+            members: vec![term.clone()],
+        })
+        .collect();
+    groups.extend(fill);
+    groups
+}
+
+/// `labels` with the `other` bucket appended when `show_other` is set and not already listed.
+fn labels_with_other(mut labels: Vec<String>, show_other: bool) -> Vec<String> {
+    if show_other && !labels.iter().any(|label| label == OTHER_LABEL) {
+        labels.push(OTHER_LABEL.to_string());
+    }
+    labels
+}
+
+/// The `treeCatLabels` object: each category-track field mapped to its ordered labels.
+fn track_cat_labels_json(binnings: &[CatBinning]) -> Value {
+    let labels: serde_json::Map<String, Value> = binnings
+        .iter()
+        .map(|binning| (binning.field.clone(), json!(binning.labels)))
+        .collect();
+    Value::Object(labels)
+}
+
+/// Category label of one hit for each category-track field that resolves to a label.
+fn track_cat_label_map(src: &Value, binnings: &[CatBinning]) -> serde_json::Map<String, Value> {
+    binnings
+        .iter()
+        .filter_map(|binning| {
+            let label = resolve_binned_cat_label(src, binning)?;
+            Some((binning.field.clone(), json!(label)))
+        })
+        .collect()
+}
+
+/// Category-track fields that name a taxonomic rank; their labels are taxon IDs.
+fn rank_track_fields(state: &Arc<AppState>, tracks: Option<&Value>) -> Vec<String> {
+    tracks
+        .map(|tracks| tree_track::track_field_names_of_kind(tracks, "category"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|field| is_rank(field, &state.cache))
+        .collect()
+}
+
+/// Label each node under `lca_id` with the colour key of its `rank` ancestor, as `catLabels[rank]`.
+///
+/// A node at `rank` takes its key from `cats` (the taxon ID, or the first member of its alias
+/// group). Its descendants inherit that key. Nodes above `rank` get no label, and so do nodes
+/// binned out of `cats` along with their descendants.
+fn apply_rank_track_labels(
+    tree_nodes: &mut std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
+    lca_id: &str,
+    rank: &str,
+    cats: &RankCats,
+) {
+    let mut stack: Vec<(String, Option<String>)> = vec![(lca_id.to_string(), None)];
+    while let Some((taxon_id, inherited)) = stack.pop() {
+        let Some(node) = tree_nodes.get_mut(&taxon_id) else {
+            continue;
+        };
+        let at_rank = node.get("taxon_rank").and_then(Value::as_str) == Some(rank);
+        let label = if !at_rank {
+            inherited
+        } else if cats.is_hidden(&taxon_id) {
+            None
+        } else {
+            Some(
+                cats.key_of(&taxon_id)
+                    .map_or_else(|| taxon_id.clone(), str::to_string),
+            )
+        };
+        let children: Vec<String> = node
+            .get("children")
+            .and_then(Value::as_object)
+            .map(|children| children.keys().cloned().collect())
+            .unwrap_or_default();
+        if let Some(label) = &label {
+            set_cat_label(node, rank, label);
+        }
+        stack.extend(children.into_iter().map(|child| (child, label.clone())));
+    }
+}
+
+/// Store `label` as the node's `catLabels[field]`.
+fn set_cat_label(node: &mut serde_json::Map<String, Value>, field: &str, label: &str) {
+    let labels = node.entry("catLabels").or_insert_with(|| json!({}));
+    if let Some(labels) = labels.as_object_mut() {
+        labels.insert(field.to_string(), json!(label));
+    }
+}
+
 /// Process one ES hit and update the tree node map.
 ///
 /// - Marks the taxon as a direct result.
@@ -1601,13 +1980,12 @@ async fn find_tree_lca(
 ///   up to (but not above) the LCA.
 /// - Extracts attribute values for each `(field, summary)` spec; each field entry
 ///   gains a `display_value` key set to the sub-field selected by its `AxisSummary`.
-/// - Assigns a cat label from `cat_labels` when `cat_field` is set.
+/// - Assigns a cat label from `cats.axis` when set, and a `catLabels` object from `cats.tracks`.
 fn process_tree_hit(
     src: &Value,
     lca_id: &str,
     tree_field_specs: &[AxisSpec],
-    cat_field: Option<&str>,
-    cat_labels: &[String],
+    cats: &CatBindings,
     tree_nodes: &mut std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
     direct_results: &mut std::collections::HashSet<String>,
 ) {
@@ -1634,8 +2012,12 @@ fn process_tree_hit(
         merged_fields.extend(extract_tree_field(src, spec));
     }
 
-    // Determine cat label from cat_field attribute
-    let cat_label: Option<String> = cat_field.and_then(|cf| resolve_cat_label(src, cf, cat_labels));
+    // Determine cat label from the report cat axis and each category track's field
+    let cat_label: Option<String> = cats
+        .axis
+        .as_ref()
+        .and_then(|axis| resolve_binned_cat_label(src, axis));
+    let track_labels = track_cat_label_map(src, &cats.tracks);
 
     // Insert or update the node for this taxon
     {
@@ -1656,6 +2038,9 @@ fn process_tree_hit(
         }
         if let Some(ref label) = cat_label {
             node.insert("cat".to_string(), json!(label));
+        }
+        if !track_labels.is_empty() {
+            node.insert("catLabels".to_string(), Value::Object(track_labels));
         }
     }
 
@@ -1805,10 +2190,190 @@ fn raw_attr_value(attr: &Value, value_type: ValueType) -> Option<Value> {
         .cloned()
 }
 
+/// Node field that carries each node's `count_rank` descendant count for value tracks.
+const DESCENDANT_COUNT_FIELD: &str = "descendant_count";
+
+/// Whether any tree track draws the `descendant_count` field.
+fn tracks_use_descendant_count(tracks: Option<&Value>) -> bool {
+    tracks.is_some_and(|tracks| {
+        tree_track::track_field_names(tracks)
+            .iter()
+            .any(|field| field == DESCENDANT_COUNT_FIELD)
+    })
+}
+
+/// Track key that turns a value track into a count band (one attribute condition or existence check).
+const COUNT_FILTER_KEY: &str = "count_filter";
+
+/// Node key holding each node's count band totals until they are copied into `fields`.
+const COUNT_BANDS_KEY: &str = "count_bands";
+
+/// A value track's count band: descendants at `count_rank` that match one filter.
+struct CountBand {
+    /// Track field the band is drawn from; also the node field name.
+    field: String,
+    /// Root-level ES clause for the band filter.
+    clause: Value,
+}
+
+/// Compile each value track's `count_filter` into a count band, in track order.
+///
+/// Bands count descendants across the whole index, not only the base query, so a band
+/// can be compared with the unfiltered `descendant_count`.
+fn parse_count_bands(tracks: Option<&Value>, cache: &CacheRef) -> Result<Vec<CountBand>, String> {
+    let Some(entries) = tracks.and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut bands: Vec<CountBand> = Vec::new();
+    for entry in entries {
+        let Some(band) = parse_count_band(entry, cache)? else {
+            continue;
+        };
+        if bands.iter().any(|existing| existing.field == band.field) {
+            return Err(format!(
+                "count band field '{}' is used by more than one track",
+                band.field
+            ));
+        }
+        bands.push(band);
+    }
+    Ok(bands)
+}
+
+/// Compile one track's `count_filter`, or return `None` when the track has none.
+fn parse_count_band(entry: &Value, cache: &CacheRef) -> Result<Option<CountBand>, String> {
+    let Some(filter) = entry.get(COUNT_FILTER_KEY) else {
+        return Ok(None);
+    };
+    let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
+    if kind != "value" {
+        return Err(format!(
+            "'{COUNT_FILTER_KEY}' applies only to value tracks, not '{kind}' tracks"
+        ));
+    }
+    let field = entry
+        .get("field")
+        .or_else(|| entry.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    validate_count_band_field(field, cache)?;
+    let expr = filter
+        .as_str()
+        .ok_or_else(|| format!("'{COUNT_FILTER_KEY}' for '{field}' must be a string"))?;
+    let attributes = parse_attribute_expression(expr)
+        .map_err(|message| format!("'{COUNT_FILTER_KEY}' for '{field}': {message}"))?;
+    let clause = attribute_condition_to_es_query(&attributes, cache)
+        .map_err(|message| format!("'{COUNT_FILTER_KEY}' for '{field}': {message}"))?;
+    Ok(Some(CountBand {
+        field: field.to_string(),
+        clause,
+    }))
+}
+
+/// Reject a count band label that is reserved, not a plain identifier, or named like an attribute or rank.
+fn validate_count_band_field(field: &str, cache: &CacheRef) -> Result<(), String> {
+    if field == DESCENDANT_COUNT_FIELD {
+        return Err(format!(
+            "count band field must not be '{DESCENDANT_COUNT_FIELD}', which is the unfiltered count"
+        ));
+    }
+    let is_identifier = field
+        .chars()
+        .next()
+        .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        && field.chars().all(|c| c == '_' || c.is_ascii_alphanumeric());
+    if !is_identifier {
+        return Err(format!(
+            "count band field '{field}' must start with a letter or underscore and contain only letters, digits, and underscores"
+        ));
+    }
+    if is_rank(field, cache) || is_attribute(field, cache) {
+        return Err(format!(
+            "count band field '{field}' is already an attribute or rank name; choose another field name"
+        ));
+    }
+    Ok(())
+}
+
+/// Name of the filter sub-aggregation for the count band at `index`.
+fn band_agg_name(index: usize) -> String {
+    format!("band_{index}")
+}
+
+/// Build the per-ancestor `node_count` aggregation: the unfiltered document count plus one filter per band.
+fn ancestor_count_aggs(bands: &[CountBand]) -> Value {
+    let mut node_count = json!({ "reverse_nested": {} });
+    let band_filters: serde_json::Map<String, Value> = bands
+        .iter()
+        .enumerate()
+        .map(|(index, band)| (band_agg_name(index), json!({ "filter": band.clause })))
+        .collect();
+    if !band_filters.is_empty() {
+        node_count["aggs"] = Value::Object(band_filters);
+    }
+    node_count
+}
+
+/// Read each band's filtered document count from one ancestor bucket, in band order.
+fn band_counts_from_bucket(bucket: &Value, band_total: usize) -> Vec<u64> {
+    (0..band_total)
+        .map(|index| {
+            bucket
+                .pointer(&format!("/node_count/{}/doc_count", band_agg_name(index)))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        })
+        .collect()
+}
+
+/// Set `status`: 1 when the node matches the status filter, or without a filter when it has field data.
+fn apply_tree_status(
+    tree_nodes: &mut std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
+    status_node_ids: Option<&std::collections::HashSet<String>>,
+    has_field_specs: bool,
+) {
+    for (id, node) in tree_nodes.iter_mut() {
+        let status: u8 = match status_node_ids {
+            Some(ids) => u8::from(ids.contains(id)),
+            None => u8::from(has_field_specs && node.contains_key("fields")),
+        };
+        node.insert("status".to_string(), json!(status));
+    }
+}
+
+/// Copy each node's descendant counts and count band totals into its `fields` so value tracks can draw them.
+fn insert_descendant_count_fields(
+    tree_nodes: &mut std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
+) {
+    for node in tree_nodes.values_mut() {
+        let mut counts: Vec<(String, Value)> = Vec::new();
+        if let Some(count) = node.get(DESCENDANT_COUNT_FIELD).cloned() {
+            counts.push((DESCENDANT_COUNT_FIELD.to_string(), count));
+        }
+        if let Some(Value::Object(band_values)) = node.remove(COUNT_BANDS_KEY) {
+            counts.extend(band_values);
+        }
+        if counts.is_empty() {
+            continue;
+        }
+        if let Some(fields) = node
+            .entry("fields")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+        {
+            for (field, count) in counts {
+                fields.insert(field, json!({ "value": count, "display_value": count }));
+            }
+        }
+    }
+}
+
 /// Result of `fetch_descendant_counts`.
 struct DescendantCounts {
     /// Per-node counts: taxon_id → number of descendants at the requested rank.
     counts: std::collections::HashMap<String, u64>,
+    /// Per-node band totals: taxon_id → one count per band, in `count_bands` order.
+    band_counts: std::collections::HashMap<String, Vec<u64>>,
     /// ES `took` value for the query, in ms.
     took: u64,
 }
@@ -1822,6 +2387,9 @@ struct DescendantCounts {
 /// - `reverse_nested` to count distinct parent documents per ancestor bucket
 ///
 /// This gives the number of `count_rank` taxa beneath every ancestor in one round-trip.
+///
+/// Each band adds a filter sub-aggregation under the same `node_count`, so all bands
+/// come back from the same request.
 async fn fetch_descendant_counts(
     client: &reqwest::Client,
     es_base: &str,
@@ -1829,6 +2397,7 @@ async fn fetch_descendant_counts(
     lca_id: &str,
     count_rank: &str,
     candidate_ids: Option<&[String]>,
+    bands: &[CountBand],
 ) -> Result<DescendantCounts, String> {
     // If caller provides a candidate ID set, restrict to those IDs using a
     // nested `filter` + `terms` agg. This avoids paging and is much faster
@@ -1837,6 +2406,7 @@ async fn fetch_descendant_counts(
         if ids.is_empty() {
             return Ok(DescendantCounts {
                 counts: std::collections::HashMap::new(),
+                band_counts: std::collections::HashMap::new(),
                 took: 0,
             });
         }
@@ -1865,7 +2435,7 @@ async fn fetch_descendant_counts(
                             "aggs": {
                                 "ancestors": {
                                     "terms": { "field": "lineage.taxon_id", "size": 10000 },
-                                    "aggs": { "node_count": { "reverse_nested": {} } }
+                                    "aggs": { "node_count": ancestor_count_aggs(bands) }
                                 }
                             }
                         }
@@ -1882,6 +2452,7 @@ async fn fetch_descendant_counts(
             .cloned()
             .unwrap_or_default();
         let mut counts = std::collections::HashMap::with_capacity(buckets.len());
+        let mut band_counts = std::collections::HashMap::with_capacity(buckets.len());
         for bucket in &buckets {
             let taxon_id = match bucket.get("key").and_then(|k| k.as_str()) {
                 Some(id) => id.to_string(),
@@ -1891,15 +2462,22 @@ async fn fetch_descendant_counts(
                 .pointer("/node_count/doc_count")
                 .and_then(|c| c.as_u64())
                 .unwrap_or(0);
-            counts.insert(taxon_id, count);
+            counts.insert(taxon_id.clone(), count);
+            band_counts.insert(taxon_id, band_counts_from_bucket(bucket, bands.len()));
         }
-        return Ok(DescendantCounts { counts, took });
+        return Ok(DescendantCounts {
+            counts,
+            band_counts,
+            took,
+        });
     }
 
     // Use a composite aggregation inside the nested `lineage` agg so we can
     // page through ancestor buckets without materialising them all at once.
     // Loop until `after_key` is absent.
     let mut counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut band_counts: std::collections::HashMap<String, Vec<u64>> =
+        std::collections::HashMap::new();
     let mut took_total: u64 = 0;
     let mut after_key: Option<serde_json::Value> = None;
 
@@ -1935,7 +2513,7 @@ async fn fetch_descendant_counts(
                         "ancestors": {
                             "composite": composite_obj,
                             "aggs": {
-                                "node_count": { "reverse_nested": {} }
+                                "node_count": ancestor_count_aggs(bands)
                             }
                         }
                     }
@@ -1978,7 +2556,8 @@ async fn fetch_descendant_counts(
                 .pointer("/node_count/doc_count")
                 .and_then(|c| c.as_u64())
                 .unwrap_or(0);
-            counts.insert(taxon_id, count);
+            counts.insert(taxon_id.clone(), count);
+            band_counts.insert(taxon_id, band_counts_from_bucket(bucket, bands.len()));
         }
 
         // Check for pagination `after_key`
@@ -1992,6 +2571,7 @@ async fn fetch_descendant_counts(
 
     Ok(DescendantCounts {
         counts,
+        band_counts,
         took: took_total,
     })
 }
@@ -2094,6 +2674,31 @@ fn compute_tree_depths(
     }
 
     (max_depth, min_leaf_depth.unwrap_or(0))
+}
+
+/// Resolve a hit's category label for a binned field.
+///
+/// Without alias groups this is `resolve_cat_label`. With groups, the raw keyword is mapped to
+/// the label of the group that lists it, so `chromosome` and `complete genome` share a label.
+/// A keyword that no group lists falls into `other` when `show_other` is set.
+fn resolve_binned_cat_label(src: &Value, binning: &CatBinning) -> Option<String> {
+    if binning.groups.is_empty() {
+        return resolve_cat_label(src, &binning.field, &binning.labels);
+    }
+    let raw = keyword_attr(src, &binning.field)?;
+    group_for(raw, &binning.groups)
+        .map(|group| group.label.clone())
+        .or_else(|| binning.show_other.then(|| OTHER_LABEL.to_string()))
+}
+
+/// The `keyword_value` of the attribute `field` on a document, when it has one.
+fn keyword_attr<'a>(src: &'a Value, field: &str) -> Option<&'a str> {
+    src.get("attributes")?
+        .as_array()?
+        .iter()
+        .find(|attr| attr.get("key").and_then(Value::as_str) == Some(field))?
+        .get("keyword_value")?
+        .as_str()
 }
 
 /// Resolve a cat label for the given field from a document's `attributes` array.
@@ -2222,41 +2827,230 @@ fn propagate_cat_to_rank(
     }
 }
 
-/// Assigns each node at `cat_rank` its scientific name as its category, then propagates it down.
+/// Category keys and display names for the named tree nodes at one rank.
+///
+/// Keys are taxon IDs, so two nodes that share a name still get separate colours. An alias
+/// group takes the key of its first member found in the tree, so its members share one colour.
+#[derive(Debug, Default)]
+struct RankCats {
+    /// Taxon ID of each named node at the rank, mapped to its `(key, label)`.
+    by_taxon: std::collections::BTreeMap<String, (String, String)>,
+    /// Distinct `(key, label)` pairs: configured groups in config order, then the rest by label.
+    ordered: Vec<(String, String)>,
+    /// Keys of the configured groups, which a `bin_count` always keeps.
+    configured: Vec<String>,
+    /// Taxon IDs binned out without an `other` bucket; they get no label.
+    hidden: std::collections::HashSet<String>,
+}
+
+impl RankCats {
+    /// The colour key of the node `taxon_id`, when it is a named node at the rank.
+    fn key_of(&self, taxon_id: &str) -> Option<&str> {
+        self.by_taxon.get(taxon_id).map(|(key, _)| key.as_str())
+    }
+
+    /// Whether the node `taxon_id` is binned out without a label.
+    fn is_hidden(&self, taxon_id: &str) -> bool {
+        self.hidden.contains(taxon_id)
+    }
+
+    /// The legend keys in display order.
+    fn ordered_keys(&self) -> Vec<String> {
+        self.ordered.iter().map(|(key, _)| key.clone()).collect()
+    }
+
+    /// Object mapping each legend key to its display name.
+    fn names_json(&self) -> Value {
+        Value::Object(
+            self.ordered
+                .iter()
+                .map(|(key, label)| (key.clone(), json!(label)))
+                .collect(),
+        )
+    }
+}
+
+/// Key the named tree nodes at `rank` by taxon ID, merging members of one alias group.
+fn rank_categories(
+    tree_nodes: &std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
+    rank: &str,
+    groups: &[CatGroup],
+) -> RankCats {
+    let at_rank: Vec<(String, String)> = tree_nodes
+        .iter()
+        .filter(|(_, node)| node.get("taxon_rank").and_then(Value::as_str) == Some(rank))
+        .filter_map(|(taxon_id, node)| {
+            let name = node.get("scientific_name").and_then(Value::as_str)?;
+            (!name.is_empty()).then(|| (taxon_id.clone(), name.to_string()))
+        })
+        .collect();
+    let (member_keys, listed) = alias_group_keys(&at_rank, groups);
+    let by_taxon: std::collections::BTreeMap<String, (String, String)> = at_rank
+        .iter()
+        .map(|(taxon_id, name)| {
+            let pair = member_keys
+                .get(&name.to_lowercase())
+                .cloned()
+                .unwrap_or_else(|| (taxon_id.clone(), name.clone()));
+            (taxon_id.clone(), pair)
+        })
+        .collect();
+    let configured: Vec<String> = listed.iter().map(|(key, _)| key.clone()).collect();
+    let mut unlisted: Vec<(String, String)> = by_taxon.values().cloned().collect();
+    unlisted.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let mut seen = std::collections::HashSet::new();
+    let ordered = listed
+        .into_iter()
+        .chain(unlisted)
+        .filter(|(key, _)| seen.insert(key.clone()))
+        .collect();
+    RankCats {
+        by_taxon,
+        ordered,
+        configured,
+        hidden: std::collections::HashSet::new(),
+    }
+}
+
+/// Keep the `bin_count` rank categories with the most tips, always keeping configured groups.
+///
+/// Categories outside the bins merge into one `other` bucket when `show_other` is set, and
+/// otherwise get no label. Tip counts are the `count` of each node at the rank.
+fn bin_rank_categories(
+    cats: RankCats,
+    tree_nodes: &std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
+    bin_count: usize,
+    show_other: bool,
+) -> RankCats {
+    let totals = key_tip_totals(&cats, tree_nodes);
+    let ranked = ranked_keys(&cats.ordered, &totals);
+    let chosen = select_categories(&cats.configured, &ranked, bin_count, SortMode::Count);
+    let kept: std::collections::HashSet<&str> = chosen.iter().map(String::as_str).collect();
+    let mut by_taxon = std::collections::BTreeMap::new();
+    let mut hidden = std::collections::HashSet::new();
+    let mut has_other = false;
+    for (taxon_id, (key, label)) in &cats.by_taxon {
+        if kept.contains(key.as_str()) {
+            by_taxon.insert(taxon_id.clone(), (key.clone(), label.clone()));
+        } else if show_other {
+            has_other = true;
+            by_taxon.insert(
+                taxon_id.clone(),
+                (OTHER_LABEL.to_string(), OTHER_LABEL.to_string()),
+            );
+        } else {
+            hidden.insert(taxon_id.clone());
+        }
+    }
+    let mut ordered: Vec<(String, String)> = chosen
+        .iter()
+        .filter_map(|key| {
+            cats.ordered
+                .iter()
+                .find(|(listed, _)| listed == key)
+                .cloned()
+        })
+        .collect();
+    if has_other {
+        ordered.push((OTHER_LABEL.to_string(), OTHER_LABEL.to_string()));
+    }
+    RankCats {
+        by_taxon,
+        ordered,
+        configured: cats.configured,
+        hidden,
+    }
+}
+
+/// Total tips per colour key: the `count` of each named node at the rank, summed per key.
+fn key_tip_totals(
+    cats: &RankCats,
+    tree_nodes: &std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
+) -> std::collections::HashMap<String, u64> {
+    let mut totals = std::collections::HashMap::new();
+    for (taxon_id, (key, _)) in &cats.by_taxon {
+        let count = tree_nodes
+            .get(taxon_id)
+            .and_then(|node| node.get("count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        *totals.entry(key.clone()).or_insert(0) += count;
+    }
+    totals
+}
+
+/// Keys of `ordered` sorted by their total tips, highest first; ties keep label order.
+fn ranked_keys(
+    ordered: &[(String, String)],
+    totals: &std::collections::HashMap<String, u64>,
+) -> Vec<String> {
+    let mut ranked: Vec<(String, u64, String)> = ordered
+        .iter()
+        .map(|(key, label)| {
+            let total = totals.get(key).copied().unwrap_or(0);
+            (key.clone(), total, label.clone())
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+    ranked.into_iter().map(|(key, _, _)| key).collect()
+}
+
+/// `(key, label)` of a category, as used by `RankCats`.
+type CatKeyLabel = (String, String);
+
+/// Map each alias member's lowercased name to its group's `(key, label)`, and list the groups found.
+///
+/// A group's key is the taxon ID of its first member present in the tree. Groups with no member
+/// in the tree are left out of the listing.
+fn alias_group_keys(
+    at_rank: &[(String, String)],
+    groups: &[CatGroup],
+) -> (
+    std::collections::HashMap<String, CatKeyLabel>,
+    Vec<CatKeyLabel>,
+) {
+    let mut taxon_by_name: std::collections::HashMap<String, &str> =
+        std::collections::HashMap::new();
+    for (taxon_id, name) in at_rank {
+        taxon_by_name
+            .entry(name.to_lowercase())
+            .or_insert(taxon_id.as_str());
+    }
+    let mut member_keys = std::collections::HashMap::new();
+    let mut listed = Vec::new();
+    for group in groups {
+        let found = group
+            .members
+            .iter()
+            .find_map(|member| taxon_by_name.get(&member.to_lowercase()).copied());
+        let Some(key) = found else {
+            continue;
+        };
+        listed.push((key.to_string(), group.label.clone()));
+        for member in &group.members {
+            member_keys
+                .entry(member.to_lowercase())
+                .or_insert_with(|| (key.to_string(), group.label.clone()));
+        }
+    }
+    (member_keys, listed)
+}
+
+/// Assigns each named node at `cat_rank` its colour key from `cats`, then propagates it down.
 ///
 /// Nodes above `cat_rank` and nodes without a scientific name stay uncategorised.
 fn apply_rank_categories(
     tree_nodes: &mut std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
     lca_id: &str,
     cat_rank: &str,
+    cats: &RankCats,
 ) {
-    for node in tree_nodes.values_mut() {
-        if node.get("taxon_rank").and_then(|v| v.as_str()) != Some(cat_rank) {
-            continue;
+    for (taxon_id, node) in tree_nodes.iter_mut() {
+        if let Some(key) = cats.key_of(taxon_id) {
+            node.insert("cat".to_string(), json!(key));
         }
-        let Some(name) = node
-            .get("scientific_name")
-            .and_then(|v| v.as_str())
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-        else {
-            continue;
-        };
-        node.insert("cat".to_string(), json!(name));
     }
     propagate_cat_to_rank(tree_nodes, lca_id, cat_rank);
-}
-
-/// Returns the sorted distinct `cat` values present on the tree nodes.
-fn distinct_cat_labels(
-    tree_nodes: &std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
-) -> Vec<String> {
-    let labels: std::collections::BTreeSet<String> = tree_nodes
-        .values()
-        .filter_map(|node| node.get("cat").and_then(|v| v.as_str()))
-        .map(str::to_string)
-        .collect();
-    labels.into_iter().collect()
 }
 
 /// Remove monotypic internal nodes (nodes with exactly one child whose rank
@@ -2702,6 +3496,12 @@ fn build_structured_buckets(
                 .and_then(|b| b.get("doc_count").and_then(|c| c.as_u64()))
                 .unwrap_or(0);
             out.push(json!({"id": id_str, "label": label, "count": count}));
+        }
+        if let Some(other) = map.get(X_OTHER_BUCKET_KEY) {
+            let count = other.get("doc_count").and_then(|c| c.as_u64()).unwrap_or(0);
+            out.push(
+                json!({"id": X_OTHER_BUCKET_KEY, "label": X_OTHER_BUCKET_KEY, "count": count}),
+            );
         }
     } else {
         // No fixed terms: preserve raw bucket order, attach label if present
@@ -3189,6 +3989,9 @@ pub async fn run_scatter_report(
         }
         x_raw_buckets = ordered;
     }
+    if let Some(other_bucket) = extract_x_other_bucket(&resp, &x_storage, agg_name) {
+        x_raw_buckets.push(other_bucket);
+    }
     let x_bucket_count = x_raw_buckets.len();
 
     let all_values: Vec<u64> = x_raw_buckets
@@ -3491,6 +4294,228 @@ mod tests {
     }
 
     #[test]
+    fn insert_descendant_count_fields_copies_count_into_fields() {
+        let mut tree_nodes = std::collections::BTreeMap::new();
+        tree_nodes.insert(
+            "1".to_string(),
+            json!({"descendant_count": 7})
+                .as_object()
+                .cloned()
+                .expect("object"),
+        );
+        insert_descendant_count_fields(&mut tree_nodes);
+        assert_eq!(
+            tree_nodes["1"]["fields"][DESCENDANT_COUNT_FIELD]["display_value"],
+            json!(7)
+        );
+    }
+
+    #[test]
+    fn insert_descendant_count_fields_skips_nodes_without_count() {
+        let mut tree_nodes = std::collections::BTreeMap::new();
+        tree_nodes.insert(
+            "1".to_string(),
+            json!({"taxon_id": "1"})
+                .as_object()
+                .cloned()
+                .expect("object"),
+        );
+        insert_descendant_count_fields(&mut tree_nodes);
+        assert!(!tree_nodes["1"].contains_key("fields"));
+    }
+
+    #[test]
+    fn apply_tree_status_ignores_count_only_nodes() {
+        let mut tree_nodes = std::collections::BTreeMap::new();
+        tree_nodes.insert(
+            "1".to_string(),
+            json!({"descendant_count": 7})
+                .as_object()
+                .cloned()
+                .expect("object"),
+        );
+        apply_tree_status(&mut tree_nodes, None, true);
+        insert_descendant_count_fields(&mut tree_nodes);
+        assert_eq!(tree_nodes["1"]["status"], json!(0));
+    }
+
+    /// Metadata cache with a keyword `assembly_level` and a numeric `genome_size`.
+    fn count_band_cache() -> CacheRef {
+        let attr_types = json!({
+            "taxon": {
+                "assembly_level": {
+                    "type": "keyword",
+                    "processed_summary": "keyword_value",
+                    "constraint": { "enum": ["complete genome", "chromosome", "scaffold", "contig"] }
+                },
+                "genome_size": { "type": "long", "processed_summary": "long_value" }
+            }
+        });
+        Some(Arc::new(tokio::sync::RwLock::new(
+            crate::es_metadata::MetadataCache {
+                attr_types,
+                ..Default::default()
+            },
+        )))
+    }
+
+    #[test]
+    fn parse_count_bands_reads_single_attribute_filter() {
+        let tracks = json!([{
+            "kind": "value",
+            "field": "chromosome_species",
+            "count_filter": "assembly_level=Chromosome"
+        }]);
+        let bands = parse_count_bands(Some(&tracks), &count_band_cache()).expect("parses");
+        assert_eq!(bands.len(), 1);
+        assert_eq!(bands[0].field, "chromosome_species");
+        assert!(bands[0].clause.to_string().contains("Chromosome"));
+    }
+
+    #[test]
+    fn parse_count_bands_accepts_main_query_value_conventions() {
+        for expr in [
+            "assembly_level=chromosome,scaffold",
+            "assembly_level=!scaffold,!null",
+            "assembly_level!=scaffold",
+            "assembly_level=null",
+            "assembly_level=chromosome,null",
+            "assembly_level>chromosome",
+            "assembly_level<=scaffold",
+            "assembly_level",
+            "genome_size>3G",
+        ] {
+            let tracks = json!([{
+                "kind": "value",
+                "field": "chromosome_species",
+                "count_filter": expr
+            }]);
+            assert!(
+                parse_count_bands(Some(&tracks), &count_band_cache()).is_ok(),
+                "count_filter '{expr}' should parse"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_count_bands_rejects_unknown_enum_value_and_bad_number() {
+        for expr in ["assembly_level>plasmid", "genome_size>abc"] {
+            let tracks = json!([{
+                "kind": "value",
+                "field": "chromosome_species",
+                "count_filter": expr
+            }]);
+            assert!(
+                parse_count_bands(Some(&tracks), &count_band_cache()).is_err(),
+                "count_filter '{expr}' should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_count_bands_ignores_tracks_without_count_filter() {
+        let tracks = json!([{"kind": "value", "field": "descendant_count"}]);
+        let bands = parse_count_bands(Some(&tracks), &None).expect("parses");
+        assert!(bands.is_empty());
+    }
+
+    #[test]
+    fn parse_count_bands_rejects_multiple_conditions() {
+        let tracks = json!([{
+            "kind": "value",
+            "field": "chromosome_species",
+            "count_filter": "assembly_level=Chromosome AND genome_size"
+        }]);
+        let error = parse_count_bands(Some(&tracks), &count_band_cache())
+            .err()
+            .expect("rejects");
+        assert!(error.contains("one attribute condition"));
+    }
+
+    #[test]
+    fn parse_count_bands_rejects_count_filter_on_non_value_track() {
+        let tracks = json!([{
+            "kind": "binary",
+            "field": "chromosome_species",
+            "count_filter": "assembly_level=Chromosome"
+        }]);
+        let error = parse_count_bands(Some(&tracks), &None)
+            .err()
+            .expect("rejects");
+        assert!(error.contains("value tracks"));
+    }
+
+    #[test]
+    fn parse_count_bands_rejects_reserved_and_invalid_labels() {
+        for field in ["descendant_count", "chromosome species", "1st"] {
+            let tracks = json!([{
+                "kind": "value",
+                "field": field,
+                "count_filter": "assembly_level=Chromosome"
+            }]);
+            assert!(
+                parse_count_bands(Some(&tracks), &None).is_err(),
+                "label '{field}' should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn ancestor_count_aggs_adds_one_filter_per_band() {
+        let bands = vec![CountBand {
+            field: "chromosome_species".to_string(),
+            clause: json!({"match_all": {}}),
+        }];
+        let aggs = ancestor_count_aggs(&bands);
+        assert_eq!(aggs["reverse_nested"], json!({}));
+        assert_eq!(aggs["aggs"]["band_0"]["filter"], json!({"match_all": {}}));
+        assert!(ancestor_count_aggs(&[])["aggs"].is_null());
+    }
+
+    #[test]
+    fn band_counts_from_bucket_reads_filtered_doc_counts_in_order() {
+        let bucket = json!({
+            "key": "1",
+            "node_count": {
+                "doc_count": 9,
+                "band_0": {"doc_count": 4},
+                "band_1": {"doc_count": 0}
+            }
+        });
+        assert_eq!(band_counts_from_bucket(&bucket, 2), vec![4, 0]);
+        assert!(band_counts_from_bucket(&bucket, 0).is_empty());
+    }
+
+    #[test]
+    fn insert_descendant_count_fields_copies_band_totals_into_fields() {
+        let mut tree_nodes = std::collections::BTreeMap::new();
+        tree_nodes.insert(
+            "1".to_string(),
+            json!({"descendant_count": 7, "count_bands": {"chromosome_species": 3}})
+                .as_object()
+                .cloned()
+                .expect("object"),
+        );
+        insert_descendant_count_fields(&mut tree_nodes);
+        assert_eq!(
+            tree_nodes["1"]["fields"]["chromosome_species"]["display_value"],
+            json!(3)
+        );
+        assert_eq!(
+            tree_nodes["1"]["fields"][DESCENDANT_COUNT_FIELD]["display_value"],
+            json!(7)
+        );
+        assert!(!tree_nodes["1"].contains_key(COUNT_BANDS_KEY));
+    }
+
+    #[test]
+    fn tracks_use_descendant_count_detects_the_count_field() {
+        let tracks = json!([{"kind": "value", "field": "descendant_count"}]);
+        assert!(tracks_use_descendant_count(Some(&tracks)));
+        assert!(!tracks_use_descendant_count(None));
+    }
+
+    #[test]
     fn parse_tree_y_axes_keeps_every_y_entry_with_summary() {
         let report = config(
             "axes:\n  - {position: y, field: genome_size}\n  - {position: y, field: gc_percent, summary: max}\n  - {position: cat, field: assembly_level}\n",
@@ -3558,16 +4583,17 @@ mod tests {
     }
 
     #[test]
-    fn apply_rank_categories_labels_rank_nodes_and_propagates_down() {
+    fn apply_rank_categories_keys_rank_nodes_by_taxon_id_and_propagates_down() {
         let mut tree = tree_from_json(json!({
             "root": {"taxon_rank": "order", "scientific_name": "Carnivora", "children": {"fam": {}}},
             "fam": {"taxon_rank": "family", "scientific_name": "Canidae", "children": {"gen": {}}},
             "gen": {"taxon_rank": "genus", "scientific_name": "Canis", "children": {}}
         }));
-        apply_rank_categories(&mut tree, "root", "family");
+        let cats = rank_categories(&tree, "family", &[]);
+        apply_rank_categories(&mut tree, "root", "family", &cats);
         assert!(!tree["root"].contains_key("cat"));
-        assert_eq!(tree["fam"]["cat"], "Canidae");
-        assert_eq!(tree["gen"]["cat"], "Canidae");
+        assert_eq!(tree["fam"]["cat"], "fam");
+        assert_eq!(tree["gen"]["cat"], "fam");
     }
 
     #[test]
@@ -3576,20 +4602,237 @@ mod tests {
             "root": {"taxon_rank": "family", "scientific_name": "", "children": {"gen": {}}},
             "gen": {"taxon_rank": "genus", "scientific_name": "Canis", "children": {}}
         }));
-        apply_rank_categories(&mut tree, "root", "family");
+        let cats = rank_categories(&tree, "family", &[]);
+        apply_rank_categories(&mut tree, "root", "family", &cats);
         assert!(!tree["root"].contains_key("cat"));
         assert!(!tree["gen"].contains_key("cat"));
     }
 
     #[test]
-    fn distinct_cat_labels_are_sorted_and_unique() {
+    fn rank_categories_merge_alias_members_under_first_member_key() {
         let tree = tree_from_json(json!({
-            "a": {"cat": "Felidae"},
-            "b": {"cat": "Canidae"},
-            "c": {"cat": "Felidae"},
-            "d": {}
+            "root": {"taxon_rank": "family", "scientific_name": "Canidae", "children": {"v": {}, "c": {}, "p": {}}},
+            "v": {"taxon_rank": "genus", "scientific_name": "Vulpes", "children": {}},
+            "c": {"taxon_rank": "genus", "scientific_name": "Canis", "children": {}},
+            "p": {"taxon_rank": "genus", "scientific_name": "Panthera", "children": {}}
         }));
-        assert_eq!(distinct_cat_labels(&tree), vec!["Canidae", "Felidae"]);
+        let groups = group_aliases(&[
+            ("vulpes".to_string(), "dog".to_string()),
+            ("canis".to_string(), "dog".to_string()),
+        ]);
+        let cats = rank_categories(&tree, "genus", &groups);
+        assert_eq!(cats.key_of("v"), Some("v"));
+        assert_eq!(cats.key_of("c"), Some("v"));
+        assert_eq!(cats.key_of("p"), Some("p"));
+        assert_eq!(cats.ordered_keys(), vec!["v", "p"]);
+        assert_eq!(cats.names_json()["v"], "dog");
+        assert_eq!(cats.names_json()["p"], "Panthera");
+    }
+
+    #[test]
+    fn rank_categories_list_configured_groups_before_the_rest() {
+        let tree = tree_from_json(json!({
+            "c": {"taxon_rank": "genus", "scientific_name": "Canis", "children": {}},
+            "f": {"taxon_rank": "genus", "scientific_name": "Felis", "children": {}}
+        }));
+        let groups = group_aliases(&[
+            ("canis".to_string(), "wolves".to_string()),
+            ("felis".to_string(), "cats".to_string()),
+        ]);
+        let cats = rank_categories(&tree, "genus", &groups);
+        assert_eq!(cats.ordered_keys(), vec!["c", "f"]);
+    }
+
+    fn binning_tree() -> std::collections::BTreeMap<String, serde_json::Map<String, Value>> {
+        tree_from_json(json!({
+            "root": {"taxon_rank": "family", "scientific_name": "Canidae", "count": 6, "children": {"c": {}, "v": {}, "p": {}}},
+            "c": {"taxon_rank": "genus", "scientific_name": "Canis", "count": 3, "children": {}},
+            "v": {"taxon_rank": "genus", "scientific_name": "Vulpes", "count": 2, "children": {}},
+            "p": {"taxon_rank": "genus", "scientific_name": "Panthera", "count": 1, "children": {}}
+        }))
+    }
+
+    #[test]
+    fn bin_rank_categories_keeps_most_tipped_and_merges_rest_into_other() {
+        let tree = binning_tree();
+        let cats = rank_categories(&tree, "genus", &[]);
+        let binned = bin_rank_categories(cats, &tree, 2, true);
+        assert_eq!(binned.ordered_keys(), vec!["c", "v", "other"]);
+        assert_eq!(binned.key_of("c"), Some("c"));
+        assert_eq!(binned.key_of("p"), Some("other"));
+    }
+
+    #[test]
+    fn bin_rank_categories_without_show_other_leaves_rest_unlabelled() {
+        let mut tree = binning_tree();
+        let cats = rank_categories(&tree, "genus", &[]);
+        let binned = bin_rank_categories(cats, &tree, 2, false);
+        assert_eq!(binned.ordered_keys(), vec!["c", "v"]);
+        apply_rank_track_labels(&mut tree, "root", "genus", &binned);
+        assert_eq!(tree["c"]["catLabels"]["genus"], "c");
+        assert!(!tree["p"].contains_key("catLabels"));
+    }
+
+    #[test]
+    fn bin_rank_categories_always_keeps_configured_groups() {
+        let tree = binning_tree();
+        let groups = group_aliases(&[("panthera".to_string(), "cats".to_string())]);
+        let cats = rank_categories(&tree, "genus", &groups);
+        let binned = bin_rank_categories(cats, &tree, 1, true);
+        assert_eq!(binned.ordered_keys(), vec!["p", "other"]);
+        assert_eq!(binned.names_json()["p"], "cats");
+    }
+
+    #[test]
+    fn apply_rank_track_labels_uses_rank_taxon_ids_and_propagates_down() {
+        let mut tree = tree_from_json(json!({
+            "root": {"taxon_rank": "family", "scientific_name": "Canidae", "children": {"gen1": {}, "gen2": {}}},
+            "gen1": {"taxon_rank": "genus", "scientific_name": "Canis", "children": {"sp1": {}, "sp2": {}}},
+            "gen2": {"taxon_rank": "genus", "scientific_name": "Vulpes", "children": {"sp3": {}}},
+            "sp1": {"taxon_rank": "species", "scientific_name": "Canis lupus", "children": {}},
+            "sp2": {"taxon_rank": "species", "scientific_name": "Canis aureus", "children": {}},
+            "sp3": {"taxon_rank": "species", "scientific_name": "Vulpes vulpes", "children": {}}
+        }));
+        let cats = rank_categories(&tree, "genus", &[]);
+        apply_rank_track_labels(&mut tree, "root", "genus", &cats);
+        assert!(!tree["root"].contains_key("catLabels"));
+        assert_eq!(tree["gen1"]["catLabels"]["genus"], "gen1");
+        assert_eq!(tree["sp1"]["catLabels"]["genus"], "gen1");
+        assert_eq!(tree["sp2"]["catLabels"]["genus"], "gen1");
+        assert_eq!(tree["gen2"]["catLabels"]["genus"], "gen2");
+        assert_eq!(tree["sp3"]["catLabels"]["genus"], "gen2");
+    }
+
+    #[test]
+    fn track_entry_finds_the_category_entry_for_a_field() {
+        let tracks = json!([
+            {"kind": "value", "field": "genome_size"},
+            {"kind": "category", "field": "genus", "values": [{"value": "vulpes", "label": "dog"}]}
+        ]);
+        assert_eq!(
+            track_entry(Some(&tracks), "genus").and_then(|entry| entry.get("values")),
+            Some(&json!([{"value": "vulpes", "label": "dog"}]))
+        );
+        assert_eq!(track_entry(Some(&tracks), "genome_size"), None);
+    }
+
+    #[test]
+    fn category_axis_input_forwards_bin_count_and_show_other() {
+        let entry = json!({"kind": "category", "field": "assembly_level", "bin_count": 4, "show_other": true});
+        let spec = category_axis_input("assembly_level", Some(&entry))
+            .expect("valid entry")
+            .into_spec(ValueType::Keyword);
+        assert_eq!(spec.opts.size, 4);
+        assert!(spec.opts.show_other);
+    }
+
+    #[test]
+    fn declares_own_binning_when_any_bin_key_is_set() {
+        assert!(!declares_own_binning(None));
+        assert!(!declares_own_binning(Some(
+            &json!({"kind": "category", "field": "rank"})
+        )));
+        assert!(declares_own_binning(Some(&json!({"bin_count": 3}))));
+        assert!(declares_own_binning(Some(&json!({"show_other": true}))));
+    }
+
+    #[test]
+    fn fill_track_groups_adds_unlisted_bounds_terms_as_single_groups() {
+        let declared = group_aliases(&[("chromosome".to_string(), "complete".to_string())]);
+        let bounds = BoundsResult::categorical(
+            vec![
+                "chromosome".to_string(),
+                "scaffold".to_string(),
+                "contig".to_string(),
+            ],
+            vec![
+                "complete".to_string(),
+                "scaffold".to_string(),
+                "contig".to_string(),
+            ],
+        );
+        let groups = fill_track_groups(declared, &bounds);
+        assert_eq!(
+            group_labels(&groups),
+            vec!["complete", "scaffold", "contig"]
+        );
+        assert_eq!(groups[2].members, vec!["contig"]);
+    }
+
+    #[test]
+    fn labels_with_other_appends_other_once_when_requested() {
+        let labels = vec!["scaffold".to_string()];
+        assert_eq!(labels_with_other(labels.clone(), false), vec!["scaffold"]);
+        let with_other = labels_with_other(labels, true);
+        assert_eq!(with_other, vec!["scaffold", "other"]);
+        assert_eq!(
+            labels_with_other(with_other, true),
+            vec!["scaffold", "other"]
+        );
+    }
+
+    #[test]
+    fn resolve_binned_cat_label_sends_unlisted_value_to_other_when_shown() {
+        let groups = group_aliases(&[("chromosome".to_string(), "complete".to_string())]);
+        let binning = CatBinning {
+            field: "assembly_level".to_string(),
+            labels: group_labels(&groups),
+            groups,
+            show_other: true,
+        };
+        let src = json!({
+            "attributes": [{"key": "assembly_level", "keyword_value": "scaffold"}]
+        });
+        assert_eq!(
+            resolve_binned_cat_label(&src, &binning),
+            Some("other".to_string())
+        );
+    }
+
+    #[test]
+    fn alias_groups_merge_track_values_that_share_a_label() {
+        let values = json!([
+            {"value": "chromosome", "label": "complete"},
+            {"value": "complete genome", "label": "complete"}
+        ]);
+        let groups =
+            alias_groups("assembly_level", Some(&json!({"values": values}))).expect("valid values");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].label, "complete");
+        assert_eq!(groups[0].members, vec!["chromosome", "complete genome"]);
+    }
+
+    #[test]
+    fn resolve_binned_cat_label_maps_aliased_keyword_to_group_label() {
+        let groups = group_aliases(&[("chromosome".to_string(), "complete".to_string())]);
+        let binning = CatBinning {
+            field: "assembly_level".to_string(),
+            labels: group_labels(&groups),
+            groups,
+            show_other: false,
+        };
+        let src = json!({
+            "attributes": [{"key": "assembly_level", "keyword_value": "Chromosome"}]
+        });
+        assert_eq!(
+            resolve_binned_cat_label(&src, &binning),
+            Some("complete".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_binned_cat_label_returns_none_for_unlisted_value() {
+        let groups = group_aliases(&[("chromosome".to_string(), "complete".to_string())]);
+        let binning = CatBinning {
+            field: "assembly_level".to_string(),
+            labels: group_labels(&groups),
+            groups,
+            show_other: false,
+        };
+        let src = json!({
+            "attributes": [{"key": "assembly_level", "keyword_value": "scaffold"}]
+        });
+        assert_eq!(resolve_binned_cat_label(&src, &binning), None);
     }
 
     #[test]
@@ -3612,5 +4855,78 @@ mod tests {
             resolve_cat_label(&src, "assembly_level", &labels),
             Some("scaffold".to_string())
         );
+    }
+
+    fn binning(field: &str, labels: &[&str]) -> CatBinning {
+        CatBinning {
+            field: field.to_string(),
+            labels: labels.iter().map(|label| label.to_string()).collect(),
+            groups: vec![],
+            show_other: false,
+        }
+    }
+
+    #[test]
+    fn shared_axis_binning_applies_only_to_same_field_without_own_values() {
+        let axis = binning("assembly_level", &["Complete"]);
+        assert!(shared_axis_binning(Some(&axis), "assembly_level", false).is_some());
+        assert!(shared_axis_binning(Some(&axis), "assembly_level", true).is_none());
+        assert!(shared_axis_binning(Some(&axis), "genus", false).is_none());
+        assert!(shared_axis_binning(None, "assembly_level", false).is_none());
+    }
+
+    #[test]
+    fn track_cat_labels_json_maps_each_track_field_to_its_labels() {
+        let binnings = vec![binning("rank", &["genus", "species"])];
+        assert_eq!(
+            track_cat_labels_json(&binnings),
+            json!({"rank": ["genus", "species"]})
+        );
+    }
+
+    #[test]
+    fn track_cat_label_map_omits_fields_the_hit_does_not_resolve() {
+        let src = json!({
+            "attributes": [{"key": "assembly_level", "keyword_value": "Scaffold"}]
+        });
+        let binnings = vec![
+            binning("assembly_level", &["scaffold", "contig"]),
+            binning("rank", &["genus"]),
+        ];
+        let labels = track_cat_label_map(&src, &binnings);
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels["assembly_level"], json!("scaffold"));
+    }
+
+    fn leaf(genome_size: f64) -> serde_json::Map<String, Value> {
+        json!({"children": {}, "fields": {"genome_size": {"display_value": genome_size}}})
+            .as_object()
+            .cloned()
+            .expect("object")
+    }
+
+    #[test]
+    fn value_track_axes_bounds_a_value_track_field_from_its_own_spec() {
+        let tracks = json!([{"kind": "value", "field": "genome_size"}]);
+        let input: AxisInput =
+            serde_json::from_value(json!({"field": "genome_size", "position": "y"}))
+                .expect("valid axis input");
+        let specs = vec![input.into_spec(ValueType::Numeric)];
+        let tree_nodes = std::collections::BTreeMap::from([
+            ("a".to_string(), leaf(10.0)),
+            ("b".to_string(), leaf(20.0)),
+        ]);
+        let axes = value_track_axes(Some(&tracks), None, &specs, &tree_nodes).expect("builds axes");
+        assert_eq!(axes.len(), 1);
+        assert_eq!(axes["genome_size"].field, "genome_size");
+        assert_eq!(axes["genome_size"].domain, [10.0, 20.0]);
+    }
+
+    #[test]
+    fn value_track_axes_skips_value_track_fields_without_a_spec() {
+        let tracks = json!([{"kind": "value", "field": "genome_size"}]);
+        let tree_nodes = std::collections::BTreeMap::from([("a".to_string(), leaf(10.0))]);
+        let axes = value_track_axes(Some(&tracks), None, &[], &tree_nodes).expect("builds axes");
+        assert!(axes.is_empty());
     }
 }

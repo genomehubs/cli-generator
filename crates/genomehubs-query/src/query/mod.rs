@@ -846,11 +846,338 @@ fn parse_attribute_lhs(lhs: &str) -> (String, Option<attributes::Modifier>) {
     (lhs.to_string(), None)
 }
 
+/// A parsed attribute condition from [`parse_attribute_expression`].
+///
+/// The `conditions` are combined with AND. When `include_missing` is set, entries with no
+/// value for `name` also match, so `null` is OR-ed with the values.
+#[derive(Debug, Clone)]
+pub struct AttributeExpression {
+    /// Attribute name the condition applies to.
+    pub name: String,
+    /// Value conditions combined with AND. Empty when the expression is `null` alone.
+    pub conditions: Vec<attributes::Attribute>,
+    /// Whether entries with no value for `name` also match.
+    pub include_missing: bool,
+}
+
+/// Parse one attribute condition with main-query value conventions.
+///
+/// `name=a,b` matches either value and `name=!a,!b` excludes both. `name!=a,b` is the
+/// same exclusion without per-value `!`. `null` matches entries with no value, and it is
+/// OR-ed with the other values (`name=a,null` means "a or no value"). `!null` requires a
+/// value. Comparison operators (`>`, `>=`, `<`, `<=`) take a single value. Only one
+/// condition is accepted, so ` AND ` is rejected.
+pub fn parse_attribute_expression(expr: &str) -> Result<AttributeExpression, String> {
+    let trimmed = expr.trim();
+    if trimmed.to_ascii_uppercase().contains(" AND ") {
+        return Err("expected one attribute condition, not several joined with AND".to_string());
+    }
+    let base = parse_attribute_fragment(trimmed)
+        .ok_or_else(|| format!("could not parse attribute condition '{trimmed}'"))?;
+    if base.name.starts_with('!') {
+        return Err(format!(
+            "'!' negates a value, not a field name in '{trimmed}'; use '=!value' or '=null'"
+        ));
+    }
+    if !base.modifier.is_empty() {
+        return Err(format!(
+            "summary modifiers such as 'min(...)' are not supported in '{trimmed}'"
+        ));
+    }
+    let name = base.name.clone();
+    let Some(attributes::AttributeValue::Single(rhs)) = base.value.clone() else {
+        return Ok(AttributeExpression {
+            name,
+            conditions: vec![base],
+            include_missing: false,
+        });
+    };
+    match base.operator.clone() {
+        Some(attributes::AttributeOperator::Eq) => value_conditions(&name, false, &rhs),
+        Some(attributes::AttributeOperator::Ne) => value_conditions(&name, true, &rhs),
+        Some(operator) => Ok(AttributeExpression {
+            conditions: comparison_condition(&name, operator, &rhs)?,
+            name,
+            include_missing: false,
+        }),
+        None => Ok(AttributeExpression {
+            name,
+            conditions: vec![base],
+            include_missing: false,
+        }),
+    }
+}
+
+/// Split the comma-separated values of an `=` or `!=` condition into an attribute expression.
+fn value_conditions(name: &str, is_ne: bool, rhs: &str) -> Result<AttributeExpression, String> {
+    let mut positives: Vec<String> = Vec::new();
+    let mut negatives: Vec<String> = Vec::new();
+    let mut has_null = false;
+    let mut has_negated_null = false;
+    for raw in rhs.split(',').map(str::trim) {
+        let (negated, value) = match raw.strip_prefix('!') {
+            Some(rest) => (true, rest.trim()),
+            None => (false, raw),
+        };
+        if negated && is_ne {
+            return Err(format!(
+                "'!' cannot be combined with '!=' for '{name}'; use '=' with '!' to exclude values"
+            ));
+        }
+        if value.is_empty() {
+            return Err(format!("empty value in the condition for '{name}'"));
+        }
+        let excluded = negated || is_ne;
+        match (value.eq_ignore_ascii_case("null"), excluded) {
+            (true, true) => has_negated_null = true,
+            (true, false) => has_null = true,
+            (false, true) => negatives.push(attributes::normalize_value(value)),
+            (false, false) => positives.push(attributes::normalize_value(value)),
+        }
+    }
+    if has_null && has_negated_null {
+        return Err(format!(
+            "'null' and '!null' cannot both be given for '{name}'; they match every entry"
+        ));
+    }
+    let mut conditions = Vec::new();
+    if !positives.is_empty() {
+        conditions.push(attribute_condition(
+            name,
+            attributes::AttributeOperator::Eq,
+            Some(list_value(positives)),
+        ));
+    }
+    if !negatives.is_empty() {
+        conditions.push(attribute_condition(
+            name,
+            attributes::AttributeOperator::Ne,
+            Some(list_value(negatives)),
+        ));
+    }
+    if has_negated_null {
+        conditions.push(attribute_condition(
+            name,
+            attributes::AttributeOperator::Exists,
+            None,
+        ));
+    }
+    Ok(AttributeExpression {
+        name: name.to_string(),
+        conditions,
+        include_missing: has_null,
+    })
+}
+
+/// Build the single-value attribute condition for a numeric comparison operator.
+fn comparison_condition(
+    name: &str,
+    operator: attributes::AttributeOperator,
+    rhs: &str,
+) -> Result<Vec<attributes::Attribute>, String> {
+    if rhs.contains(',') || rhs.starts_with('!') || rhs.eq_ignore_ascii_case("null") {
+        return Err(format!(
+            "'{}' for '{name}' takes one value, without ',', '!', or 'null'",
+            operator.as_str()
+        ));
+    }
+    Ok(vec![attribute_condition(
+        name,
+        operator,
+        Some(attributes::AttributeValue::Single(
+            attributes::normalize_value(rhs),
+        )),
+    )])
+}
+
+/// Build an attribute condition with no summary or status modifiers.
+fn attribute_condition(
+    name: &str,
+    operator: attributes::AttributeOperator,
+    value: Option<attributes::AttributeValue>,
+) -> attributes::Attribute {
+    attributes::Attribute {
+        name: name.to_string(),
+        operator: Some(operator),
+        value,
+        modifier: Vec::new(),
+    }
+}
+
+/// Wrap values as a single value when there is one, otherwise as a list.
+fn list_value(values: Vec<String>) -> attributes::AttributeValue {
+    match values.len() {
+        1 => attributes::AttributeValue::Single(values.into_iter().next().unwrap_or_default()),
+        _ => attributes::AttributeValue::List(values),
+    }
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expression_comma_list_is_one_eq_list() {
+        let conditions = parse_attribute_expression("assembly_level=chromosome,scaffold")
+            .unwrap()
+            .conditions;
+        assert_eq!(conditions.len(), 1);
+        assert_eq!(
+            conditions[0].operator,
+            Some(attributes::AttributeOperator::Eq)
+        );
+        assert_eq!(
+            conditions[0].value,
+            Some(attributes::AttributeValue::List(vec![
+                "chromosome".to_string(),
+                "scaffold".to_string()
+            ]))
+        );
+    }
+
+    #[test]
+    fn expression_negated_values_become_ne_list() {
+        let conditions = parse_attribute_expression("assembly_level=!scaffold,!contig")
+            .unwrap()
+            .conditions;
+        assert_eq!(conditions.len(), 1);
+        assert_eq!(
+            conditions[0].operator,
+            Some(attributes::AttributeOperator::Ne)
+        );
+        assert_eq!(
+            conditions[0].value,
+            Some(attributes::AttributeValue::List(vec![
+                "scaffold".to_string(),
+                "contig".to_string()
+            ]))
+        );
+    }
+
+    #[test]
+    fn expression_not_equal_operator_excludes_bare_values() {
+        let conditions = parse_attribute_expression("assembly_level!=scaffold")
+            .unwrap()
+            .conditions;
+        assert_eq!(
+            conditions[0].operator,
+            Some(attributes::AttributeOperator::Ne)
+        );
+        assert_eq!(
+            conditions[0].value,
+            Some(attributes::AttributeValue::Single("scaffold".to_string()))
+        );
+    }
+
+    #[test]
+    fn expression_negated_null_with_negated_value_yields_exists_and_ne() {
+        let conditions = parse_attribute_expression("assembly_level=!scaffold,!null")
+            .unwrap()
+            .conditions;
+        let operators: Vec<_> = conditions.iter().map(|c| c.operator.clone()).collect();
+        assert_eq!(
+            operators,
+            vec![
+                Some(attributes::AttributeOperator::Ne),
+                Some(attributes::AttributeOperator::Exists)
+            ]
+        );
+    }
+
+    #[test]
+    fn expression_null_alone_matches_missing_only() {
+        let expression = parse_attribute_expression("assembly_level=null").unwrap();
+        assert!(expression.include_missing);
+        assert!(expression.conditions.is_empty());
+    }
+
+    #[test]
+    fn expression_null_or_values_keeps_values_and_missing() {
+        let expression = parse_attribute_expression("assembly_level=chromosome,null").unwrap();
+        assert_eq!(expression.name, "assembly_level");
+        assert!(expression.include_missing);
+        assert_eq!(
+            expression.conditions[0].operator,
+            Some(attributes::AttributeOperator::Eq)
+        );
+        assert_eq!(
+            expression.conditions[0].value,
+            Some(attributes::AttributeValue::Single("chromosome".to_string()))
+        );
+    }
+
+    #[test]
+    fn expression_null_or_negated_values_keeps_ne_and_missing() {
+        let expression = parse_attribute_expression("assembly_level=null,!scaffold").unwrap();
+        assert!(expression.include_missing);
+        assert_eq!(
+            expression.conditions[0].operator,
+            Some(attributes::AttributeOperator::Ne)
+        );
+    }
+
+    #[test]
+    fn expression_negated_null_list_has_no_missing_branch() {
+        let expression = parse_attribute_expression("assembly_level=!scaffold,!null").unwrap();
+        assert!(!expression.include_missing);
+        assert_eq!(expression.conditions.len(), 2);
+    }
+
+    #[test]
+    fn expression_bare_name_is_exists() {
+        let conditions = parse_attribute_expression("assembly_level")
+            .unwrap()
+            .conditions;
+        assert_eq!(
+            conditions[0].operator,
+            Some(attributes::AttributeOperator::Exists)
+        );
+    }
+
+    #[test]
+    fn expression_comparison_normalises_size_suffix() {
+        let conditions = parse_attribute_expression("genome_size>3G")
+            .unwrap()
+            .conditions;
+        assert_eq!(
+            conditions[0].operator,
+            Some(attributes::AttributeOperator::Gt)
+        );
+        assert_eq!(
+            conditions[0].value,
+            Some(attributes::AttributeValue::Single("3000000000".to_string()))
+        );
+    }
+
+    #[test]
+    fn expression_rejects_null_with_negated_null() {
+        assert!(parse_attribute_expression("assembly_level=null,!null").is_err());
+    }
+
+    #[test]
+    fn expression_rejects_negation_under_not_equal() {
+        assert!(parse_attribute_expression("assembly_level!=!scaffold").is_err());
+    }
+
+    #[test]
+    fn expression_rejects_multiple_values_for_comparison() {
+        assert!(parse_attribute_expression("genome_size>1,2").is_err());
+        assert!(parse_attribute_expression("genome_size>!1").is_err());
+        assert!(parse_attribute_expression("genome_size>null").is_err());
+    }
+
+    #[test]
+    fn expression_rejects_and_and_negated_field_names() {
+        assert!(parse_attribute_expression("genome_size>1 AND assembly_level=chromosome").is_err());
+        assert!(parse_attribute_expression("!assembly_level").is_err());
+    }
+
+    #[test]
+    fn expression_rejects_summary_modifiers() {
+        assert!(parse_attribute_expression("min(genome_size)>1").is_err());
+    }
 
     #[test]
     fn split_moves_params_keys_out_of_the_query() {

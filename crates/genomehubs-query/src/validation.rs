@@ -606,6 +606,11 @@ fn validate_report_impl(report_yaml: &str, field_meta_json: &str) -> Result<Vec<
                 ));
             }
         }
+        if doc.get("rank").is_some() {
+            errors.push(
+                "report type 'tree' does not accept 'rank'; set the rank in the query".to_string(),
+            );
+        }
     }
     errors.extend(validate_axes_entries(&doc, &field_meta));
 
@@ -1122,9 +1127,15 @@ attributes:
     }
 
     #[test]
-    fn test_validate_report_yaml_tree_missing_rank() {
-        let result = validate_report_yaml("report: tree\nx: genome_size\n", "{}");
-        assert!(result.contains("requires 'rank'"));
+    fn test_validate_report_yaml_tree_without_rank_valid() {
+        let report_yaml = "report: tree\naxes:\n  - position: y\n    field: genome_size\n";
+        assert_eq!(validate_report_yaml(report_yaml, "{}"), "[]");
+    }
+
+    #[test]
+    fn test_validate_report_yaml_tree_rejects_report_rank() {
+        let result = validate_report_yaml("report: tree\nrank: genus\n", "{}");
+        assert!(result.contains("does not accept 'rank'; set the rank in the query"));
     }
 
     #[test]
@@ -1141,21 +1152,19 @@ attributes:
 
     #[test]
     fn test_validate_report_yaml_tree_rejects_flat_y() {
-        let result = validate_report_yaml("report: tree\nrank: genus\ny: genome_size\n", "{}");
+        let result = validate_report_yaml("report: tree\ny: genome_size\n", "{}");
         assert!(result.contains("does not accept 'y'"));
     }
 
     #[test]
     fn test_validate_report_yaml_tree_rejects_fields() {
-        let result =
-            validate_report_yaml("report: tree\nrank: genus\nfields: [genome_size]\n", "{}");
+        let result = validate_report_yaml("report: tree\nfields: [genome_size]\n", "{}");
         assert!(result.contains("does not accept 'fields'"));
     }
 
     #[test]
     fn test_validate_report_yaml_tree_axes_y_valid() {
-        let report_yaml =
-            "report: tree\nrank: genus\naxes:\n  - position: y\n    field: genome_size\n";
+        let report_yaml = "report: tree\naxes:\n  - position: y\n    field: genome_size\n";
         assert_eq!(validate_report_yaml(report_yaml, "{}"), "[]");
     }
 
@@ -1170,8 +1179,7 @@ attributes:
     #[test]
     fn test_validate_report_yaml_axes_unknown_field() {
         let field_meta = r#"{"genome_size": {"processed_type": "double", "traverse_direction": null, "summary": ["min"], "constraint_enum": null}}"#;
-        let report_yaml =
-            "report: tree\nrank: genus\naxes:\n  - position: y\n    field: gc_percent\n";
+        let report_yaml = "report: tree\naxes:\n  - position: y\n    field: gc_percent\n";
         let result = validate_report_yaml(report_yaml, field_meta);
         assert!(result.contains("unknown field 'gc_percent' in 'axes' entry"));
     }

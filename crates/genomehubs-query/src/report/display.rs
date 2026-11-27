@@ -201,20 +201,24 @@ pub struct TreeOptions {
     pub category_display: Option<String>,
     /// Value band beside the tips: `"bar"` (default, a bar per tip with error whiskers), `"arc"` (a wedge per tip with error whiskers; circular layouts only), `"ramp"` (a colour tile per tip on a light-to-dark scale with a legend), or `"none"` (no value band). Applies to `"rect"`, `"circ"`, `"radial"`, and `"ring"`; `"arc"` falls back to `"bar"` on `"rect"`.
     pub value_display: Option<String>,
+    /// Order of the tip-side bands, listed from the tips outward: `["label", "value"]` (default, labels at the tips) or `["value", "label"]` (values at the tips, labels in a column beyond them). Applies to `"rect"`, `"circ"`, and `"radial"`.
+    pub band_order: Option<Vec<String>>,
+    /// Tip tracks, listed from the tips outward: a list of objects with a `kind` of `"binary"`, `"stacked"`, `"heatmap"`, `"value"`, `"category"`, or `"phylopic"`. Applies to every layout when a `"phylopic"` track is set.
+    pub tracks: Option<serde_json::Value>,
     /// Maximum width of tip labels in pixels; longer labels are truncated with an ellipsis. `0` hides tip labels. Default: fitted to the layout, up to half the canvas for `"rect"` and a quarter of the radius for circular layouts.
     pub tip_label_width: Option<f64>,
     /// Hide source colour bars on tree nodes.
     pub hide_source_colors: Option<bool>,
-    /// Hide error bars on tree node summary boxes.
+    /// Hide error bars on value bars; same as `error_bar_width: 0`.
     pub hide_error_bars: Option<bool>,
+    /// Length in pixels of the min and max markers on value bar error bars; `0` draws no error bars, `1` draws a bare line, and unset keeps markers as tall as the bar.
+    pub error_bar_width: Option<f64>,
+    /// Gap in pixels between adjacent bars or arcs; `0` fills the row, `1` leaves a one-pixel gap. Default: fill 60% of the row.
+    pub bar_gap_px: Option<f64>,
+    /// Two-colour ramp for value ramp tiles and heatmaps: an object with `colours`, an array of two hex colours (low, high).
+    pub ramp: Option<serde_json::Value>,
     /// Hide ancestral value bars (show only direct/descendant values).
     pub hide_ancestral_bars: Option<bool>,
-    /// Overlay PhyloPic silhouettes on tree nodes.
-    pub show_phylopics: Option<bool>,
-    /// Taxonomic rank at which to show PhyloPic images.
-    pub phylopic_rank: Option<String>,
-    /// Scale factor for PhyloPic silhouette size (default: `1.0`).
-    pub phylopic_size: Option<f32>,
 }
 
 /// Arc (Venn-style) report display options.
@@ -402,13 +406,11 @@ mod tests {
 
     #[test]
     fn tree_options_bool_flags_round_trip() {
-        let yaml = "tree:\n  tree_style: rect\n  hide_ancestral_bars: true\n  show_phylopics: true\n  phylopic_rank: class\n";
+        let yaml = "tree:\n  tree_style: rect\n  hide_ancestral_bars: true\n";
         let spec: DisplaySpec = serde_yaml::from_str(yaml).unwrap();
         let tree = spec.tree.as_ref().unwrap();
         assert_eq!(tree.tree_style.as_deref(), Some("rect"));
         assert_eq!(tree.hide_ancestral_bars, Some(true));
-        assert_eq!(tree.show_phylopics, Some(true));
-        assert_eq!(tree.phylopic_rank.as_deref(), Some("class"));
     }
 
     #[test]
@@ -417,6 +419,17 @@ mod tests {
         let spec: DisplaySpec = serde_yaml::from_str(yaml).unwrap();
         let tree = spec.tree.as_ref().unwrap();
         assert_eq!(tree.tip_alignment.as_deref(), Some("labels"));
+    }
+
+    #[test]
+    fn tree_options_band_order_round_trip() {
+        let yaml = "tree:\n  band_order: [value, label]\n";
+        let spec: DisplaySpec = serde_yaml::from_str(yaml).unwrap();
+        let tree = spec.tree.as_ref().unwrap();
+        assert_eq!(
+            tree.band_order,
+            Some(vec!["value".to_string(), "label".to_string()])
+        );
     }
 
     #[test]

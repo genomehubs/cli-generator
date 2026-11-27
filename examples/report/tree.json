@@ -1,8 +1,15 @@
 {
   "report": "tree",
-  "rank": "genus",
   "axes": [
-    { "position": "y", "field": "genome_size" },
+    {
+      "position": "y",
+      "field": "genome_size",
+      "min": "100000000",
+      "max": "3600000000",
+      "scale": "linear"
+    },
     { "position": "cat", "field": "assembly_level" }
-  ]
+  ],
+  "collapse_monotypic": true,
+  "count_rank": "species"
 }

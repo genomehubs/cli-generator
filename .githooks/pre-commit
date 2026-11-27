@@ -6,6 +6,9 @@
 #          chmod +x .githooks/pre-commit
 set -euo pipefail
 
+# GUI-launched VS Code has a minimal PATH without the Rust and Python toolchains.
+export PATH="$HOME/.cargo/bin:$HOME/miniforge3/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$PROJECT_ROOT"

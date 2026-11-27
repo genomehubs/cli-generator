@@ -63,9 +63,22 @@ pub struct PhylopicCache {
     pub entries: HashMap<String, PhylopicRecord>,
     /// The build number when each entry was fetched; used for lazy invalidation.
     pub build_at_fetch: HashMap<String, u32>,
+    /// Taxon IDs confirmed to have no image, mapped to the build they were checked under.
+    pub misses: HashMap<String, u32>,
 }
 
 impl PhylopicCache {
+    /// Whether `taxon_id` was confirmed to have no image under the current build.
+    pub fn is_miss(&self, taxon_id: &str) -> bool {
+        self.misses.get(taxon_id) == Some(&self.current_build)
+    }
+
+    /// Remember that `taxon_id` has no image under the current build.
+    pub fn record_miss(&mut self, taxon_id: String) {
+        let build = self.current_build;
+        self.misses.insert(taxon_id, build);
+    }
+
     /// Return a cached record if it was fetched under the current build.
     pub fn get(&self, taxon_id: &str) -> Option<&PhylopicRecord> {
         let stale = self
@@ -178,6 +191,8 @@ struct ImageNode {
     #[serde(rename = "_embedded")]
     embedded: Option<ImageEmbedded>,
     uuid: Option<String>,
+    /// Contributor name as PhyloPic prints it; present on image resources without embedding.
+    attribution: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -192,6 +207,8 @@ struct ImageLinks {
     #[serde(rename = "licenseVersion")]
     #[allow(dead_code)]
     license_version: Option<SelfLink>,
+    /// Licence link of the image resource, whose `href` is the licence URL.
+    license: Option<SelfLink>,
     #[serde(rename = "taxa")]
     #[allow(dead_code)]
     taxa: Option<Vec<SelfLink>>,
@@ -832,9 +849,20 @@ async fn record_from_image(
 
     let source_url = format!("https://www.phylopic.org/images/{uuid}/");
 
-    // Embedded contributor and licence (available when embed_primaryImage=true was used)
-    let (contributor, attribution, license_url) =
+    let (embedded_contributor, _, embedded_license_url) =
         extract_attribution(&image_node.embedded, client).await;
+    let contributor = embedded_contributor.or_else(|| image_node.attribution.clone());
+    let attribution = contributor.clone();
+    let license_url = if embedded_license_url.is_empty() {
+        image_node
+            .links
+            .license
+            .as_ref()
+            .map(|link| link.href.clone())
+            .unwrap_or_default()
+    } else {
+        embedded_license_url
+    };
 
     let license = licence_to_spdx(&license_url);
 
@@ -968,6 +996,7 @@ mod tests {
             }),
             contributor_link: None,
             license_version: None,
+            license: None,
             taxa: None,
         };
 
@@ -992,6 +1021,7 @@ mod tests {
             vector_file: None,
             contributor_link: None,
             license_version: None,
+            license: None,
             taxa: None,
         };
 

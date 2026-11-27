@@ -39,7 +39,7 @@ fn normalize_operator(input: &str) -> String {
 /// - Scientific notation: `"1e9"` → `"1000000000"`, `"1.5e6"` → `"1500000"`.
 /// - Plain integers and floats are returned as-is.
 /// - Any non-numeric string is returned unchanged.
-fn normalize_value(input: &str) -> String {
+pub(crate) fn normalize_value(input: &str) -> String {
     let trimmed = input.trim();
 
     // Attempt SI-suffix expansion first (e.g. "3G", "500M", "2.5K").

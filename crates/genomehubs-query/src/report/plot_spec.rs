@@ -71,7 +71,7 @@ impl PlotReportType {
 /// `tick_values` and `tick_labels` are the computed tick positions and their
 /// display strings (empty slices mean the renderer should auto-generate them
 /// from `domain` + `scale`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AxisMeta {
     /// Field name from the ES index.
     pub field: String,
