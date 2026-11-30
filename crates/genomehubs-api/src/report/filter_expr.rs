@@ -88,6 +88,24 @@ pub fn attribute_condition_to_es_query(
     }
 }
 
+/// Compile parsed conditions joined with AND into one ES clause.
+///
+/// A single condition compiles to its own clause. Several conditions are combined with
+/// `bool.must`, so every condition must match.
+pub fn attribute_conjunction_to_es_query(
+    expressions: &[AttributeExpression],
+    cache: &CacheRef,
+) -> Result<Value, String> {
+    if let [single] = expressions {
+        return attribute_condition_to_es_query(single, cache);
+    }
+    let clauses = expressions
+        .iter()
+        .map(|expression| attribute_condition_to_es_query(expression, cache))
+        .collect::<Result<Vec<Value>, String>>()?;
+    Ok(json!({ "bool": { "must": clauses } }))
+}
+
 /// Compile the value conditions of an expression, without the `null` branch.
 fn condition_clause(expression: &AttributeExpression, cache: &CacheRef) -> Result<Value, String> {
     let field = expression.name.as_str();
@@ -312,6 +330,31 @@ mod tests {
         let text = clause.to_string();
         assert!(text.contains("\"terms\""));
         assert!(text.contains("chromosome") && text.contains("scaffold"));
+    }
+
+    #[test]
+    fn conjunction_clause_combines_conditions_with_must() {
+        let expressions = genomehubs_query::query::parse_attribute_conjunction(
+            "assembly_level=chromosome AND sex=female",
+        )
+        .unwrap();
+        let clause = attribute_conjunction_to_es_query(&expressions, &test_cache()).unwrap();
+        let must = clause["bool"]["must"].as_array().expect("bool.must list");
+        assert_eq!(must.len(), 2);
+        assert!(must[0].to_string().contains("assembly_level"));
+        assert!(must[1].to_string().contains("sex"));
+    }
+
+    #[test]
+    fn conjunction_clause_of_one_condition_is_not_wrapped() {
+        let expressions =
+            genomehubs_query::query::parse_attribute_conjunction("assembly_level=chromosome")
+                .unwrap();
+        let clause = attribute_conjunction_to_es_query(&expressions, &test_cache()).unwrap();
+        assert!(clause
+            .get("bool")
+            .and_then(|bool_clause| bool_clause.get("must"))
+            .is_none());
     }
 
     #[test]

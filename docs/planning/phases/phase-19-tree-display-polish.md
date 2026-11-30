@@ -47,6 +47,8 @@ Status: implemented. Explicit ticks outside the axis domain are dropped. Linear 
 - `AND` only for this phase. `OR` is out of scope.
 - Parsing belongs in `genomehubs-query`.
 
+Status: implemented. `parse_attribute_conjunction` in `genomehubs-query` splits on `AND` (case-insensitive) and rejects `OR`, a leading `AND`, and a trailing `AND`. `attribute_conjunction_to_es_query` in `genomehubs-api` compiles several conditions to `bool.must`. `count_filter` also works on each stacked field; a `count_filter` on the stacked track itself is an error.
+
 ### 4. Tree rendering
 
 - Add a root branch on rect and circ trees, so the root node is visible.
@@ -94,13 +96,20 @@ Status: implemented. Explicit ticks outside the axis domain are dropped. Linear 
 - Source: a `theme` object in the tree display config, or a top-level `style` override on the `plot_to_spec` input. The override wins over the config.
 - Explicit per-track colours (`colour`, `colours`) still override the theme.
 - `spec_to_image.py` reads the spec's `background`, so PNG output matches the theme.
-- Until this item lands, colours stay as module constants. Step 2 `invert` uses one grey and white pair, to be moved into the theme.
+  Status: implemented in `tree_theme.rs` and wired through the tree modules. Pending the user's check of their own config. The `dark` preset is exercised by `examples/report/tree-query-2v2c-theme.json`. Known gap: the API route does not forward a top-level `style`, so use `display.tree.theme` for API requests.
 
 ### 9a. Gridline width and shared text scale
 
 - `display.tree.gridline_width_px` sets the gridline stroke width in pixels. Default `0.5`. Zero draws no visible lines. Applies to all value and stacked tracks.
 - `display.tree.text_scale` multiplies every tree font size by one ratio: tip labels, tick labels, legend, ring labels, and the credit footer. Default `1`. It applies after `font_size`, `font_scale`, and the fitted default, so one value rescales all text.
 - Both keys are tree-only. The Vega-Lite paths are unchanged. Per-track gridline width is not supported.
+
+### 10. Polar stacked gridlines
+
+- Draw gridlines on polar stacked tracks. The end-to-end render shows none.
+- Use the same gridline settings as value tracks: `gridlines`, and the width from item 9a.
+
+Status: not started. Picked up after item 9.
 
 ---
 
@@ -111,6 +120,7 @@ Status: implemented. Explicit ticks outside the axis domain are dropped. Linear 
 3. Stacked shapes (item 6) and dot values (item 7).
 4. Category labels (item 8), last because they need the most layout work.
 5. Theme colours (item 9). Pushed to the end by choice. Lands before any further colour constants are added.
+6. Polar stacked gridlines (item 10).
 
 ---
 

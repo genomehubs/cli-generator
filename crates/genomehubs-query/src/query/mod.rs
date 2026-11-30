@@ -860,13 +860,43 @@ pub struct AttributeExpression {
     pub include_missing: bool,
 }
 
+/// Parse attribute conditions joined with AND, as used in a `count_filter`.
+///
+/// Each part is parsed by [`parse_attribute_expression`]. The AND keyword is case-insensitive.
+/// ` OR ` is rejected because only AND is supported, and every side of an AND must be a
+/// condition.
+pub fn parse_attribute_conjunction(expr: &str) -> Result<Vec<AttributeExpression>, String> {
+    let trimmed = expr.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.contains(" OR ") {
+        return Err(format!(
+            "OR is not supported in '{trimmed}'; join conditions with AND"
+        ));
+    }
+    if upper.starts_with("AND ") || upper.ends_with(" AND") {
+        return Err(format!("AND needs a condition on each side in '{trimmed}'"));
+    }
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (index, _) in upper.match_indices(" AND ") {
+        parts.push(&trimmed[start..index]);
+        start = index + " AND ".len();
+    }
+    parts.push(&trimmed[start..]);
+    parts
+        .into_iter()
+        .map(|part| parse_attribute_expression(part.trim()))
+        .collect()
+}
+
 /// Parse one attribute condition with main-query value conventions.
 ///
 /// `name=a,b` matches either value and `name=!a,!b` excludes both. `name!=a,b` is the
 /// same exclusion without per-value `!`. `null` matches entries with no value, and it is
 /// OR-ed with the other values (`name=a,null` means "a or no value"). `!null` requires a
 /// value. Comparison operators (`>`, `>=`, `<`, `<=`) take a single value. Only one
-/// condition is accepted, so ` AND ` is rejected.
+/// condition is accepted, so ` AND ` is rejected; use [`parse_attribute_conjunction`] for
+/// joined conditions.
 pub fn parse_attribute_expression(expr: &str) -> Result<AttributeExpression, String> {
     let trimmed = expr.trim();
     if trimmed.to_ascii_uppercase().contains(" AND ") {
@@ -1172,6 +1202,34 @@ mod tests {
     fn expression_rejects_and_and_negated_field_names() {
         assert!(parse_attribute_expression("genome_size>1 AND assembly_level=chromosome").is_err());
         assert!(parse_attribute_expression("!assembly_level").is_err());
+    }
+
+    #[test]
+    fn conjunction_splits_conditions_on_and() {
+        let expressions =
+            parse_attribute_conjunction("long_list=DTOL and assembly_level=chromosome")
+                .expect("parses");
+        let names: Vec<&str> = expressions
+            .iter()
+            .map(|expression| expression.name.as_str())
+            .collect();
+        assert_eq!(names, ["long_list", "assembly_level"]);
+    }
+
+    #[test]
+    fn conjunction_keeps_a_single_condition() {
+        let expressions = parse_attribute_conjunction("assembly_level=chromosome").expect("parses");
+        assert_eq!(expressions.len(), 1);
+    }
+
+    #[test]
+    fn conjunction_rejects_or_and_missing_conditions() {
+        assert!(parse_attribute_conjunction("assembly_level=chromosome OR scaffold").is_err());
+        assert!(
+            parse_attribute_conjunction("assembly_level=chromosome AND  AND genome_size").is_err()
+        );
+        assert!(parse_attribute_conjunction("AND assembly_level=chromosome").is_err());
+        assert!(parse_attribute_conjunction("assembly_level=chromosome AND").is_err());
     }
 
     #[test]

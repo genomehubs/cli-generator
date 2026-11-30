@@ -4,7 +4,7 @@
 //! and returns structured report data.
 
 use chrono::Datelike;
-use genomehubs_query::query::parse_attribute_expression;
+use genomehubs_query::query::parse_attribute_conjunction;
 use genomehubs_query::query::{QueryParams, SearchQuery};
 use genomehubs_query::report::axis::{
     AxisInput, AxisRole, AxisSpec, AxisSummary, SortMode, ValueType,
@@ -24,7 +24,7 @@ use crate::report::agg::{
 };
 use crate::report::bounds::compute_bounds;
 use crate::report::field::{is_attribute, is_rank, resolve_field_storage, FieldStorage};
-use crate::report::filter_expr::{attribute_condition_to_es_query, CacheRef};
+use crate::report::filter_expr::{attribute_conjunction_to_es_query, CacheRef};
 use crate::report::pipeline::{Pipeline, ReportContext, ScaleStep};
 use crate::AppState;
 use genomehubs_query::report::plot_spec::AxisMeta;
@@ -2216,7 +2216,7 @@ struct CountBand {
     clause: Value,
 }
 
-/// Compile each value track's `count_filter` into a count band, in track order.
+/// Compile each `count_filter` in `tracks` into a count band, in track order.
 ///
 /// Bands count descendants across the whole index, not only the base query, so a band
 /// can be compared with the unfiltered `descendant_count`.
@@ -2226,31 +2226,58 @@ fn parse_count_bands(tracks: Option<&Value>, cache: &CacheRef) -> Result<Vec<Cou
     };
     let mut bands: Vec<CountBand> = Vec::new();
     for entry in entries {
-        let Some(band) = parse_count_band(entry, cache)? else {
-            continue;
-        };
-        if bands.iter().any(|existing| existing.field == band.field) {
-            return Err(format!(
-                "count band field '{}' is used by more than one track",
-                band.field
-            ));
+        for band in parse_track_count_bands(entry, cache)? {
+            if bands.iter().any(|existing| existing.field == band.field) {
+                return Err(format!(
+                    "count band field '{}' is used by more than one track",
+                    band.field
+                ));
+            }
+            bands.push(band);
         }
-        bands.push(band);
     }
     Ok(bands)
 }
 
-/// Compile one track's `count_filter`, or return `None` when the track has none.
+/// Compile the count bands of one track: its own `count_filter` for a value track, or one per stacked field.
+fn parse_track_count_bands(entry: &Value, cache: &CacheRef) -> Result<Vec<CountBand>, String> {
+    let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "value" => Ok(parse_count_band(entry, cache)?.into_iter().collect()),
+        "stacked" => parse_stacked_count_bands(entry, cache),
+        _ if entry.get(COUNT_FILTER_KEY).is_some() => Err(format!(
+            "'{COUNT_FILTER_KEY}' applies only to value tracks and stacked fields, not '{kind}' tracks"
+        )),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Compile the `count_filter` of each stacked field. A filter on the stacked track itself is an error.
+fn parse_stacked_count_bands(entry: &Value, cache: &CacheRef) -> Result<Vec<CountBand>, String> {
+    if entry.get(COUNT_FILTER_KEY).is_some() {
+        return Err(format!(
+            "'{COUNT_FILTER_KEY}' goes on each stacked field, not on the stacked track"
+        ));
+    }
+    let Some(fields) = entry.get("fields").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut bands = Vec::new();
+    for field in fields {
+        if let Some(band) = parse_count_band(field, cache)? {
+            bands.push(band);
+        }
+    }
+    Ok(bands)
+}
+
+/// Compile one `count_filter` into a band named by the entry's `field`, or `None` when it has no filter.
+///
+/// The filter may join conditions with AND. Each condition becomes one clause, and the clauses are combined.
 fn parse_count_band(entry: &Value, cache: &CacheRef) -> Result<Option<CountBand>, String> {
     let Some(filter) = entry.get(COUNT_FILTER_KEY) else {
         return Ok(None);
     };
-    let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
-    if kind != "value" {
-        return Err(format!(
-            "'{COUNT_FILTER_KEY}' applies only to value tracks, not '{kind}' tracks"
-        ));
-    }
     let field = entry
         .get("field")
         .or_else(|| entry.get("name"))
@@ -2260,9 +2287,9 @@ fn parse_count_band(entry: &Value, cache: &CacheRef) -> Result<Option<CountBand>
     let expr = filter
         .as_str()
         .ok_or_else(|| format!("'{COUNT_FILTER_KEY}' for '{field}' must be a string"))?;
-    let attributes = parse_attribute_expression(expr)
+    let expressions = parse_attribute_conjunction(expr)
         .map_err(|message| format!("'{COUNT_FILTER_KEY}' for '{field}': {message}"))?;
-    let clause = attribute_condition_to_es_query(&attributes, cache)
+    let clause = attribute_conjunction_to_es_query(&expressions, cache)
         .map_err(|message| format!("'{COUNT_FILTER_KEY}' for '{field}': {message}"))?;
     Ok(Some(CountBand {
         field: field.to_string(),
@@ -4420,16 +4447,73 @@ mod tests {
     }
 
     #[test]
-    fn parse_count_bands_rejects_multiple_conditions() {
+    fn parse_count_bands_joins_conditions_with_and() {
         let tracks = json!([{
             "kind": "value",
             "field": "chromosome_species",
             "count_filter": "assembly_level=Chromosome AND genome_size"
         }]);
+        let bands = parse_count_bands(Some(&tracks), &count_band_cache()).expect("parses");
+        assert_eq!(bands.len(), 1);
+        let must = bands[0].clause["bool"]["must"]
+            .as_array()
+            .expect("bool.must list");
+        assert_eq!(must.len(), 2);
+    }
+
+    #[test]
+    fn parse_count_bands_rejects_or() {
+        let tracks = json!([{
+            "kind": "value",
+            "field": "chromosome_species",
+            "count_filter": "assembly_level=Chromosome OR assembly_level=Scaffold"
+        }]);
         let error = parse_count_bands(Some(&tracks), &count_band_cache())
             .err()
             .expect("rejects");
-        assert!(error.contains("one attribute condition"));
+        assert!(error.contains("OR is not supported"));
+    }
+
+    #[test]
+    fn parse_count_bands_reads_stacked_field_filters() {
+        let tracks = json!([{
+            "kind": "stacked",
+            "fields": [
+                "genome_size",
+                {"field": "chromosome_species", "count_filter": "assembly_level=Chromosome"}
+            ]
+        }]);
+        let bands = parse_count_bands(Some(&tracks), &count_band_cache()).expect("parses");
+        assert_eq!(bands.len(), 1);
+        assert_eq!(bands[0].field, "chromosome_species");
+    }
+
+    #[test]
+    fn parse_count_bands_rejects_count_filter_on_stacked_track() {
+        let tracks = json!([{
+            "kind": "stacked",
+            "fields": ["genome_size"],
+            "count_filter": "assembly_level=Chromosome"
+        }]);
+        let error = parse_count_bands(Some(&tracks), &count_band_cache())
+            .err()
+            .expect("rejects");
+        assert!(error.contains("each stacked field"));
+    }
+
+    #[test]
+    fn parse_count_bands_rejects_field_reused_across_stacked_and_value_tracks() {
+        let tracks = json!([
+            {"kind": "value", "field": "chromosome_species", "count_filter": "assembly_level=Chromosome"},
+            {
+                "kind": "stacked",
+                "fields": [{"field": "chromosome_species", "count_filter": "assembly_level=Scaffold"}]
+            }
+        ]);
+        let error = parse_count_bands(Some(&tracks), &count_band_cache())
+            .err()
+            .expect("rejects");
+        assert!(error.contains("more than one track"));
     }
 
     #[test]

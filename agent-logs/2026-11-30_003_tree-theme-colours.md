@@ -48,17 +48,17 @@ over the theme. Also fixes the PhyloPic silhouette paint.
 
 ## Interaction log
 
-| Turn | Role  | Summary                                                                                              |
-| ---- | ----- | ---------------------------------------------------------------------------------------------------- |
-| 1    | User  | Asked for theme colours with light and dark presets, from one theme object                           |
-| 2    | Agent | Added `tree_theme.rs` with presets, `resolve`, `layer_preset`, `apply_overrides`, and `role_mut`     |
-| 3    | Agent | Wired the theme through the tree modules and the spec background                                     |
-| 4    | Agent | Fixed the PhyloPic silhouette paint; tests pass                                                      |
-| 5    | User  | Reviewed the output ("great") and asked to check it against their own config                         |
-| 6    | Agent | Created `examples/report/tree-query-2v2c-theme.json` (one line: `display.tree.theme` = dark)         |
-| 7    | Agent | Rendered the dark preset to `tree-theme.png` (exit 0)                                                |
-| 8    | Agent | Found that the API route drops top-level `style`; recorded as a known gap                            |
-| 9    | Agent | Updated phase-19 item 9 status; wrote this log                                                       |
+| Turn | Role  | Summary                                                                                          |
+| ---- | ----- | ------------------------------------------------------------------------------------------------ |
+| 1    | User  | Asked for theme colours with light and dark presets, from one theme object                       |
+| 2    | Agent | Added `tree_theme.rs` with presets, `resolve`, `layer_preset`, `apply_overrides`, and `role_mut` |
+| 3    | Agent | Wired the theme through the tree modules and the spec background                                 |
+| 4    | Agent | Fixed the PhyloPic silhouette paint; tests pass                                                  |
+| 5    | User  | Reviewed the output ("great") and asked to check it against their own config                     |
+| 6    | Agent | Created `examples/report/tree-query-2v2c-theme.json` (one line: `display.tree.theme` = dark)     |
+| 7    | Agent | Rendered the dark preset to `tree-theme.png` (exit 0)                                            |
+| 8    | Agent | Found that the API route drops top-level `style`; recorded as a known gap                        |
+| 9    | Agent | Updated phase-19 item 9 status; wrote this log                                                   |
 
 ## Changes made
 
