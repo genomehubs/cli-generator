@@ -33,6 +33,12 @@ const MIN_CAP_PX: f64 = 1.0;
 /// Error bar width in pixels at or below which the whisker is a bare line with no caps.
 const BARE_ERROR_BAR_PX: f64 = 1.0;
 const GRID_COLOUR: &str = "#d0d0d0";
+/// Gridline colour under the `invert` style, drawn over the shaded band.
+const INVERT_GRID_COLOUR: &str = "#ffffff";
+/// Shading between the outermost gridlines under the `invert` style.
+const INVERT_SHADE_COLOUR: &str = "#eeeeee";
+/// Dash pattern of gridlines under the `dash` style, in pixels.
+const DASH_PATTERN_PX: [f64; 2] = [4.0, 3.0];
 const GRID_WIDTH_PX: f64 = 0.5;
 const TICK_COLOUR: &str = "#666666";
 /// Gap between a straight band's tick labels and the end of its gridlines, in pixels.
@@ -48,6 +54,7 @@ const MAX_BAR_PX: f64 = 10.0;
 /// Largest sweep drawn as one arc; a full turn stops just short so SVG keeps the arc.
 const MAX_ARC_SWEEP: f64 = TAU - 1e-4;
 const DATA_GRID: &str = "valueGrid";
+const DATA_SHADE: &str = "valueShade";
 const DATA_BARS: &str = "valueBars";
 const DATA_ARCS: &str = "valueArcs";
 const DATA_TICKS: &str = "valueTicks";
@@ -82,9 +89,66 @@ fn radial_grid_extension(sweep: f64, radius: f64, extend_px: f64) -> f64 {
     angle_for_px(radius, extend_px).min(gap / 4.0)
 }
 
+/// Start angle and sweep of the radial arc at `radius` that a gridline or shaded area spans.
+///
+/// The arc runs past each end of the leaf sweep by [`radial_grid_extension`], and stays under a full turn.
+fn extended_arc(start_angle: f64, sweep: f64, radius: f64, extend_px: f64) -> (f64, f64) {
+    let extension = radial_grid_extension(sweep, radius, extend_px);
+    (
+        start_angle - extension,
+        (sweep + 2.0 * extension).clamp(0.0, MAX_ARC_SWEEP),
+    )
+}
+
 /// Whether `display` draws gridlines and tick labels; only bars and arcs do.
 pub(super) fn shows_gridlines(display: ValueDisplay) -> bool {
     matches!(display, ValueDisplay::Bar | ValueDisplay::Arc)
+}
+
+/// How a value band draws its gridlines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum GridlineStyle {
+    /// No gridlines. Tick labels still show.
+    Off,
+    /// Solid light grey lines.
+    #[default]
+    Solid,
+    /// Dashed light grey lines.
+    Dash,
+    /// Light grey shading between the outermost gridlines, with white gridlines.
+    Invert,
+}
+
+impl GridlineStyle {
+    /// Read a `gridlines` key: `none`, `default`, `dash`, or `invert`. Absent means `default`.
+    pub(super) fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None | Some("default") => Ok(Self::Solid),
+            Some("none") => Ok(Self::Off),
+            Some("dash") => Ok(Self::Dash),
+            Some("invert") => Ok(Self::Invert),
+            Some(other) => Err(format!(
+                "gridlines must be \"none\", \"default\", \"dash\", or \"invert\", got {other}"
+            )),
+        }
+    }
+}
+
+/// Which axis marks a value band draws: its gridline style, and whether tick labels show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AxisStyle {
+    /// Style of the gridlines.
+    pub(super) gridlines: GridlineStyle,
+    /// Whether tick labels are drawn.
+    pub(super) ticks: bool,
+}
+
+impl AxisStyle {
+    /// Solid gridlines with tick labels, as every band draws when no style is set.
+    pub(super) const DEFAULT: Self = Self {
+        gridlines: GridlineStyle::Solid,
+        ticks: true,
+    };
 }
 
 /// Axis tick-label space beyond the value band, reserved only when gridlines are drawn.
@@ -276,15 +340,58 @@ impl BandShape {
                 ..
             } => {
                 let radius = start_radius + offset;
-                let extension = radial_grid_extension(sweep, radius, extend_px);
-                let sweep = (sweep + 2.0 * extension).clamp(0.0, MAX_ARC_SWEEP);
-                let from_angle = start_angle - extension;
+                let (from_angle, sweep) = extended_arc(start_angle, sweep, radius, extend_px);
                 let from = polar_point(centre, radius, from_angle);
                 let to = polar_point(centre, radius, from_angle + sweep);
                 let large_arc = u8::from(sweep > PI);
                 format!(
                     "M{:.2},{:.2}A{radius:.2},{radius:.2} 0 {large_arc} 1 {:.2},{:.2}",
                     from.0, from.1, to.0, to.1
+                )
+            }
+        }
+    }
+
+    /// SVG path of the area between offsets `from` and `to` pixels along the band.
+    ///
+    /// The area reaches `extend_px` past each end leaf, so its ends meet the ends of the gridlines.
+    fn area_path(&self, from: f64, to: f64, extend_px: f64) -> String {
+        match *self {
+            Self::Linear {
+                start_x,
+                top,
+                bottom,
+            } => {
+                let (left, right) = (start_x + from, start_x + to);
+                let (y_top, y_bottom) = (top - extend_px, bottom + extend_px);
+                format!("M{left:.2},{y_top:.2}L{right:.2},{y_top:.2}L{right:.2},{y_bottom:.2}L{left:.2},{y_bottom:.2}Z")
+            }
+            Self::Radial {
+                centre,
+                start_radius,
+                start_angle,
+                sweep,
+                ..
+            } => {
+                let (inner, outer) = (start_radius + from, start_radius + to);
+                let (inner_from, inner_sweep) = extended_arc(start_angle, sweep, inner, extend_px);
+                let (outer_from, outer_sweep) = extended_arc(start_angle, sweep, outer, extend_px);
+                let inner_start = polar_point(centre, inner, inner_from);
+                let inner_end = polar_point(centre, inner, inner_from + inner_sweep);
+                let outer_start = polar_point(centre, outer, outer_from);
+                let outer_end = polar_point(centre, outer, outer_from + outer_sweep);
+                let outer_large = u8::from(outer_sweep > PI);
+                let inner_large = u8::from(inner_sweep > PI);
+                format!(
+                    "M{:.2},{:.2}A{outer:.2},{outer:.2} 0 {outer_large} 1 {:.2},{:.2}L{:.2},{:.2}A{inner:.2},{inner:.2} 0 {inner_large} 0 {:.2},{:.2}Z",
+                    outer_start.0,
+                    outer_start.1,
+                    outer_end.0,
+                    outer_end.1,
+                    inner_end.0,
+                    inner_end.1,
+                    inner_start.0,
+                    inner_start.1,
                 )
             }
         }
@@ -642,18 +749,26 @@ pub(super) struct ValueMarks {
     ticks: Vec<Value>,
     /// Font size in pixels of the tick labels.
     tick_font_px: f64,
+    /// Whether the gridlines are dashed.
+    grid_dash: bool,
+    /// One row per shaded area with `path` and `colour`, drawn beneath the gridlines.
+    shade: Vec<Value>,
 }
 
 impl ValueMarks {
-    /// Add the gridline layer behind the tree, then the arc, bar, and tick layers over it.
+    /// Add the shading and gridline layers behind the tree, then the arc, bar, and tick layers over it.
     ///
     /// `suffix` is appended to each Vega data name, so several value tracks can share a spec.
     pub(super) fn insert_into(self, spec: &mut Value, suffix: &str) {
+        let shade = format!("{DATA_SHADE}{suffix}");
         let grid = format!("{DATA_GRID}{suffix}");
         let arcs = format!("{DATA_ARCS}{suffix}");
         let bars = format!("{DATA_BARS}{suffix}");
         let ticks = format!("{DATA_TICKS}{suffix}");
-        insert_layer(spec, &grid, self.grid, path_mark(&grid), 0);
+        insert_layer(spec, &grid, self.grid, grid_mark(&grid, self.grid_dash), 0);
+        if !self.shade.is_empty() {
+            insert_layer(spec, &shade, self.shade, fill_mark(&shade), 0);
+        }
         insert_layer(spec, &arcs, self.arcs, fill_mark(&arcs), usize::MAX);
         insert_layer(spec, &bars, self.bars, path_mark(&bars), usize::MAX);
         insert_layer(
@@ -687,14 +802,31 @@ pub(super) fn value_marks(
     options: &TreeRenderOptions,
     colour_of: impl Fn(&str) -> String,
 ) -> ValueMarks {
+    value_marks_styled(
+        tree_nodes,
+        tips,
+        axis,
+        band,
+        options,
+        AxisStyle::DEFAULT,
+        colour_of,
+    )
+}
+
+/// Build the value marks like [`value_marks`], drawing the axis marks that `axis_style` selects.
+pub(super) fn value_marks_styled(
+    tree_nodes: &Map<String, Value>,
+    tips: &[(&str, (f64, f64))],
+    axis: &AxisMeta,
+    band: ValueBand,
+    options: &TreeRenderOptions,
+    axis_style: AxisStyle,
+    colour_of: impl Fn(&str) -> String,
+) -> ValueMarks {
     if options.value_display == ValueDisplay::Off || band.length_px() <= 0.0 {
         return ValueMarks::default();
     }
-    let mut marks = if shows_gridlines(options.value_display) {
-        axis_marks(axis, band, options)
-    } else {
-        ValueMarks::default()
-    };
+    let mut marks = axis_layers(axis, band, options, axis_style);
     for (taxon_id, tip) in tips {
         let Some(fraction) = leaf_number(tree_nodes, taxon_id, &axis.field, "display_value")
             .and_then(|value| value_fraction(value, axis))
@@ -742,32 +874,74 @@ pub(super) fn leaf_number(
         .as_f64()
 }
 
+/// Axis marks for a value band: gridlines and shading when the display draws them, and tick labels.
+///
+/// Empty when the display draws no axis. The `invert` shading covers the whole axis, so it needs no tips.
+fn axis_layers(
+    axis: &AxisMeta,
+    band: ValueBand,
+    options: &TreeRenderOptions,
+    axis_style: AxisStyle,
+) -> ValueMarks {
+    if !shows_gridlines(options.value_display) {
+        return ValueMarks::default();
+    }
+    let mut marks = axis_marks(axis, band, options, axis_style);
+    if axis_style.gridlines == GridlineStyle::Invert {
+        marks.shade = vec![shade_row(band, options.axis_font_px())];
+    }
+    marks
+}
+
 /// Gridline and tick-label marks for `axis` across `band`, with tick labels at the axis font size.
 ///
-/// Used for value tracks and for stacked tracks, so both share one axis style.
+/// Used for value tracks and for stacked tracks. `axis_style` picks the gridline style and whether
+/// tick labels show.
 pub(super) fn axis_marks(
     axis: &AxisMeta,
     band: ValueBand,
     options: &TreeRenderOptions,
+    axis_style: AxisStyle,
 ) -> ValueMarks {
     let font_px = options.axis_font_px();
     ValueMarks {
-        grid: grid_rows(axis, band, font_px),
-        ticks: tick_rows(axis, band, font_px),
+        grid: grid_rows(axis, band, font_px, axis_style.gridlines),
+        grid_dash: axis_style.gridlines == GridlineStyle::Dash,
+        ticks: if axis_style.ticks {
+            tick_rows(axis, band, font_px)
+        } else {
+            Vec::new()
+        },
         tick_font_px: font_px,
         ..ValueMarks::default()
     }
 }
 
-/// Gridline rows for every tick value that can be placed on the axis.
-fn grid_rows(axis: &AxisMeta, band: ValueBand, font_px: f64) -> Vec<Value> {
+/// Shaded row for the `invert` style: the whole axis from its min to its max, out to the gridline ends.
+fn shade_row(band: ValueBand, font_px: f64) -> Value {
+    json!({
+        "path": band.shape.area_path(band.offset(0.0), band.offset(1.0), band.gridline_reach_px(font_px)),
+        "colour": INVERT_SHADE_COLOUR,
+    })
+}
+
+/// Gridline rows for every tick value that can be placed on the axis; none when `style` is `Off`.
+fn grid_rows(axis: &AxisMeta, band: ValueBand, font_px: f64, style: GridlineStyle) -> Vec<Value> {
+    if style == GridlineStyle::Off {
+        return Vec::new();
+    }
+    let colour = if style == GridlineStyle::Invert {
+        INVERT_GRID_COLOUR
+    } else {
+        GRID_COLOUR
+    };
     axis.tick_values
         .iter()
         .filter_map(|value| value_fraction(*value, axis))
         .map(|fraction| {
             json!({
                 "path": band.shape.grid_path(band.offset(fraction), band.gridline_reach_px(font_px)),
-                "colour": GRID_COLOUR,
+                "colour": colour,
                 "width": GRID_WIDTH_PX,
             })
         })
@@ -889,6 +1063,15 @@ pub(super) fn path_mark(data_name: &str) -> Value {
             "strokeCap": {"value": "butt"},
         }},
     })
+}
+
+/// Stroke mark for gridline rows, dashed when `dashed` is set.
+fn grid_mark(data_name: &str, dashed: bool) -> Value {
+    let mut mark = path_mark(data_name);
+    if dashed {
+        mark["encode"]["enter"]["strokeDash"] = json!({"value": DASH_PATTERN_PX});
+    }
+    mark
 }
 
 /// Filled path mark for each row's `path` in its `colour`, with no stroke.
@@ -1198,6 +1381,126 @@ mod tests {
         assert_eq!(marks.ticks[1]["label"], "50");
         assert_eq!(marks.ticks[1]["baseline"], "middle");
         assert_eq!(marks.ticks[1]["angle"], 90.0);
+    }
+
+    fn styled_axis() -> AxisMeta {
+        let mut meta = axis("linear", [0.0, 100.0]);
+        meta.tick_values = vec![0.0, 50.0, 100.0];
+        meta.tick_labels = vec!["0".into(), "50".into(), "100".into()];
+        meta
+    }
+
+    fn styled_marks(style: AxisStyle) -> ValueMarks {
+        value_marks_styled(
+            &tree(json!({})),
+            &[("a", (100.0, 10.0)), ("b", (100.0, 60.0))],
+            &styled_axis(),
+            linear_band(),
+            &options(ValueDisplay::Bar, false),
+            style,
+            |_| DEFAULT_BAR_COLOUR.to_string(),
+        )
+    }
+
+    #[test]
+    fn gridlines_none_draws_no_gridlines_but_keeps_ticks() {
+        let marks = styled_marks(AxisStyle {
+            gridlines: GridlineStyle::Off,
+            ticks: true,
+        });
+        assert!(marks.grid.is_empty());
+        assert!(marks.shade.is_empty());
+        assert_eq!(marks.ticks.len(), 3);
+    }
+
+    #[test]
+    fn gridlines_dash_sets_dashed_gridlines() {
+        let marks = styled_marks(AxisStyle {
+            gridlines: GridlineStyle::Dash,
+            ticks: true,
+        });
+        assert_eq!(marks.grid.len(), 3);
+        assert!(marks.grid_dash);
+        assert_eq!(marks.grid[0]["colour"], GRID_COLOUR);
+    }
+
+    #[test]
+    fn gridlines_invert_shades_axis_with_white_gridlines() {
+        let marks = styled_marks(AxisStyle {
+            gridlines: GridlineStyle::Invert,
+            ticks: true,
+        });
+        assert!(marks
+            .grid
+            .iter()
+            .all(|row| row["colour"] == INVERT_GRID_COLOUR));
+        assert_eq!(marks.shade.len(), 1);
+        assert_eq!(marks.shade[0]["colour"], INVERT_SHADE_COLOUR);
+        assert!(!marks.grid_dash);
+    }
+
+    #[test]
+    fn invert_shade_covers_axis_out_to_gridline_ends_on_linear_band() {
+        let band = linear_band();
+        let reach = band.gridline_reach_px(options(ValueDisplay::Bar, false).axis_font_px());
+        let marks = styled_marks(AxisStyle {
+            gridlines: GridlineStyle::Invert,
+            ticks: true,
+        });
+        let expected = format!(
+            "M100.00,{:.2}L220.00,{:.2}L220.00,{:.2}L100.00,{:.2}Z",
+            -reach,
+            -reach,
+            200.0 + reach,
+            200.0 + reach
+        );
+        assert_eq!(marks.shade[0]["path"], expected);
+    }
+
+    #[test]
+    fn invert_shade_is_one_annular_area_on_radial_band() {
+        let marks = value_marks_styled(
+            &tree(json!({})),
+            &[],
+            &styled_axis(),
+            radial_band(),
+            &options(ValueDisplay::Arc, false),
+            AxisStyle {
+                gridlines: GridlineStyle::Invert,
+                ticks: true,
+            },
+            |_| DEFAULT_BAR_COLOUR.to_string(),
+        );
+        let path = marks.shade[0]["path"].as_str().unwrap();
+        assert_eq!(marks.shade.len(), 1);
+        assert!(path.starts_with('M') && path.ends_with('Z'));
+        assert!(path.contains("A220.00,220.00") && path.contains("A100.00,100.00"));
+    }
+
+    #[test]
+    fn ticks_off_hides_tick_labels_but_keeps_gridlines() {
+        let marks = styled_marks(AxisStyle {
+            gridlines: GridlineStyle::Solid,
+            ticks: false,
+        });
+        assert!(marks.ticks.is_empty());
+        assert_eq!(marks.grid.len(), 3);
+    }
+
+    #[test]
+    fn gridlines_parse_reads_each_keyword_and_defaults_to_solid() {
+        assert_eq!(GridlineStyle::parse(None), Ok(GridlineStyle::Solid));
+        assert_eq!(
+            GridlineStyle::parse(Some("default")),
+            Ok(GridlineStyle::Solid)
+        );
+        assert_eq!(GridlineStyle::parse(Some("none")), Ok(GridlineStyle::Off));
+        assert_eq!(GridlineStyle::parse(Some("dash")), Ok(GridlineStyle::Dash));
+        assert_eq!(
+            GridlineStyle::parse(Some("invert")),
+            Ok(GridlineStyle::Invert)
+        );
+        assert!(GridlineStyle::parse(Some("wavy")).is_err());
     }
 
     /// Pixels the axis band takes at the default tick font: font, tick offset, and label gap.

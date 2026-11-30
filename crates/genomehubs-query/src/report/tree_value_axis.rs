@@ -96,6 +96,34 @@ fn scale_name(scale: Scale) -> Result<&'static str, String> {
     }
 }
 
+/// Copy of `axis` whose ticks are `values` in ascending order, labelled as the axis labels its own ticks.
+///
+/// Values outside the axis domain are dropped, because [`AxisMeta`] scaling clamps them to the
+/// nearest end and a tick there would carry a label for a value the axis does not reach.
+pub(super) fn with_explicit_ticks(axis: &AxisMeta, values: &[f64]) -> AxisMeta {
+    let [low, high] = axis.domain;
+    let mut ticks: Vec<f64> = values
+        .iter()
+        .copied()
+        .filter(|value| (low..=high).contains(value))
+        .collect();
+    ticks.sort_by(f64::total_cmp);
+    ticks.dedup();
+    let value_type = if axis.value_type == "date" {
+        ValueType::Date
+    } else {
+        ValueType::Numeric
+    };
+    AxisMeta {
+        tick_labels: ticks
+            .iter()
+            .map(|&value| tick_label(value, value_type))
+            .collect(),
+        tick_values: ticks,
+        ..axis.clone()
+    }
+}
+
 /// Name of the value type as used in [`AxisMeta::value_type`].
 fn value_type_name(value_type: ValueType) -> &'static str {
     match value_type {
@@ -273,6 +301,7 @@ fn two_decimals(value: f64) -> String {
 mod tests {
     use super::*;
     use crate::report::axis::AxisRole;
+    use crate::report::display::TickLabelPlacement;
 
     fn numeric_spec() -> AxisSpec {
         AxisSpec::new("genome_size", AxisRole::Y, ValueType::Numeric)
@@ -289,6 +318,51 @@ mod tests {
                 (id.to_string(), node.as_object().unwrap().clone())
             })
             .collect()
+    }
+
+    fn axis_over(domain: [f64; 2], value_type: &str) -> AxisMeta {
+        AxisMeta {
+            field: "genome_size".to_string(),
+            label: None,
+            scale: "linear".to_string(),
+            domain,
+            tick_values: vec![],
+            tick_labels: vec![],
+            value_type: value_type.to_string(),
+            tick_label_placement: TickLabelPlacement::OnTick,
+            tick_label_stride: 1,
+            tick_label_max_length: None,
+        }
+    }
+
+    #[test]
+    fn with_explicit_ticks_sorts_dedups_and_labels_values() {
+        let axis =
+            with_explicit_ticks(&axis_over([0.0, 100.0], "float"), &[50.0, 0.0, 50.0, 100.0]);
+        assert_eq!(axis.tick_values, vec![0.0, 50.0, 100.0]);
+        assert_eq!(axis.tick_labels, vec!["0", "50", "100"]);
+    }
+
+    #[test]
+    fn with_explicit_ticks_drops_values_outside_domain() {
+        let axis = with_explicit_ticks(&axis_over([0.0, 100.0], "float"), &[-5.0, 10.0, 150.0]);
+        assert_eq!(axis.tick_values, vec![10.0]);
+        assert_eq!(axis.tick_labels.len(), 1);
+    }
+
+    #[test]
+    fn with_explicit_ticks_keeps_domain_and_scale() {
+        let base = axis_over([0.0, 100.0], "float");
+        let axis = with_explicit_ticks(&base, &[25.0]);
+        assert_eq!(axis.domain, base.domain);
+        assert_eq!(axis.scale, base.scale);
+    }
+
+    #[test]
+    fn with_explicit_ticks_labels_date_axes_as_dates() {
+        let axis = with_explicit_ticks(&axis_over([0.0, 86_400_000.0], "date"), &[0.0]);
+        assert_eq!(axis.tick_labels, vec![tick_label(0.0, ValueType::Date)]);
+        assert_ne!(axis.tick_labels, vec![tick_label(0.0, ValueType::Numeric)]);
     }
 
     #[test]

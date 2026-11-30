@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 use super::plot_spec::AxisMeta;
 use super::tree_bar_track::{
     add_category_track, add_value_track, category_track_width, parse_category_track,
-    parse_value_track, value_track_width, CategoryTrack, ValueTrack,
+    parse_value_track, value_track_width, CategoryTrack, TickSpec, ValueTrack,
 };
 use super::tree_bars::{shows_gridlines, ValueBand};
 use super::tree_category::{append_to, insert_layer};
@@ -49,7 +49,7 @@ pub enum TreeTrack {
     /// One coloured cell per tip and field, on a shared domain.
     Heatmap(HeatmapTrack),
     /// The report's y axis per tip, as bars, arcs, or ramp tiles.
-    Value(ValueTrack),
+    Value(Box<ValueTrack>),
     /// Each tip's category colour as one cell.
     Category(CategoryTrack),
     /// A silhouette on each node of one rank, as a box of fixed size.
@@ -115,7 +115,8 @@ fn parse_track(entry: &Value, index: usize, palette: &[String]) -> Result<TreeTr
         Some("stacked") => parse_stacked_track(entry, palette).map(TreeTrack::Stacked),
         Some("heatmap") => parse_heatmap_track(entry).map(TreeTrack::Heatmap),
         Some("value") => {
-            parse_value_track(entry, &palette_colour(palette, index)).map(TreeTrack::Value)
+            parse_value_track(entry, &palette_colour(palette, index))
+                .map(|track| TreeTrack::Value(Box::new(track)))
         }
         Some("category") => {
             parse_category_track(entry, &palette_colour(palette, index)).map(TreeTrack::Category)
@@ -308,7 +309,11 @@ pub(super) fn draws_axis(
 fn track_draws_axis(track: &TreeTrack) -> bool {
     match track {
         TreeTrack::Stacked(_) => true,
-        TreeTrack::Value(value) => value.axis.is_some() && shows_gridlines(value.display),
+        TreeTrack::Value(value) => {
+            value.axis.is_some()
+                && shows_gridlines(value.display)
+                && value.ticks != TickSpec::Hidden
+        }
         _ => false,
     }
 }
@@ -509,6 +514,36 @@ mod tests {
 
     fn parse(tree: Value) -> Result<Vec<TreeTrack>, String> {
         parse_tree_tracks(&tree, &palette())
+    }
+
+    /// A parsed value track with `ticks` set and an axis attached, as the tree value axis would.
+    fn value_track_with_axis(ticks: Value) -> TreeTrack {
+        let mut tracks = parse(json!({"tracks": [
+            {"kind": "value", "field": "genome_size", "ticks": ticks}
+        ]}))
+        .unwrap();
+        let mut track = tracks.remove(0);
+        if let TreeTrack::Value(value) = &mut track {
+            value.axis = Some(AxisMeta {
+                field: "genome_size".to_string(),
+                label: None,
+                scale: "linear".to_string(),
+                domain: [0.0, 100.0],
+                tick_values: vec![],
+                tick_labels: vec![],
+                value_type: "float".to_string(),
+                tick_label_placement: TickLabelPlacement::OnTick,
+                tick_label_stride: 1,
+                tick_label_max_length: None,
+            });
+        }
+        track
+    }
+
+    #[test]
+    fn track_draws_axis_is_false_when_ticks_are_hidden() {
+        assert!(!track_draws_axis(&value_track_with_axis(json!([]))));
+        assert!(track_draws_axis(&value_track_with_axis(json!(null))));
     }
 
     fn band() -> ValueBand {
@@ -776,11 +811,11 @@ mod tests {
             parse_value_track(&json!({"field": "genome_size", "bar_gap_px": 0}), "#aaaaaa")
                 .unwrap();
         assert_eq!(
-            track_bar_gap(&TreeTrack::Value(inherited), &options),
+            track_bar_gap(&TreeTrack::Value(Box::new(inherited)), &options),
             Some(4.0)
         );
         assert_eq!(
-            track_bar_gap(&TreeTrack::Value(overridden), &options),
+            track_bar_gap(&TreeTrack::Value(Box::new(overridden)), &options),
             Some(0.0)
         );
     }
@@ -862,7 +897,7 @@ mod tests {
             TreeTrack::Category(
                 parse_category_track(&json!({"field": "rank"}), "#aaaaaa").unwrap(),
             ),
-            TreeTrack::Value(value_track),
+            TreeTrack::Value(Box::new(value_track)),
         ];
         let mut spec = empty_spec();
         add_tracks(
@@ -955,12 +990,12 @@ mod tests {
     #[test]
     fn attach_value_axes_gives_each_value_track_its_own_field_axis() {
         let mut tracks = vec![
-            TreeTrack::Value(
+            TreeTrack::Value(Box::new(
                 parse_value_track(&json!({"field": "genome_size"}), "#aaaaaa").unwrap(),
-            ),
-            TreeTrack::Value(
+            )),
+            TreeTrack::Value(Box::new(
                 parse_value_track(&json!({"field": "assembly_span"}), "#aaaaaa").unwrap(),
-            ),
+            )),
             TreeTrack::Category(
                 parse_category_track(&json!({"field": "rank"}), "#aaaaaa").unwrap(),
             ),

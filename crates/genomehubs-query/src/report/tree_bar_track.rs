@@ -12,13 +12,15 @@ use serde_json::{json, Map, Value};
 use super::palette::is_hex_colour;
 use super::plot_spec::AxisMeta;
 use super::tree_bars::{
-    add_ramp_legend, value_band_px, value_marks, ValueBand, DEFAULT_BAR_COLOUR, RAMP_SCALE,
+    add_ramp_legend, value_band_px, value_marks_styled, AxisStyle, GridlineStyle, ValueBand,
+    DEFAULT_BAR_COLOUR, RAMP_SCALE,
 };
 use super::tree_category::{field_colour, insert_layer, node_colour};
 use super::tree_layout::{
     parse_bar_gap_px, parse_error_bar_width, ErrorBarWidth, TreeRenderOptions, ValueDisplay,
 };
 use super::tree_track::{entry_field, parse_width_px, TrackInputs, DEFAULT_TRACK_WIDTH_PX};
+use super::tree_value_axis::with_explicit_ticks;
 
 /// Vega data name prefix of category track cells; the track index is appended.
 const DATA_CATEGORY: &str = "categoryTrack";
@@ -36,6 +38,17 @@ pub enum TrackColour {
     Fixed(String),
 }
 
+/// Which ticks a value track draws, from its `ticks` list.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum TickSpec {
+    /// The axis's own ticks, placed by its `gridlines` count.
+    Default,
+    /// These values in ascending order. Values outside the axis domain are dropped.
+    Values(Vec<f64>),
+    /// No gridlines or tick labels, and no layout space reserved for them.
+    Hidden,
+}
+
 /// A track that draws the report's y axis per tip as bars, arcs, or ramp tiles.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValueTrack {
@@ -51,8 +64,36 @@ pub struct ValueTrack {
     pub(super) error_bar_width: Option<ErrorBarWidth>,
     /// Gap in pixels between this track's bars or arcs; `None` inherits the tree-level `bar_gap_px`.
     pub(super) bar_gap_px: Option<f64>,
+    /// Ticks the axis draws for this track.
+    pub(super) ticks: TickSpec,
+    /// How the gridlines are drawn.
+    pub(super) gridlines: GridlineStyle,
     /// Axis of `field`, set by `attach_value_axes`; `None` when the field has no numeric values.
     pub(super) axis: Option<AxisMeta>,
+}
+
+impl ValueTrack {
+    /// The track's axis with its explicit ticks applied, or unchanged when it sets none.
+    pub(super) fn ticked_axis(&self, axis: &AxisMeta) -> AxisMeta {
+        match &self.ticks {
+            TickSpec::Values(values) => with_explicit_ticks(axis, values),
+            TickSpec::Default | TickSpec::Hidden => axis.clone(),
+        }
+    }
+
+    /// The axis marks this track draws: none when its ticks are hidden.
+    pub(super) fn axis_style(&self) -> AxisStyle {
+        match self.ticks {
+            TickSpec::Hidden => AxisStyle {
+                gridlines: GridlineStyle::Off,
+                ticks: false,
+            },
+            TickSpec::Default | TickSpec::Values(_) => AxisStyle {
+                gridlines: self.gridlines,
+                ticks: true,
+            },
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct CategoryTrack {
@@ -67,7 +108,7 @@ pub struct CategoryTrack {
 }
 
 /// Read a value track from `config`: optional `display`, `width_px`, `colour`, `bar_gap_px`,
-/// and error bar settings (`error_bar_width` or `hide_error_bars`).
+/// error bar settings (`error_bar_width` or `hide_error_bars`), `ticks`, and `gridlines`.
 ///
 /// `palette_colour` is the colour used when `colour` is `"palette"`. A display of
 /// `"none"` is rejected because a track that draws nothing is a configuration error.
@@ -86,8 +127,34 @@ pub(super) fn parse_value_track(
         colour: parse_track_colour(config, palette_colour)?,
         error_bar_width: parse_error_bar_width(config)?,
         bar_gap_px: parse_bar_gap_px(config)?,
+        ticks: parse_ticks(config)?,
+        gridlines: GridlineStyle::parse(optional_str(config, "gridlines")?)?,
         axis: None,
     })
+}
+
+/// Read `ticks`: absent or null keeps the axis's own ticks, an empty list hides them, and a
+/// list of numbers places them.
+fn parse_ticks(config: &Value) -> Result<TickSpec, String> {
+    let Some(entries) = config.get("ticks").filter(|ticks| !ticks.is_null()) else {
+        return Ok(TickSpec::Default);
+    };
+    let entries = entries
+        .as_array()
+        .ok_or("track ticks must be a list of numbers, or an empty list to hide the axis")?;
+    if entries.is_empty() {
+        return Ok(TickSpec::Hidden);
+    }
+    entries
+        .iter()
+        .map(|entry| {
+            entry
+                .as_f64()
+                .filter(|value| value.is_finite())
+                .ok_or_else(|| format!("track ticks must be finite numbers, got {entry}"))
+        })
+        .collect::<Result<Vec<f64>, String>>()
+        .map(TickSpec::Values)
 }
 
 /// Read a category track from `config`: optional `width_px` and `colour`.
@@ -221,17 +288,24 @@ pub(super) fn add_value_track(
         ..*inputs.options
     };
     let suffix = format!("{VALUE_SUFFIX}{index}");
-    value_marks(
+    let ticked = track.ticked_axis(axis);
+    value_marks_styled(
         inputs.tree_nodes,
         inputs.tips,
-        axis,
+        &ticked,
         band,
         &options,
+        track.axis_style(),
         value_colour_of(inputs.tree_nodes, &track.colour),
     )
     .insert_into(spec, &suffix);
     if track.display == ValueDisplay::Ramp {
-        add_ramp_legend(spec, axis, options.ramp, &format!("{RAMP_SCALE}{suffix}"));
+        add_ramp_legend(
+            spec,
+            &ticked,
+            options.ramp,
+            &format!("{RAMP_SCALE}{suffix}"),
+        );
     }
 }
 
@@ -624,5 +698,99 @@ mod tests {
         add_value_track(&mut spec, &inputs, band(), &track, 0);
         assert!(spec["data"].as_array().unwrap().is_empty());
         assert!(spec["marks"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_ticks_absent_or_null_keeps_default_ticks() {
+        let absent = json!({"field": "genome_size"});
+        let null = json!({"field": "genome_size", "ticks": null});
+        for config in [absent, null] {
+            let track = parse_value_track(&config, PALETTE_COLOUR).unwrap();
+            assert!(matches!(track.ticks, TickSpec::Default));
+        }
+    }
+
+    #[test]
+    fn parse_ticks_empty_list_hides_the_axis() {
+        let track = parse_value_track(
+            &json!({"field": "genome_size", "ticks": []}),
+            PALETTE_COLOUR,
+        )
+        .unwrap();
+        assert!(matches!(track.ticks, TickSpec::Hidden));
+    }
+
+    #[test]
+    fn parse_ticks_numeric_list_places_ticks() {
+        let track = parse_value_track(
+            &json!({"field": "genome_size", "ticks": [50, 0.5]}),
+            PALETTE_COLOUR,
+        )
+        .unwrap();
+        assert!(matches!(&track.ticks, TickSpec::Values(values) if values == &vec![50.0, 0.5]));
+    }
+
+    #[test]
+    fn parse_ticks_rejects_non_numeric_entries_and_non_lists() {
+        for ticks in [json!(["fifty"]), json!("all"), json!({"at": 5})] {
+            let config = json!({"field": "genome_size", "ticks": ticks});
+            assert!(parse_value_track(&config, PALETTE_COLOUR).is_err());
+        }
+    }
+
+    #[test]
+    fn parse_value_track_rejects_unknown_gridlines() {
+        let config = json!({"field": "genome_size", "gridlines": "wavy"});
+        assert!(parse_value_track(&config, PALETTE_COLOUR).is_err());
+    }
+
+    #[test]
+    fn ticked_axis_uses_explicit_ticks_within_domain() {
+        let mut track = parse_value_track(
+            &json!({"field": "genome_size", "ticks": [75, 25, 200]}),
+            PALETTE_COLOUR,
+        )
+        .unwrap();
+        track.axis = Some(axis());
+        let ticked = track.ticked_axis(&axis());
+        assert_eq!(ticked.tick_values, vec![25.0, 75.0]);
+        assert_eq!(ticked.tick_labels.len(), 2);
+    }
+
+    #[test]
+    fn ticked_axis_keeps_the_axis_ticks_by_default() {
+        let track = parse_value_track(&json!({"field": "genome_size"}), PALETTE_COLOUR).unwrap();
+        let mut meta = axis();
+        meta.tick_values = vec![0.0, 100.0];
+        meta.tick_labels = vec!["0".into(), "100".into()];
+        assert_eq!(track.ticked_axis(&meta), meta);
+    }
+
+    #[test]
+    fn axis_style_follows_ticks_and_gridlines() {
+        let hidden = parse_value_track(
+            &json!({"field": "genome_size", "ticks": []}),
+            PALETTE_COLOUR,
+        )
+        .unwrap();
+        assert_eq!(
+            hidden.axis_style(),
+            AxisStyle {
+                gridlines: GridlineStyle::Off,
+                ticks: false,
+            }
+        );
+        let dashed = parse_value_track(
+            &json!({"field": "genome_size", "gridlines": "dash"}),
+            PALETTE_COLOUR,
+        )
+        .unwrap();
+        assert_eq!(
+            dashed.axis_style(),
+            AxisStyle {
+                gridlines: GridlineStyle::Dash,
+                ticks: true,
+            }
+        );
     }
 }

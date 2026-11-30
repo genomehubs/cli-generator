@@ -9,7 +9,7 @@ use serde_json::{json, Map, Value};
 
 use super::display::TickLabelPlacement;
 use super::plot_spec::AxisMeta;
-use super::tree_bars::{axis_marks, leaf_number, ValueBand};
+use super::tree_bars::{axis_marks, leaf_number, AxisStyle, ValueBand};
 use super::tree_category::{append_to, insert_layer};
 use super::tree_layout::{parse_bar_gap_px, TreeRenderOptions};
 use super::tree_track::{entry_field, parse_width_px};
@@ -188,7 +188,8 @@ fn add_stacked_axis(
     let Some(axis) = stacked_axis(track.total, largest_total) else {
         return;
     };
-    axis_marks(&axis, band, options).insert_into(spec, &format!("Stacked{index}"));
+    axis_marks(&axis, band, options, AxisStyle::DEFAULT)
+        .insert_into(spec, &format!("Stacked{index}"));
 }
 
 /// Axis for a stacked track's band.

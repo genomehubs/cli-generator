@@ -33,11 +33,13 @@ Each item lists the intended behaviour and any decisions already made. Open ques
 - `ticks: [ ... ]` sets explicit tick positions.
 - `ticks: []` hides the axis.
 - Omitting `ticks` keeps the default ticks.
-- `gridline_style` accepts `none`, `default`, `dash`, or `invert`.
+- `gridlines` accepts `none`, `default`, `dash`, or `invert`.
   - `none`: no gridlines.
   - `default`: the current light grey lines.
   - `dash`: dashed lines.
-  - `invert`: shades the area between all gridlines. The effect is a plain light grey background with white gridlines.
+  - `invert`: fills the axis from its min to its max, out to the ends of the gridlines, with a plain light grey background and white gridlines.
+
+Status: implemented. Explicit ticks outside the axis domain are dropped. Linear and radial `invert` shading is one area covering the full axis, not per-tip strips. Gridline and tick colours are still named constants in `tree_bars.rs`, ready to move into the theme (item 9).
 
 ### 3. Query: compound `count_filter`
 
@@ -85,6 +87,15 @@ Each item lists the intended behaviour and any decisions already made. Open ques
 - Outer rows are labels moved to a new row, further from the coloured arc or rect. Each outer label gets a 2 px underline in its category colour.
 - On polar and ring layouts, labels follow the curvature of the band.
 
+### 9. Theme colours
+
+- Set every tree colour from one theme object, with `light` (the current look) and `dark` presets.
+- Theme roles: background, text, axis text, grid, tick, whisker, default bar, present and absent, credit, ring fill and light, plain category, tree lines, and gridline invert fill.
+- Source: a `theme` object in the tree display config, or a top-level `style` override on the `plot_to_spec` input. The override wins over the config.
+- Explicit per-track colours (`colour`, `colours`) still override the theme.
+- `spec_to_image.py` reads the spec's `background`, so PNG output matches the theme.
+- Until this item lands, colours stay as module constants. Step 2 `invert` uses one grey and white pair, to be moved into the theme.
+
 ---
 
 ## Suggested order
@@ -93,6 +104,7 @@ Each item lists the intended behaviour and any decisions already made. Open ques
 2. Items 3 to 5 (compound filter, tree and PhyloPic changes).
 3. Stacked shapes (item 6) and dot values (item 7).
 4. Category labels (item 8), last because they need the most layout work.
+5. Theme colours (item 9). Pushed to the end by choice. Lands before any further colour constants are added.
 
 ---
 
