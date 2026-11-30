@@ -96,6 +96,12 @@ Status: implemented. Explicit ticks outside the axis domain are dropped. Linear 
 - `spec_to_image.py` reads the spec's `background`, so PNG output matches the theme.
 - Until this item lands, colours stay as module constants. Step 2 `invert` uses one grey and white pair, to be moved into the theme.
 
+### 9a. Gridline width and shared text scale
+
+- `display.tree.gridline_width_px` sets the gridline stroke width in pixels. Default `0.5`. Zero draws no visible lines. Applies to all value and stacked tracks.
+- `display.tree.text_scale` multiplies every tree font size by one ratio: tip labels, tick labels, legend, ring labels, and the credit footer. Default `1`. It applies after `font_size`, `font_scale`, and the fitted default, so one value rescales all text.
+- Both keys are tree-only. The Vega-Lite paths are unchanged. Per-track gridline width is not supported.
+
 ---
 
 ## Suggested order

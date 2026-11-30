@@ -351,9 +351,7 @@ fn polar_metrics(
     let bands = tree_bands(label_px, half, options, value_drawn, track_px);
     let outer = outer_radius(plot.0, plot.1, bands.clone());
     let arc_px = outer * sweep.total_angle.to_radians() / leaf_count.max(1) as f64;
-    let font_px = options
-        .font_size
-        .unwrap_or_else(|| tip_font_for_row(arc_px));
+    let font_px = options.tip_font_px(|| tip_font_for_row(arc_px));
     PolarMetrics {
         bands,
         arc_px,

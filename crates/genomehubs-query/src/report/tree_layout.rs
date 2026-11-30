@@ -258,6 +258,9 @@ pub(super) const DEFAULT_AXIS_FONT_PX: f64 = 11.0;
 /// Default legend label font size in pixels; legend titles are one pixel larger.
 pub(super) const DEFAULT_LEGEND_FONT_PX: f64 = 11.0;
 
+/// Default gridline stroke width in pixels.
+pub(super) const DEFAULT_GRIDLINE_WIDTH_PX: f64 = 0.5;
+
 /// Display options shared by every tree layout.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct TreeRenderOptions {
@@ -293,6 +296,10 @@ pub struct TreeRenderOptions {
     pub axis_font_size: Option<f64>,
     /// Legend label font size in pixels; `None` keeps `DEFAULT_LEGEND_FONT_PX`.
     pub legend_font_size: Option<f64>,
+    /// Gridline stroke width in pixels; `None` keeps `DEFAULT_GRIDLINE_WIDTH_PX`.
+    pub gridline_width_px: Option<f64>,
+    /// Multiplier applied to every tree font size; `None` keeps sizes unchanged.
+    pub text_scale: Option<f64>,
 }
 
 impl TreeRenderOptions {
@@ -304,14 +311,29 @@ impl TreeRenderOptions {
         }
     }
 
-    /// Tick label font size in pixels for value axes.
-    pub fn axis_font_px(&self) -> f64 {
-        self.axis_font_size.unwrap_or(DEFAULT_AXIS_FONT_PX)
+    /// Multiplier applied to every tree font size, defaulting to `1.0`.
+    pub fn text_ratio(&self) -> f64 {
+        self.text_scale.unwrap_or(1.0)
     }
 
-    /// Legend label font size in pixels.
+    /// Tip label font size in pixels: `font_size` when set, otherwise `fitted()`, times `text_ratio`.
+    pub fn tip_font_px(&self, fitted: impl FnOnce() -> f64) -> f64 {
+        self.font_size.unwrap_or_else(fitted) * self.text_ratio()
+    }
+
+    /// Tick label font size in pixels for value axes, times `text_ratio`.
+    pub fn axis_font_px(&self) -> f64 {
+        self.axis_font_size.unwrap_or(DEFAULT_AXIS_FONT_PX) * self.text_ratio()
+    }
+
+    /// Legend label font size in pixels, times `text_ratio`.
     pub fn legend_font_px(&self) -> f64 {
-        self.legend_font_size.unwrap_or(DEFAULT_LEGEND_FONT_PX)
+        self.legend_font_size.unwrap_or(DEFAULT_LEGEND_FONT_PX) * self.text_ratio()
+    }
+
+    /// Gridline stroke width in pixels, defaulting to `DEFAULT_GRIDLINE_WIDTH_PX`.
+    pub fn gridline_width(&self) -> f64 {
+        self.gridline_width_px.unwrap_or(DEFAULT_GRIDLINE_WIDTH_PX)
     }
 
     /// Whether tip labels are hidden, which is the case when their width is zero.
@@ -431,6 +453,16 @@ pub fn resolve_dot_size_px(value: Option<f64>) -> Result<Option<f64>, String> {
         Some(px) if px.is_finite() && px > 0.0 => Ok(Some(px)),
         Some(px) => Err(format!("dot_size_px must be positive, got {px}")),
     }
+}
+
+/// Resolve `gridline_width_px` in pixels; a value must be finite and not negative. Zero hides gridlines.
+pub fn resolve_gridline_width_px(value: Option<f64>) -> Result<Option<f64>, String> {
+    resolve_non_negative_px("gridline_width_px", value)
+}
+
+/// Resolve `text_scale`, a multiplier on every tree font size; a value must be finite and positive.
+pub fn resolve_text_scale(value: Option<f64>) -> Result<Option<f64>, String> {
+    value.map(|scale| positive(scale, "text_scale")).transpose()
 }
 
 /// Check that `value`, if set, is finite and not negative; `name` labels the error.
@@ -822,6 +854,55 @@ mod tests {
             let error = resolve_text_size_px(Some(size), "legend_font_size").unwrap_err();
             assert!(error.contains("legend_font_size"), "{error}");
         }
+    }
+
+    #[test]
+    fn gridline_width_defaults_to_half_a_pixel_and_resolves_non_negative() {
+        assert_eq!(TreeRenderOptions::default().gridline_width(), 0.5);
+        assert_eq!(resolve_gridline_width_px(None), Ok(None));
+        assert_eq!(resolve_gridline_width_px(Some(0.0)), Ok(Some(0.0)));
+        assert_eq!(resolve_gridline_width_px(Some(2.0)), Ok(Some(2.0)));
+        assert!(resolve_gridline_width_px(Some(-1.0)).is_err());
+        assert!(resolve_gridline_width_px(Some(f64::NAN)).is_err());
+    }
+
+    #[test]
+    fn text_scale_defaults_to_one_and_resolves_positive_values() {
+        assert_eq!(TreeRenderOptions::default().text_ratio(), 1.0);
+        assert_eq!(resolve_text_scale(None), Ok(None));
+        assert_eq!(resolve_text_scale(Some(1.5)), Ok(Some(1.5)));
+        assert!(resolve_text_scale(Some(0.0)).is_err());
+        assert!(resolve_text_scale(Some(-2.0)).is_err());
+        assert!(resolve_text_scale(Some(f64::INFINITY)).is_err());
+    }
+
+    #[test]
+    fn text_scale_multiplies_axis_and_legend_sizes() {
+        let options = TreeRenderOptions {
+            axis_font_size: Some(14.0),
+            legend_font_size: Some(16.0),
+            text_scale: Some(0.5),
+            ..TreeRenderOptions::default()
+        };
+
+        assert_eq!(options.axis_font_px(), 7.0);
+        assert_eq!(options.legend_font_px(), 8.0);
+    }
+
+    #[test]
+    fn tip_font_px_scales_explicit_and_fitted_sizes() {
+        let explicit = TreeRenderOptions {
+            font_size: Some(10.0),
+            text_scale: Some(2.0),
+            ..TreeRenderOptions::default()
+        };
+        let fitted = TreeRenderOptions {
+            text_scale: Some(2.0),
+            ..TreeRenderOptions::default()
+        };
+
+        assert_eq!(explicit.tip_font_px(|| 99.0), 20.0);
+        assert_eq!(fitted.tip_font_px(|| 6.0), 12.0);
     }
 
     #[test]

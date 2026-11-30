@@ -43,7 +43,7 @@ const DATA_CREDITS: &str = "phylopicCredits";
 const CREDIT_PREFIX: &str = "Silhouettes via PhyloPic: ";
 /// Distance in pixels of the credit footer from the left and bottom edges.
 const CREDIT_INSET_PX: f64 = 4.0;
-/// Font size in pixels of the credit footer.
+/// Font size in pixels of the credit footer before `text_scale` is applied.
 const CREDIT_FONT_PX: f64 = 9.0;
 /// Colour of the credit footer text.
 const CREDIT_COLOUR: &str = "#666666";
@@ -448,11 +448,12 @@ pub(super) fn add_phylopics(
     let data_name = format!("{DATA_IMAGES}{index}");
     insert_layer(spec, &data_name, rows, image_mark(&data_name), usize::MAX);
     let images: Vec<&PhylopicImage> = placed.iter().map(|(image, _)| image).collect();
-    add_credits(spec, &images, track.credits);
+    let credit_px = CREDIT_FONT_PX * inputs.options.text_ratio();
+    add_credits(spec, &images, track.credits, credit_px);
 }
 
 /// Show the credits of `images` as `mode` says: a strip below the tree, or legend rows in data.
-fn add_credits(spec: &mut Value, images: &[&PhylopicImage], mode: CreditMode) {
+fn add_credits(spec: &mut Value, images: &[&PhylopicImage], mode: CreditMode, credit_px: f64) {
     let lines: BTreeSet<String> = images
         .iter()
         .filter(|image| mode.includes(image))
@@ -462,7 +463,7 @@ fn add_credits(spec: &mut Value, images: &[&PhylopicImage], mode: CreditMode) {
         return;
     }
     match mode {
-        CreditMode::Footer | CreditMode::Required => add_footer(spec, &lines),
+        CreditMode::Footer | CreditMode::Required => add_footer(spec, &lines, credit_px),
         CreditMode::Legend => add_legend(spec, &lines),
         CreditMode::Hidden => {}
     }
@@ -471,11 +472,11 @@ fn add_credits(spec: &mut Value, images: &[&PhylopicImage], mode: CreditMode) {
 /// Grow the canvas by a strip below the tree, and draw the credit `lines` in it.
 ///
 /// The tree keeps its place at the top, so the strip never overlaps the tips or their labels.
-fn add_footer(spec: &mut Value, lines: &BTreeSet<String>) {
+fn add_footer(spec: &mut Value, lines: &BTreeSet<String>, credit_px: f64) {
     let Some(tree_height) = spec.get("height").and_then(Value::as_f64) else {
         return;
     };
-    let canvas_height = tree_height + CREDIT_FONT_PX + 2.0 * CREDIT_INSET_PX;
+    let canvas_height = tree_height + credit_px + 2.0 * CREDIT_INSET_PX;
     spec["height"] = json!(canvas_height);
     let text = format!(
         "{CREDIT_PREFIX}{}",
@@ -487,7 +488,13 @@ fn add_footer(spec: &mut Value, lines: &BTreeSet<String>) {
     );
     let footer =
         vec![json!({"x": CREDIT_INSET_PX, "y": canvas_height - CREDIT_INSET_PX, "text": text})];
-    insert_layer(spec, DATA_CREDITS, footer, credit_mark(), usize::MAX);
+    insert_layer(
+        spec,
+        DATA_CREDITS,
+        footer,
+        credit_mark(credit_px),
+        usize::MAX,
+    );
 }
 
 /// Write the credit `lines` as rows of the `phylopicCredits` data, for a legend the caller draws.
@@ -636,7 +643,7 @@ fn image_mark(data_name: &str) -> Value {
 }
 
 /// Vega mark that draws the credit footer line.
-fn credit_mark() -> Value {
+fn credit_mark(font_px: f64) -> Value {
     json!({
         "type": "text",
         "from": {"data": DATA_CREDITS},
@@ -645,7 +652,7 @@ fn credit_mark() -> Value {
             "y": {"field": "y"},
             "text": {"field": "text"},
             "baseline": {"value": "bottom"},
-            "fontSize": {"value": CREDIT_FONT_PX},
+            "fontSize": {"value": font_px},
             "fill": {"value": CREDIT_COLOUR}
         }}
     })

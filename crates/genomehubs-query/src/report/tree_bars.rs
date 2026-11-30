@@ -39,7 +39,6 @@ const INVERT_GRID_COLOUR: &str = "#ffffff";
 const INVERT_SHADE_COLOUR: &str = "#eeeeee";
 /// Dash pattern of gridlines under the `dash` style, in pixels.
 const DASH_PATTERN_PX: [f64; 2] = [4.0, 3.0];
-const GRID_WIDTH_PX: f64 = 0.5;
 const TICK_COLOUR: &str = "#666666";
 /// Gap between a straight band's tick labels and the end of its gridlines, in pixels.
 pub(super) const TICK_OFFSET_PX: f64 = 3.0;
@@ -905,7 +904,13 @@ pub(super) fn axis_marks(
 ) -> ValueMarks {
     let font_px = options.axis_font_px();
     ValueMarks {
-        grid: grid_rows(axis, band, font_px, axis_style.gridlines),
+        grid: grid_rows(
+            axis,
+            band,
+            font_px,
+            axis_style.gridlines,
+            options.gridline_width(),
+        ),
         grid_dash: axis_style.gridlines == GridlineStyle::Dash,
         ticks: if axis_style.ticks {
             tick_rows(axis, band, font_px)
@@ -926,7 +931,15 @@ fn shade_row(band: ValueBand, font_px: f64) -> Value {
 }
 
 /// Gridline rows for every tick value that can be placed on the axis; none when `style` is `Off`.
-fn grid_rows(axis: &AxisMeta, band: ValueBand, font_px: f64, style: GridlineStyle) -> Vec<Value> {
+///
+/// Each row is stroked `width_px` wide.
+fn grid_rows(
+    axis: &AxisMeta,
+    band: ValueBand,
+    font_px: f64,
+    style: GridlineStyle,
+    width_px: f64,
+) -> Vec<Value> {
     if style == GridlineStyle::Off {
         return Vec::new();
     }
@@ -942,7 +955,7 @@ fn grid_rows(axis: &AxisMeta, band: ValueBand, font_px: f64, style: GridlineStyl
             json!({
                 "path": band.shape.grid_path(band.offset(fraction), band.gridline_reach_px(font_px)),
                 "colour": colour,
-                "width": GRID_WIDTH_PX,
+                "width": width_px,
             })
         })
         .collect()
@@ -1165,6 +1178,33 @@ mod tests {
         assert_eq!(cap_half_px(band, ErrorBarWidth::Px(10.0)), Some(5.0));
         assert_eq!(cap_half_px(band, ErrorBarWidth::Px(1.0)), None);
         assert_eq!(cap_half_px(band, ErrorBarWidth::Px(0.0)), None);
+    }
+
+    #[test]
+    fn grid_rows_stroke_at_the_configured_width() {
+        let axis = AxisMeta {
+            tick_values: vec![0.0, 50.0, 100.0],
+            ..axis("linear", [0.0, 100.0])
+        };
+
+        let rows = grid_rows(&axis, linear_band(), 11.0, GridlineStyle::Solid, 2.0);
+
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| row["width"] == 2.0), "{rows:?}");
+    }
+
+    #[test]
+    fn grid_rows_default_width_comes_from_the_options() {
+        let axis = AxisMeta {
+            tick_values: vec![50.0],
+            ..axis("linear", [0.0, 100.0])
+        };
+        let width = options(ValueDisplay::Bar, false).gridline_width();
+
+        let rows = grid_rows(&axis, linear_band(), 11.0, GridlineStyle::Solid, width);
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["width"], 0.5);
     }
 
     #[test]

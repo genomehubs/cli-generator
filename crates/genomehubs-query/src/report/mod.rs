@@ -233,6 +233,14 @@ fn tree_render_options(
             tree_layout::optional_number(tree, "legend_font_size")?,
             "legend_font_size",
         )?,
+        gridline_width_px: tree_layout::resolve_gridline_width_px(tree_layout::optional_number(
+            tree,
+            "gridline_width_px",
+        )?)?,
+        text_scale: tree_layout::resolve_text_scale(tree_layout::optional_number(
+            tree,
+            "text_scale",
+        )?)?,
         ramp: tree_ramp::parse_ramp_colours(tree.get("ramp").and_then(|ramp| ramp.get("colours")))?,
         track_gap_px: tree_layout::resolve_track_gap_px(tree_layout::optional_number(
             tree,
@@ -382,6 +390,7 @@ fn dots_repeat_category_track(
 /// `label_orientation` is `"flip"` (default) or `"continuous"`. It applies to `"circ"`, `"radial"`, and `"ring"`.
 /// `font_size` sets label size in pixels, and `font_scale` sets it as a share of the shorter canvas side. Set at most one.
 /// `axis_font_size` sets the tick label size in pixels for value and stacked tracks, and `legend_font_size` sets the legend label size in pixels. Both default to `11`.
+/// `gridline_width_px` sets the gridline stroke width in pixels (default `0.5`). `text_scale` multiplies every tree font size (default `1`).
 /// When neither is set on `display.tree`, the top-level `display.font_size` is used in pixels.
 /// `value_display` is `"bar"` (default), `"arc"` (falls back to `"bar"` on `"rect"`), `"ramp"`, or `"none"`. It draws the spec's `y` axis as bars, arcs, or a colour ramp with a legend.
 /// `tip_label_width` caps tip label width in pixels; `0` hides tip labels. `error_bar_width` sets the length in pixels of the min and max markers on value bar error bars: `0` draws no error bars, `1` draws a bare line, and unset keeps markers as tall as the bar. `hide_error_bars: true` is the same as `error_bar_width: 0`.
@@ -3944,6 +3953,34 @@ mod tests {
         assert_eq!(out["config"]["legend"]["labelFontSize"], 16.0);
         let ticks = find_mark_from(&out, "valueTicks").expect("tick mark in spec");
         assert_eq!(ticks["encode"]["enter"]["fontSize"]["value"], 14.0);
+    }
+
+    #[test]
+    fn text_scale_and_gridline_width_reach_the_spec() {
+        let out = tree_vega_for(serde_json::json!({
+            "tracks": [{"kind": "stacked", "fields": ["genome_size"]}],
+            "axis_font_size": 14,
+            "legend_font_size": 16,
+            "text_scale": 0.5,
+            "gridline_width_px": 2
+        }));
+
+        assert_eq!(out["config"]["legend"]["labelFontSize"], 8.0);
+        let ticks = find_mark_from(&out, "valueTicks").expect("tick mark in spec");
+        assert_eq!(ticks["encode"]["enter"]["fontSize"]["value"], 7.0);
+        let grid_rows: Vec<&serde_json::Value> = out["data"]
+            .as_array()
+            .expect("data array")
+            .iter()
+            .filter(|set| {
+                set["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("valueGrid"))
+            })
+            .flat_map(|set| set["values"].as_array().expect("grid values"))
+            .collect();
+        assert!(!grid_rows.is_empty(), "gridline rows in spec");
+        assert!(grid_rows.iter().all(|row| row["width"] == 2.0));
     }
 
     #[test]

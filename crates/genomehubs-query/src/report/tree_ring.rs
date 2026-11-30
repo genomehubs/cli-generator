@@ -106,7 +106,7 @@ pub fn ring_tree_vega(
             json!({ "d": arc_path(arc, centre), "colour": colour })
         })
         .collect();
-    let font_px = options.font_size.unwrap_or(DEFAULT_RING_FONT_PX);
+    let font_px = options.tip_font_px(|| DEFAULT_RING_FONT_PX);
     let labels = ring_labels(
         tree_nodes,
         &arcs,

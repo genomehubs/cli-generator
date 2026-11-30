@@ -160,9 +160,7 @@ pub fn rect_tree_vega(
         options.axis_font_px(),
         tick_label_px,
     );
-    let font_size = options
-        .font_size
-        .unwrap_or_else(|| tip_font_size(tree_height, leaf_count));
+    let font_size = options.tip_font_px(|| tip_font_size(tree_height, leaf_count));
     let cap_px = label_cap_px(options.tip_label_width, plot_width, AUTO_LABEL_SHARE);
     let labels = fit_tip_labels(tree_nodes, &leaves, font_size, cap_px);
     // Ticks sit below the lowest tip, so the tree reserves their space instead of the band.
