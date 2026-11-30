@@ -18,7 +18,7 @@ use super::tree_bar_track::{
     add_category_track, add_value_track, category_track_width, parse_category_track,
     parse_value_track, value_track_width, CategoryTrack, ValueTrack,
 };
-use super::tree_bars::ValueBand;
+use super::tree_bars::{shows_gridlines, ValueBand};
 use super::tree_category::{append_to, insert_layer};
 use super::tree_heatmap::{add_heatmap, parse_heatmap_track, HeatmapTrack};
 use super::tree_layout::{parse_bar_gap_px, TreeRenderOptions};
@@ -279,15 +279,9 @@ pub(super) fn phylopic_track(tracks: &[TreeTrack]) -> Option<(usize, &PhylopicTr
         })
 }
 
-/// Reject `rotate` on a `phylopic` track unless `style` has a radial angle: `circ`, `radial`, or `ring`.
-pub(super) fn check_phylopic_rotation(tracks: &[TreeTrack], style: &str) -> Result<(), String> {
-    let rotates = phylopic_track(tracks).is_some_and(|(_, track)| track.rotate);
-    if rotates && !matches!(style, "circ" | "radial" | "ring") {
-        return Err(format!(
-            "phylopic rotate applies to tree_style \"circ\", \"radial\" or \"ring\", not \"{style}\""
-        ));
-    }
-    Ok(())
+/// Whether a `phylopic` track that rotates draws turned images on `style`: `circ`, `radial`, or `ring`.
+pub(super) fn style_turns_images(style: &str) -> bool {
+    matches!(style, "circ" | "radial" | "ring")
 }
 
 /// Whether `tracks` includes a value track, which draws the y axis in place of the legacy value band.
@@ -295,6 +289,28 @@ pub(super) fn has_value_track(tracks: &[TreeTrack]) -> bool {
     tracks
         .iter()
         .any(|track| matches!(track, TreeTrack::Value(_)))
+}
+
+/// Whether any axis with gridlines is drawn on a straight band, so the tree needs room for its labels.
+///
+/// `legacy_axis_drawn` says whether the legacy value band draws its axis. A stacked track always
+/// draws one when it has straight bands, and a value track draws one when it has an axis and gridlines.
+pub(super) fn draws_axis(
+    tracks: &[TreeTrack],
+    options: &TreeRenderOptions,
+    legacy_axis_drawn: bool,
+) -> bool {
+    let legacy_drawn = legacy_axis_drawn && shows_gridlines(options.value_display);
+    legacy_drawn || tracks.iter().any(track_draws_axis)
+}
+
+/// Whether `track` draws an axis with gridlines on a straight band.
+fn track_draws_axis(track: &TreeTrack) -> bool {
+    match track {
+        TreeTrack::Stacked(_) => true,
+        TreeTrack::Value(value) => value.axis.is_some() && shows_gridlines(value.display),
+        _ => false,
+    }
 }
 
 /// The y axis for the legacy value band, drawn only when no value track is configured.
@@ -355,7 +371,15 @@ pub(super) fn add_tracks(
                 add_binary(spec, inputs.tree_nodes, inputs.tips, band, binary, index);
             }
             TreeTrack::Stacked(stacked) => {
-                add_stacked(spec, inputs.tree_nodes, inputs.tips, band, stacked, index);
+                add_stacked(
+                    spec,
+                    inputs.tree_nodes,
+                    inputs.tips,
+                    band,
+                    stacked,
+                    inputs.options,
+                    index,
+                );
             }
             TreeTrack::Heatmap(heatmap) => {
                 add_heatmap(spec, inputs.tree_nodes, inputs.tips, band, heatmap, index);
@@ -503,25 +527,12 @@ mod tests {
         json!({"data": [], "marks": [], "scales": [], "legends": []})
     }
 
-    fn rotated_phylopic() -> Vec<TreeTrack> {
-        parse(json!({"tracks": [{"kind": "phylopic", "rank": "genus", "rotate": true}]})).unwrap()
-    }
-
     #[test]
-    fn check_phylopic_rotation_allows_radial_styles_only() {
-        let tracks = rotated_phylopic();
-        assert!(check_phylopic_rotation(&tracks, "circ").is_ok());
-        assert!(check_phylopic_rotation(&tracks, "radial").is_ok());
-        assert!(check_phylopic_rotation(&tracks, "ring").is_ok());
-        let error = check_phylopic_rotation(&tracks, "rect").unwrap_err();
-        assert!(error.contains("\"rect\""), "{error}");
-    }
-
-    #[test]
-    fn check_phylopic_rotation_ignores_unrotated_or_absent_tracks() {
-        let unrotated = parse(json!({"tracks": [{"kind": "phylopic", "rank": "genus"}]})).unwrap();
-        assert!(check_phylopic_rotation(&unrotated, "rect").is_ok());
-        assert!(check_phylopic_rotation(&[], "rect").is_ok());
+    fn style_turns_images_for_radial_styles_only() {
+        assert!(style_turns_images("circ"));
+        assert!(style_turns_images("radial"));
+        assert!(style_turns_images("ring"));
+        assert!(!style_turns_images("rect"));
     }
 
     #[test]

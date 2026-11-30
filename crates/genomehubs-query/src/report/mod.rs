@@ -225,6 +225,14 @@ fn tree_render_options(
             tree,
             "bar_gap_px",
         )?)?,
+        axis_font_size: tree_layout::resolve_text_size_px(
+            tree_layout::optional_number(tree, "axis_font_size")?,
+            "axis_font_size",
+        )?,
+        legend_font_size: tree_layout::resolve_text_size_px(
+            tree_layout::optional_number(tree, "legend_font_size")?,
+            "legend_font_size",
+        )?,
         ramp: tree_ramp::parse_ramp_colours(tree.get("ramp").and_then(|ramp| ramp.get("colours")))?,
         track_gap_px: tree_layout::resolve_track_gap_px(tree_layout::optional_number(
             tree,
@@ -373,12 +381,13 @@ fn dots_repeat_category_track(
 /// `band_order` is `["label", "value"]` (default) or `["value", "label"]`, the tip-side bands listed from the tips outward. It applies to `"rect"`, `"circ"`, and `"radial"`; `"ring"` has no tip labels.
 /// `label_orientation` is `"flip"` (default) or `"continuous"`. It applies to `"circ"`, `"radial"`, and `"ring"`.
 /// `font_size` sets label size in pixels, and `font_scale` sets it as a share of the shorter canvas side. Set at most one.
+/// `axis_font_size` sets the tick label size in pixels for value and stacked tracks, and `legend_font_size` sets the legend label size in pixels. Both default to `11`.
 /// When neither is set on `display.tree`, the top-level `display.font_size` is used in pixels.
 /// `value_display` is `"bar"` (default), `"arc"` (falls back to `"bar"` on `"rect"`), `"ramp"`, or `"none"`. It draws the spec's `y` axis as bars, arcs, or a colour ramp with a legend.
 /// `tip_label_width` caps tip label width in pixels; `0` hides tip labels. `error_bar_width` sets the length in pixels of the min and max markers on value bar error bars: `0` draws no error bars, `1` draws a bare line, and unset keeps markers as tall as the bar. `hide_error_bars: true` is the same as `error_bar_width: 0`.
 /// `bar_gap_px` sets the gap between adjacent bars or arcs in pixels; `0` fills the row and unset keeps the default fill. `ramp.colours` is a two-colour hex array (low, high) for value ramp tiles and heatmaps.
 /// `tracks` is an optional list of tip tracks, drawn in list order in every layout. Each band sits beside the tips, before the value band. Each entry has a `kind`. `"binary"` has a required `field` and optional `colours` (a two-colour array: present, absent) and `width_px`; it draws one present/absent cell per tip. `"stacked"` has a required `fields` list and optional `width_px`, `total`, or `max_total`; each entry is a field name or an object with `field`, `label`, and `colour` (`name` and `color` are aliases). It draws one bar per tip, split by field share. `"heatmap"` has a required `fields` list and optional `width_px`, `scale` (`"linear"`, `"log10"`, `"log2"`, or `"sqrt"`), `min`, `max` (which override the data extremes; `min` must be below `max`), and `colours` (a two-colour hex array); it draws one coloured cell per tip and field on one shared domain, with one colour ramp legend whose title wraps the field names. `"value"` draws the spec's `y` axis per tip, with optional `display` (`"bar"` default, `"arc"`, or `"ramp"`), `width_px` (defaults to a share of the layout), `colour` (`"category"` default, `"palette"`, or a `#rrggbb` colour), `bar_gap_px`, `hide_error_bars`, and `error_bar_width` (per-track overrides of the top-level options); a ramp track adds its own legend. `"category"` draws each tip's category colour as one cell, with optional `width_px`, `colour` (same options), `bin_count`, and `show_other`. When any `"value"` track is listed, it replaces the legacy `value_display` band, and a `"value"` track needs a `y` axis.
-/// A `"phylopic"` track has a required `rank` and optional `size_px` (default `16`). It draws the PhyloPic image stored on each node of that rank, so it needs images attached from the API. It is supported on every tree style, and at most one is allowed per tree. `rotate: true` turns each image to point outward; it applies to `"circ"`, `"radial"`, and `"ring"` only, and errors on other styles. `scale_on_rotate: false` keeps turned images at their upright size instead of shrinking them to fit; it needs `rotate: true`.
+/// A `"phylopic"` track has a required `rank` and optional `size_px` (default `16`). It draws the PhyloPic image stored on each node of that rank, so it needs images attached from the API. It is supported on every tree style, and at most one is allowed per tree. `rotate: true` turns each image to point outward on `"circ"`, `"radial"`, and `"ring"` trees, at a fixed size. On other styles `rotate` is ignored and images stay upright.
 /// The tip bands (tracks, label, and value band) must fit within 90% of the space beside the tips; a larger budget is an error.
 /// Circular layouts reserve space for axis labels when gridlines are drawn, unless `total_angle` is explicitly `360`.
 /// A spec without `treeNodes` yields an empty tree sized from `display`.
@@ -429,9 +438,6 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
         Ok(track) => track,
         Err(e) => return serde_json::json!({"error": e}).to_string(),
     };
-    if let Err(e) = tree_track::check_phylopic_rotation(&tracks, style) {
-        return serde_json::json!({"error": e}).to_string();
-    }
     let value_axis = match y_axis_meta(spec_val) {
         Ok(axis) => axis,
         Err(e) => return serde_json::json!({"error": e}).to_string(),
@@ -517,6 +523,7 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
     };
     match rendered {
         Ok(mut spec) => {
+            spec["config"] = legend_config(options.legend_font_px());
             tree_category::add_category_legend(
                 &mut spec,
                 &legend,
@@ -533,6 +540,16 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
         }
         Err(e) => serde_json::json!({"error": e}).to_string(),
     }
+}
+
+/// Vega config that sets legend label and title sizes; the title is one pixel larger than the labels.
+fn legend_config(label_px: f64) -> serde_json::Value {
+    serde_json::json!({
+        "legend": {
+            "labelFontSize": label_px,
+            "titleFontSize": label_px + 1.0
+        }
+    })
 }
 
 /// Plan the PhyloPic images of a tree `PlotSpec` that has a `phylopic` track.
@@ -564,7 +581,6 @@ pub fn tree_phylopic_plan(
     let Some((track_index, track)) = tree_track::phylopic_track(&tracks) else {
         return Ok(None);
     };
-    tree_track::check_phylopic_rotation(&tracks, style)?;
     let options = tree_render_options(display, tree, style, width, height)?;
     let no_nodes = serde_json::Map::new();
     let tree_nodes = spec_val
@@ -616,11 +632,19 @@ pub fn tree_phylopic_plan(
 
 /// Whether the spec's `phylopic` track turns its images, so their SVG markup must be attached.
 ///
-/// Reads the track's `rotate` key directly. Invalid tracks report as not rotating; `tree_phylopic_plan` reports them.
+/// Reads the track's `rotate` key and the tree style directly. Only radial styles turn images, so other
+/// styles need no markup. Invalid tracks report as not rotating; `tree_phylopic_plan` reports them.
 pub fn tree_phylopic_rotates(spec_val: &serde_json::Value) -> bool {
     let tree = spec_val
         .pointer("/display/tree")
         .unwrap_or(&serde_json::Value::Null);
+    let style = tree
+        .get("tree_style")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("rect");
+    if !tree_track::style_turns_images(style) {
+        return false;
+    }
     tree.get("tracks")
         .and_then(serde_json::Value::as_array)
         .and_then(|tracks| {
@@ -3792,15 +3816,17 @@ mod tests {
     }
 
     #[test]
-    fn tree_phylopic_rotates_reads_the_phylopic_track() {
-        let spec = |track: serde_json::Value| serde_json::json!({"display": {"tree": {"tracks": [track]}}});
-        assert!(tree_phylopic_rotates(&spec(
-            serde_json::json!({"kind": "phylopic", "rank": "genus", "rotate": true})
-        )));
+    fn tree_phylopic_rotates_reads_the_phylopic_track_on_radial_styles() {
+        let spec = |style: &str, track: serde_json::Value| serde_json::json!({"display": {"tree": {"tree_style": style, "tracks": [track]}}});
+        let rotating = serde_json::json!({"kind": "phylopic", "rank": "genus", "rotate": true});
+        assert!(tree_phylopic_rotates(&spec("circ", rotating.clone())));
+        assert!(!tree_phylopic_rotates(&spec("rect", rotating)));
         assert!(!tree_phylopic_rotates(&spec(
+            "circ",
             serde_json::json!({"kind": "phylopic", "rank": "genus"})
         )));
         assert!(!tree_phylopic_rotates(&spec(
+            "circ",
             serde_json::json!({"kind": "value"})
         )));
         assert!(!tree_phylopic_rotates(&serde_json::json!({})));
@@ -3874,6 +3900,50 @@ mod tests {
             }}
         });
         serde_json::from_str(&plot_spec_to_render_json(&spec.to_string())).unwrap()
+    }
+
+    /// Find the first object whose `from.data` starts with `prefix`, searching the spec depth first.
+    fn find_mark_from<'a>(
+        value: &'a serde_json::Value,
+        prefix: &str,
+    ) -> Option<&'a serde_json::Value> {
+        match value {
+            serde_json::Value::Object(map) => {
+                let data = map
+                    .get("from")
+                    .and_then(|from| from.get("data"))
+                    .and_then(serde_json::Value::as_str);
+                if data.is_some_and(|name| name.starts_with(prefix)) {
+                    return Some(value);
+                }
+                map.values().find_map(|child| find_mark_from(child, prefix))
+            }
+            serde_json::Value::Array(items) => {
+                items.iter().find_map(|item| find_mark_from(item, prefix))
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn legend_config_sets_label_and_one_pixel_larger_title() {
+        let config = legend_config(11.0);
+
+        assert_eq!(config["legend"]["labelFontSize"], 11.0);
+        assert_eq!(config["legend"]["titleFontSize"], 12.0);
+    }
+
+    #[test]
+    fn axis_and_legend_font_sizes_reach_the_spec() {
+        let out = tree_vega_for(serde_json::json!({
+            "tracks": [{"kind": "stacked", "fields": ["genome_size"]}],
+            "axis_font_size": 14,
+            "legend_font_size": 16
+        }));
+
+        assert_eq!(out["config"]["legend"]["labelFontSize"], 16.0);
+        let ticks = find_mark_from(&out, "valueTicks").expect("tick mark in spec");
+        assert_eq!(ticks["encode"]["enter"]["fontSize"]["value"], 14.0);
     }
 
     #[test]

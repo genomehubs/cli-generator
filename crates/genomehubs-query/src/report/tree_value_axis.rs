@@ -224,7 +224,7 @@ fn date_label(ms: f64) -> String {
 }
 
 /// Compact number: SI prefixes from `1e3` up (`1.22G`), scientific below `1e-3`, whole numbers unpadded, otherwise two decimals.
-fn format_number(value: f64) -> String {
+pub(super) fn format_number(value: f64) -> String {
     let magnitude = value.abs();
     if magnitude != 0.0 && magnitude < 1e-3 {
         return format!("{value:.2e}");

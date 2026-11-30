@@ -11,8 +11,8 @@ use serde_json::{json, Map, Value};
 
 use super::plot_spec::AxisMeta;
 use super::tree_bars::{
-    bar_thickness_px, category_bar_colour, tree_bands, value_marks, BandShape, ValueBand,
-    ValueMarks,
+    bar_thickness_px, category_bar_colour, longest_label_px, shows_gridlines, tree_bands,
+    value_marks, BandShape, ValueBand, ValueMarks, TICK_OFFSET_PX,
 };
 use super::tree_category::{category_marks, link_rows, parent_by_child, BoxShape};
 use super::tree_layout::{
@@ -20,7 +20,10 @@ use super::tree_layout::{
     tip_aligned_depths, truncate_label, ultrametric_depths, BandKind, TipAlignment, TreeBands,
     TreeLayoutNode, TreeRenderOptions, AUTO_LABEL_SHARE,
 };
-use super::tree_track::{add_tracks, legacy_value_axis, track_widths, TrackInputs, TreeTrack};
+use super::tree_stacked::{largest_tip_total, stacked_axis};
+use super::tree_track::{
+    add_tracks, draws_axis, legacy_value_axis, track_widths, TrackInputs, TreeTrack,
+};
 
 /// Pixel margin between the plot edge and the outermost root, tips, and label band.
 pub(super) const PADDING_PX: f64 = 10.0;
@@ -147,17 +150,26 @@ pub fn rect_tree_vega(
     let nodes = layout_nodes_from_tree_nodes(tree_nodes);
     let leaves = leaf_ids(&nodes);
     let leaf_count = leaves.len();
+    let legacy_axis = legacy_value_axis(value_axis, tracks);
+    let has_axis = draws_axis(tracks, &options, legacy_axis.is_some());
+    let tick_label_px = longest_tick_label_px(legacy_axis, tracks, tree_nodes, &leaves, &options);
+    let tree_height = rect_tree_height(
+        plot_height,
+        leaf_count,
+        has_axis,
+        options.axis_font_px(),
+        tick_label_px,
+    );
     let font_size = options
         .font_size
-        .unwrap_or_else(|| tip_font_size(plot_height, leaf_count));
+        .unwrap_or_else(|| tip_font_size(tree_height, leaf_count));
     let cap_px = label_cap_px(options.tip_label_width, plot_width, AUTO_LABEL_SHARE);
     let labels = fit_tip_labels(tree_nodes, &leaves, font_size, cap_px);
-    // Ticks sit below the lowest tip, so the rectangular layout reserves no axis band.
+    // Ticks sit below the lowest tip, so the tree reserves their space instead of the band.
     let band_options = TreeRenderOptions {
         reserve_axis_labels: false,
         ..options
     };
-    let legacy_axis = legacy_value_axis(value_axis, tracks);
     let bands = tree_bands(
         label_band_px(labels.widest_px),
         plot_width,
@@ -169,7 +181,7 @@ pub fn rect_tree_vega(
     let rect_nodes = layout_rectangular(
         &nodes,
         plot_width,
-        plot_height,
+        tree_height,
         options.alignment,
         bands.clone(),
     )?;
@@ -192,7 +204,7 @@ pub fn rect_tree_vega(
     .insert_into(&mut spec);
     let space = RectValueBand {
         plot_width,
-        plot_height,
+        plot_height: tree_height,
         leaf_count,
         bands,
         bar_gap_px: options.bar_gap_px,
@@ -251,11 +263,7 @@ fn rect_band_at(
 ) -> ValueBand {
     let start_x = tip_edge_x(space.plot_width, &space.bands) + offset;
     let bottom = space.plot_height - PADDING_PX;
-    let row_px = if space.leaf_count > 1 {
-        (bottom - PADDING_PX) / (space.leaf_count - 1) as f64
-    } else {
-        space.plot_height
-    };
+    let row_px = leaf_row_px(space.plot_height, space.leaf_count);
     ValueBand {
         shape: BandShape::Linear {
             start_x,
@@ -264,6 +272,76 @@ fn rect_band_at(
         },
         band_px,
         thickness_px: bar_thickness_px(row_px, bar_gap_px),
+    }
+}
+
+/// Vertical distance between neighbouring leaves in an extent of `extent_px` pixels.
+///
+/// A single leaf gets the whole extent, since it sits alone.
+fn leaf_row_px(extent_px: f64, leaf_count: usize) -> f64 {
+    if leaf_count > 1 {
+        (extent_px - 2.0 * PADDING_PX) / (leaf_count - 1) as f64
+    } else {
+        extent_px
+    }
+}
+
+/// Height left for the tree when an axis is drawn below it.
+///
+/// The reserve covers half a leaf row, half the axis font (the gridline reach), the tick offset,
+/// and the longest tick label, which runs down from its gridline. Returns `plot_height`
+/// unchanged when no axis is drawn.
+fn rect_tree_height(
+    plot_height: f64,
+    leaf_count: usize,
+    has_axis: bool,
+    axis_font_px: f64,
+    longest_label_px: f64,
+) -> f64 {
+    if !has_axis {
+        return plot_height;
+    }
+    let half_row_px = leaf_row_px(plot_height, leaf_count).max(1.0) / 2.0;
+    let reserve_px = half_row_px + axis_font_px / 2.0 + TICK_OFFSET_PX + longest_label_px;
+    (plot_height - reserve_px).max(0.0)
+}
+
+/// Pixel length of the longest tick label the rectangular tree draws below its tips.
+///
+/// Only axes that draw gridlines count, matching [`draws_axis`]. Stacked tracks are measured
+/// with the same denominator used when they are drawn.
+fn longest_tick_label_px(
+    legacy_axis: Option<&AxisMeta>,
+    tracks: &[TreeTrack],
+    tree_nodes: &Map<String, Value>,
+    leaves: &[&str],
+    options: &TreeRenderOptions,
+) -> f64 {
+    let mut labels: Vec<String> = Vec::new();
+    if let Some(axis) = legacy_axis.filter(|_| shows_gridlines(options.value_display)) {
+        labels.extend(axis.tick_labels.iter().cloned());
+    }
+    for track in tracks {
+        labels.extend(track_tick_labels(track, tree_nodes, leaves).unwrap_or_default());
+    }
+    longest_label_px(&labels, options.axis_font_px())
+}
+
+/// Tick labels that a track draws on its gridlined axis, or `None` when it draws none.
+fn track_tick_labels(
+    track: &TreeTrack,
+    tree_nodes: &Map<String, Value>,
+    leaves: &[&str],
+) -> Option<Vec<String>> {
+    match track {
+        TreeTrack::Value(value) if shows_gridlines(value.display) => {
+            value.axis.as_ref().map(|axis| axis.tick_labels.clone())
+        }
+        TreeTrack::Stacked(stacked) => {
+            let largest_total = largest_tip_total(tree_nodes, leaves, stacked);
+            stacked_axis(stacked.total, largest_total).map(|axis| axis.tick_labels)
+        }
+        _ => None,
     }
 }
 
@@ -658,6 +736,38 @@ mod tests {
 
     fn by_id<'a>(rect: &'a [LayoutNode], taxon_id: &str) -> &'a LayoutNode {
         rect.iter().find(|n| n.taxon_id == taxon_id).unwrap()
+    }
+
+    #[test]
+    fn leaf_row_px_gives_a_single_leaf_the_whole_extent() {
+        assert_eq!(leaf_row_px(400.0, 1), 400.0);
+        assert_eq!(leaf_row_px(400.0, 5), (400.0 - 2.0 * PADDING_PX) / 4.0);
+    }
+
+    #[test]
+    fn rect_tree_height_keeps_full_height_without_an_axis() {
+        assert_eq!(rect_tree_height(600.0, 10, false, 11.0, 40.0), 600.0);
+    }
+
+    #[test]
+    fn rect_tree_height_reserves_half_a_row_gridline_reach_offset_and_longest_label() {
+        let row_px = (600.0 - 2.0 * PADDING_PX) / 9.0;
+        let expected = 600.0 - (row_px / 2.0 + 11.0 / 2.0 + TICK_OFFSET_PX + 40.0);
+
+        assert!((rect_tree_height(600.0, 10, true, 11.0, 40.0) - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rect_tree_height_grows_the_reserve_with_the_longest_label() {
+        let short = rect_tree_height(600.0, 10, true, 11.0, 20.0);
+        let long = rect_tree_height(600.0, 10, true, 11.0, 80.0);
+
+        assert!((short - long - 60.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rect_tree_height_is_never_negative() {
+        assert_eq!(rect_tree_height(20.0, 2, true, 50.0, 0.0), 0.0);
     }
 
     #[test]

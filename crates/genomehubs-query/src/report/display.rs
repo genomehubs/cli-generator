@@ -197,6 +197,10 @@ pub struct TreeOptions {
     pub font_size: Option<f64>,
     /// Label font size as a share of the shorter canvas side for tree layouts. Set at most one of `font_size` and `font_scale`.
     pub font_scale: Option<f64>,
+    /// Font size in pixels for axis tick labels on value and stacked tracks. Default: `11`.
+    pub axis_font_size: Option<f64>,
+    /// Font size in pixels for legend labels; the legend title is one pixel larger. Default: `11`.
+    pub legend_font_size: Option<f64>,
     /// How the category axis is drawn: `"fill"` (ring arcs only, default for `"ring"`), `"dot"` (dot on each node, default elsewhere), `"branch"` (branch coloured by its node's category), or `"box"` (box around each clade sharing a category). `"fill"` is only valid for `"ring"`; the other modes are only valid for the other styles.
     pub category_display: Option<String>,
     /// Value band beside the tips: `"bar"` (default, a bar per tip with error whiskers), `"arc"` (a wedge per tip with error whiskers; circular layouts only), `"ramp"` (a colour tile per tip on a light-to-dark scale with a legend), or `"none"` (no value band). Applies to `"rect"`, `"circ"`, `"radial"`, and `"ring"`; `"arc"` falls back to `"bar"` on `"rect"`.

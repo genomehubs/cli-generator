@@ -609,7 +609,6 @@ mod tests {
             size_px: 30.0,
             credits: CreditMode::Footer,
             rotate: false,
-            scale_on_rotate: true,
         })];
         let bands = tree_bands(0.0, half, &options, false, &track_widths(&tracks, half));
         let outer = ring_outer_radius(plot.0, plot.1, bands.clone());

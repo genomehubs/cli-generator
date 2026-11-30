@@ -9,9 +9,8 @@
 //! the `phylopicCredits` data for a legend the caller draws, and `"none"` omits them.
 //!
 //! With `"rotate": true` on a `"circ"`, `"radial"`, or `"ring"` tree, each image is turned so its top
-//! points away from the centre. Vega cannot turn an image, so the image's SVG markup is redrawn turned.
-//! `"scale_on_rotate": false` keeps turned images at their upright size, and needs `rotate: true`.
-//! The tree rejects `rotate` on a `"rect"` tree.
+//! points away from the centre, at a fixed size. Vega cannot turn an image, so the image's SVG markup
+//! is redrawn turned. On other styles `rotate` has no effect and images stay upright.
 //!
 //! Only as many images as fit are wanted. [`ring_candidates`] lists the taxa of the rank with their
 //! position along the outer ring, and [`PhylopicSlotPlan`] works out the slots: the ring holds
@@ -64,8 +63,6 @@ pub struct PhylopicTrack {
     pub credits: CreditMode,
     /// Whether each image turns with its tree, so its top points away from the centre. Radial styles only.
     pub rotate: bool,
-    /// Whether a turned image shrinks to fit its turned outline, rather than keeping its upright size.
-    pub scale_on_rotate: bool,
 }
 
 /// Which credits a `phylopic` track shows, set by its `credits` key.
@@ -142,13 +139,11 @@ pub(super) fn parse_phylopic_track(entry: &Value) -> Result<PhylopicTrack, Strin
             .filter(|px| px.is_finite() && *px > 0.0)
             .ok_or_else(|| format!("phylopic size_px must be a positive number, got {value}"))?,
     };
-    let rotate = parse_rotate(entry)?;
     Ok(PhylopicTrack {
         rank: rank.to_string(),
         size_px,
         credits: parse_credit_mode(entry)?,
-        rotate,
-        scale_on_rotate: parse_scale_on_rotate(entry, rotate)?,
+        rotate: parse_rotate(entry)?,
     })
 }
 
@@ -159,20 +154,6 @@ fn parse_rotate(entry: &Value) -> Result<bool, String> {
         Some(Value::Bool(rotate)) => Ok(*rotate),
         Some(other) => Err(format!(
             "phylopic rotate must be true or false, got {other}"
-        )),
-    }
-}
-
-/// Read the optional `scale_on_rotate` key: `true` (default) shrinks turned images to fit, `false` keeps their upright size.
-fn parse_scale_on_rotate(entry: &Value, rotate: bool) -> Result<bool, String> {
-    match entry.get("scale_on_rotate") {
-        None | Some(Value::Null) => Ok(true),
-        Some(_) if !rotate => {
-            Err("phylopic scale_on_rotate applies only when rotate is true".to_string())
-        }
-        Some(Value::Bool(scale)) => Ok(*scale),
-        Some(other) => Err(format!(
-            "phylopic scale_on_rotate must be true or false, got {other}"
         )),
     }
 }
@@ -525,15 +506,14 @@ fn credit_line(image: &PhylopicImage) -> String {
     format!("{credit} ({})", image.licence)
 }
 
-/// Rotation in degrees of an image centred on `tip`, so that its top points away from the centre when `rotate` is set.
+/// Rotation in degrees of an image centred on `tip`, so that its top points away from the centre.
 ///
-/// Only radial bands turn. Vega turns clockwise from the positive x axis, and an upright image points
-/// along [`UPRIGHT_DEGREES`], so the image turns by its outward angle less that value. Otherwise the
-/// rotation is `0`.
-fn image_rotation(band: ValueBand, tip: (f64, f64), rotate: bool) -> f64 {
+/// Vega turns clockwise from the positive x axis, and an upright image points along
+/// [`UPRIGHT_DEGREES`], so the image turns by its outward angle less that value. Straight bands give `0`.
+fn image_rotation(band: ValueBand, tip: (f64, f64)) -> f64 {
     match band.radial_degrees(tip) {
-        Some(outward) if rotate => (outward - UPRIGHT_DEGREES).rem_euclid(360.0),
-        _ => 0.0,
+        Some(outward) => (outward - UPRIGHT_DEGREES).rem_euclid(360.0),
+        None => 0.0,
     }
 }
 
@@ -555,24 +535,20 @@ fn image_row(
     json!({"x": x, "y": y, "width": width, "height": height, "url": image.url})
 }
 
-/// Data URI of `image` turned to face `tip`, when the track rotates and the markup is known.
+/// Data URI of `image` turned to face `tip`, when the track rotates on a radial band and the markup is known.
 ///
-/// Vega cannot turn an image, so the stored SVG is redrawn turned. Without markup, or when it has no
-/// `viewBox`, the image is drawn upright at its own URL.
+/// Vega cannot turn an image, so the stored SVG is redrawn turned. Straight bands, missing markup, or
+/// markup without a `viewBox` draw the image upright at its own URL.
 fn turned_url(
     band: ValueBand,
     tip: (f64, f64),
     track: &PhylopicTrack,
     image: &PhylopicImage,
 ) -> Option<String> {
-    if !track.rotate {
+    if !track.rotate || !band.is_radial() {
         return None;
     }
-    rotated_svg_data_uri(
-        image.svg.as_deref()?,
-        image_rotation(band, tip, true),
-        track.scale_on_rotate,
-    )
+    rotated_svg_data_uri(image.svg.as_deref()?, image_rotation(band, tip))
 }
 
 /// Prefix of a data URI that holds SVG markup.
@@ -605,15 +581,10 @@ fn view_box_size(view_box: &str) -> Option<(f64, f64)> {
     (width > 0.0 && height > 0.0).then_some((width, height))
 }
 
-/// Scale that fits the circumscribed circle of a `width` by `height` box in a unit square.
-fn circumscribed_scale(width: f64, height: f64) -> f64 {
-    1.0 / width.hypot(height)
-}
-
 /// Data URI of the SVG `svg` turned by `degrees` about the centre of its box, or `None` without a `viewBox`.
 ///
-/// With `scale_on_rotate` the content is scaled by its circumscribed circle, so its size is the same at every angle.
-fn rotated_svg_data_uri(svg: &str, degrees: f64, scale_on_rotate: bool) -> Option<String> {
+/// The content is drawn at a fixed size, fitted to the box when upright, so it does not shrink as it turns.
+fn rotated_svg_data_uri(svg: &str, degrees: f64) -> Option<String> {
     let open = svg.find("<svg")?;
     let open_end = open + svg[open..].find('>')?;
     let view_box = attribute(&svg[open..=open_end], "viewBox")?;
@@ -623,12 +594,7 @@ fn rotated_svg_data_uri(svg: &str, degrees: f64, scale_on_rotate: bool) -> Optio
         return None;
     }
     let content = &svg[open_end + 1..close];
-    let scale = if scale_on_rotate {
-        // The circumscribed circle has radius 0.5, so every turn stays inside the unit box.
-        circumscribed_scale(view_width, view_height)
-    } else {
-        1.0 / view_width.max(view_height)
-    };
+    let scale = 1.0 / view_width.max(view_height);
     let (width, height) = (view_width * scale, view_height * scale);
     let (x, y) = ((1.0 - width) / 2.0, (1.0 - height) / 2.0);
     let wrapped = format!(
@@ -873,7 +839,6 @@ mod tests {
             size_px: 16.0,
             credits: CreditMode::Footer,
             rotate: false,
-            scale_on_rotate: true,
         };
         let mut spec = json!({"height": 100, "data": [], "marks": []});
         add_phylopics(&mut spec, &inputs, band, &track, 0);
@@ -928,7 +893,6 @@ mod tests {
             size_px: 16.0,
             credits: CreditMode::Footer,
             rotate: false,
-            scale_on_rotate: true,
         };
         let mut spec = json!({"height": 100, "data": [], "marks": []});
         add_phylopics(&mut spec, &inputs, band, &track, 0);
@@ -965,38 +929,39 @@ mod tests {
     }
 
     #[test]
-    fn parse_phylopic_track_reads_scale_on_rotate() {
-        assert!(
-            parse_phylopic_track(&json!({"rank": "genus", "rotate": true}))
-                .unwrap()
-                .scale_on_rotate
-        );
-        let fixed = parse_phylopic_track(
-            &json!({"rank": "genus", "rotate": true, "scale_on_rotate": false}),
-        );
-        assert!(!fixed.unwrap().scale_on_rotate);
-        assert!(parse_phylopic_track(
-            &json!({"rank": "genus", "rotate": true, "scale_on_rotate": "no"})
-        )
-        .is_err());
-        assert!(parse_phylopic_track(&json!({"rank": "genus", "scale_on_rotate": false})).is_err());
-    }
-
-    #[test]
     fn image_rotation_points_the_top_outward_on_radial_bands() {
         let band = radial_band();
         // Tip at 3 o'clock: the outward angle is 0, so the image turns a quarter turn clockwise.
-        assert_eq!(image_rotation(band, (600.0, 300.0), true), 90.0);
+        assert_eq!(image_rotation(band, (600.0, 300.0)), 90.0);
         // Tip at 12 o'clock: the image is already upright.
-        assert_eq!(image_rotation(band, (400.0, 100.0), true), 0.0);
+        assert_eq!(image_rotation(band, (400.0, 100.0)), 0.0);
         // Tip at 9 o'clock: the outward angle is 180, so the image turns three quarters.
-        assert_eq!(image_rotation(band, (200.0, 300.0), true), 270.0);
+        assert_eq!(image_rotation(band, (200.0, 300.0)), 270.0);
     }
 
     #[test]
-    fn image_rotation_is_zero_when_not_rotating_or_on_straight_bands() {
-        assert_eq!(image_rotation(radial_band(), (600.0, 300.0), false), 0.0);
-        assert_eq!(image_rotation(linear_band(), (100.0, 50.0), true), 0.0);
+    fn image_rotation_is_zero_on_straight_bands() {
+        assert_eq!(image_rotation(linear_band(), (100.0, 50.0)), 0.0);
+    }
+
+    #[test]
+    fn turned_url_needs_rotate_and_a_radial_band() {
+        let image = PhylopicImage {
+            url: "https://images.phylopic.org/x.svg".to_string(),
+            ratio: 2.0,
+            credit: None,
+            licence: "CC0-1.0".to_string(),
+            svg: Some(TEST_SVG.to_string()),
+        };
+        let track = |rotate: bool| PhylopicTrack {
+            rank: "genus".to_string(),
+            size_px: 16.0,
+            credits: CreditMode::Hidden,
+            rotate,
+        };
+        assert!(turned_url(radial_band(), (600.0, 300.0), &track(true), &image).is_some());
+        assert!(turned_url(radial_band(), (600.0, 300.0), &track(false), &image).is_none());
+        assert!(turned_url(linear_band(), (100.0, 50.0), &track(true), &image).is_none());
     }
 
     /// Vector markup of a silhouette, as PhyloPic serves it, with a `viewBox`.
@@ -1019,7 +984,6 @@ mod tests {
             size_px: 16.0,
             credits: CreditMode::Hidden,
             rotate: true,
-            scale_on_rotate: true,
         };
         let mut spec = json!({"height": 100, "data": [], "marks": []});
         add_phylopics(&mut spec, &inputs, radial_band(), &track, 0);
@@ -1077,7 +1041,7 @@ mod tests {
 
     #[test]
     fn rotated_svg_data_uri_redraws_content_turned_about_its_centre() {
-        let uri = rotated_svg_data_uri(TEST_SVG, 90.0, true).unwrap();
+        let uri = rotated_svg_data_uri(TEST_SVG, 90.0).unwrap();
         let markup = decode_svg_data_uri(&uri);
         assert!(markup.contains("<g transform=\"rotate(90 0.5 0.5)\">"));
         assert!(markup.contains("viewBox=\"0 0 80 40\""));
@@ -1087,21 +1051,14 @@ mod tests {
 
     #[test]
     fn rotated_svg_data_uri_needs_a_viewbox() {
-        assert!(rotated_svg_data_uri("<svg width=\"10\"></svg>", 0.0, true).is_none());
-        assert!(rotated_svg_data_uri("<svg viewBox=\"0 0 0 1\"></svg>", 0.0, true).is_none());
-        assert!(rotated_svg_data_uri("not svg", 0.0, true).is_none());
-    }
-
-    #[test]
-    fn circumscribed_scale_keeps_the_content_inside_a_half_unit_radius() {
-        let scale = circumscribed_scale(80.0, 40.0);
-        let radius = 0.5 * 80.0_f64.hypot(40.0) * scale;
-        assert!((radius - 0.5).abs() < 1e-9);
+        assert!(rotated_svg_data_uri("<svg width=\"10\"></svg>", 0.0).is_none());
+        assert!(rotated_svg_data_uri("<svg viewBox=\"0 0 0 1\"></svg>", 0.0).is_none());
+        assert!(rotated_svg_data_uri("not svg", 0.0).is_none());
     }
 
     /// The drawn `width` and `height` of the inner `svg` of a turned silhouette.
-    fn drawn_size(degrees: f64, scale_on_rotate: bool) -> String {
-        let uri = rotated_svg_data_uri(TEST_SVG, degrees, scale_on_rotate).unwrap();
+    fn drawn_size(degrees: f64) -> String {
+        let uri = rotated_svg_data_uri(TEST_SVG, degrees).unwrap();
         let markup = decode_svg_data_uri(&uri);
         let start = markup.find("width=").unwrap();
         let end = markup.find(" viewBox=\"0 0 80 40\"").unwrap();
@@ -1110,21 +1067,8 @@ mod tests {
 
     #[test]
     fn rotated_svg_data_uri_keeps_the_same_size_at_every_angle() {
-        for scale_on_rotate in [true, false] {
-            assert_eq!(
-                drawn_size(0.0, scale_on_rotate),
-                drawn_size(45.0, scale_on_rotate)
-            );
-            assert_eq!(
-                drawn_size(0.0, scale_on_rotate),
-                drawn_size(90.0, scale_on_rotate)
-            );
-        }
-    }
-
-    #[test]
-    fn rotated_svg_data_uri_fixed_size_differs_from_the_turned_fit() {
-        assert_ne!(drawn_size(0.0, false), drawn_size(0.0, true));
+        assert_eq!(drawn_size(0.0), drawn_size(45.0));
+        assert_eq!(drawn_size(0.0), drawn_size(90.0));
     }
 
     #[test]
@@ -1181,7 +1125,6 @@ mod tests {
             size_px: 16.0,
             credits: mode,
             rotate: false,
-            scale_on_rotate: true,
         };
         let mut spec = json!({"height": 100.0, "data": [], "marks": []});
         add_phylopics(&mut spec, &inputs, linear_band(), &track, 0);

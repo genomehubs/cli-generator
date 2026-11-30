@@ -731,7 +731,6 @@ mod tests {
                 size_px,
                 credits: CreditMode::Footer,
                 rotate: false,
-                scale_on_rotate: true,
             })];
             polar_track_arc_px(&nodes, (1200.0, 1200.0), 330.0, None, &options, &tracks, 0).unwrap()
         };

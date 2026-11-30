@@ -252,6 +252,12 @@ pub(super) fn check_band_budget(bands: &TreeBands, available_px: f64) -> Result<
     ))
 }
 
+/// Default tick label font size in pixels for value axes.
+pub(super) const DEFAULT_AXIS_FONT_PX: f64 = 11.0;
+
+/// Default legend label font size in pixels; legend titles are one pixel larger.
+pub(super) const DEFAULT_LEGEND_FONT_PX: f64 = 11.0;
+
 /// Display options shared by every tree layout.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct TreeRenderOptions {
@@ -283,6 +289,10 @@ pub struct TreeRenderOptions {
     pub dot_size_px: Option<f64>,
     /// Whether category dots are hidden, for example when a category track already shows the same field.
     pub hide_tip_dots: bool,
+    /// Tick label font size in pixels; `None` keeps `DEFAULT_AXIS_FONT_PX`.
+    pub axis_font_size: Option<f64>,
+    /// Legend label font size in pixels; `None` keeps `DEFAULT_LEGEND_FONT_PX`.
+    pub legend_font_size: Option<f64>,
 }
 
 impl TreeRenderOptions {
@@ -292,6 +302,16 @@ impl TreeRenderOptions {
             alignment,
             ..Self::default()
         }
+    }
+
+    /// Tick label font size in pixels for value axes.
+    pub fn axis_font_px(&self) -> f64 {
+        self.axis_font_size.unwrap_or(DEFAULT_AXIS_FONT_PX)
+    }
+
+    /// Legend label font size in pixels.
+    pub fn legend_font_px(&self) -> f64 {
+        self.legend_font_size.unwrap_or(DEFAULT_LEGEND_FONT_PX)
     }
 
     /// Whether tip labels are hidden, which is the case when their width is zero.
@@ -504,6 +524,11 @@ fn positive(value: f64, name: &str) -> Result<f64, String> {
         return Ok(value);
     }
     Err(format!("{name} must be a positive number, got {value}"))
+}
+
+/// Validate an optional text size in pixels, which must be a positive finite number when set.
+pub(super) fn resolve_text_size_px(size: Option<f64>, name: &str) -> Result<Option<f64>, String> {
+    size.map(|px| positive(px, name)).transpose()
 }
 
 /// One node of a tree to lay out.
@@ -760,6 +785,43 @@ mod tests {
         assert_eq!(optional_number(&object, "b"), Ok(None));
         assert_eq!(optional_number(&object, "missing"), Ok(None));
         assert!(optional_number(&object, "c").is_err());
+    }
+
+    #[test]
+    fn text_sizes_default_to_eleven_pixels() {
+        let options = TreeRenderOptions::default();
+
+        assert_eq!(options.axis_font_px(), 11.0);
+        assert_eq!(options.legend_font_px(), 11.0);
+    }
+
+    #[test]
+    fn text_sizes_use_the_configured_pixels() {
+        let options = TreeRenderOptions {
+            axis_font_size: Some(14.0),
+            legend_font_size: Some(16.0),
+            ..TreeRenderOptions::default()
+        };
+
+        assert_eq!(options.axis_font_px(), 14.0);
+        assert_eq!(options.legend_font_px(), 16.0);
+    }
+
+    #[test]
+    fn resolve_text_size_accepts_absent_and_positive_sizes() {
+        assert_eq!(resolve_text_size_px(None, "axis_font_size"), Ok(None));
+        assert_eq!(
+            resolve_text_size_px(Some(12.5), "axis_font_size"),
+            Ok(Some(12.5))
+        );
+    }
+
+    #[test]
+    fn resolve_text_size_rejects_zero_negative_and_non_finite_sizes() {
+        for size in [0.0, -3.0, f64::NAN, f64::INFINITY] {
+            let error = resolve_text_size_px(Some(size), "legend_font_size").unwrap_err();
+            assert!(error.contains("legend_font_size"), "{error}");
+        }
     }
 
     #[test]

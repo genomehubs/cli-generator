@@ -21,8 +21,6 @@ const TIP_GAP_PX: f64 = 10.0;
 const AXIS_LABEL_GAP_PX: f64 = 10.0;
 /// Share of the plot extent reserved for value bars and arcs.
 const BAR_BAND_FRACTION: f64 = 0.2;
-/// Radial depth reserved for axis tick labels beyond the value band, in pixels.
-const AXIS_LABEL_PX: f64 = TICK_FONT_PX + TICK_OFFSET_PX + AXIS_LABEL_GAP_PX;
 /// Share of the plot extent reserved for the colour ramp.
 const RAMP_BAND_FRACTION: f64 = 0.06;
 /// Bar colour for tips without a category colour.
@@ -37,9 +35,12 @@ const BARE_ERROR_BAR_PX: f64 = 1.0;
 const GRID_COLOUR: &str = "#d0d0d0";
 const GRID_WIDTH_PX: f64 = 0.5;
 const TICK_COLOUR: &str = "#666666";
-const TICK_FONT_PX: f64 = 9.0;
-/// Vertical gap between a straight band's tick labels and the lowest tip.
-const TICK_OFFSET_PX: f64 = 3.0;
+/// Gap between a straight band's tick labels and the end of its gridlines, in pixels.
+pub(super) const TICK_OFFSET_PX: f64 = 3.0;
+/// Average glyph width as a share of the font size, used to estimate tick label length.
+const TICK_CHAR_WIDTH_FRACTION: f64 = 0.6;
+/// Line height as a share of the font size, used to estimate the thickness of a tick label.
+const TICK_LINE_HEIGHT_FRACTION: f64 = 1.2;
 /// Share of the leaf spacing that a bar or tile fills.
 const BAR_ROW_FILL: f64 = 0.6;
 const MIN_BAR_PX: f64 = 1.0;
@@ -63,20 +64,52 @@ pub(super) fn value_band_px(display: ValueDisplay, extent_px: f64) -> f64 {
     extent_px * share
 }
 
+/// Angle in radians that `px` subtends on a ring of `leaf_radius`; zero for a non-positive radius.
+fn angle_for_px(leaf_radius: f64, px: f64) -> f64 {
+    if leaf_radius > 0.0 {
+        px / leaf_radius
+    } else {
+        0.0
+    }
+}
+
+/// Angle in radians that a radial gridline at `radius` runs past each end leaf.
+///
+/// It is `extend_px` of arc on the gridline's own ring, but no more than a quarter of the gap
+/// left by `sweep`, so the gridline keeps a clear break and never wraps round to close a ring.
+fn radial_grid_extension(sweep: f64, radius: f64, extend_px: f64) -> f64 {
+    let gap = (TAU - sweep).max(0.0);
+    angle_for_px(radius, extend_px).min(gap / 4.0)
+}
+
 /// Whether `display` draws gridlines and tick labels; only bars and arcs do.
-fn shows_gridlines(display: ValueDisplay) -> bool {
+pub(super) fn shows_gridlines(display: ValueDisplay) -> bool {
     matches!(display, ValueDisplay::Bar | ValueDisplay::Arc)
 }
 
 /// Axis tick-label space beyond the value band, reserved only when gridlines are drawn.
 ///
 /// The space is reserved when `options.reserve_axis_labels` is set and `value_drawn` is true.
+/// Its height follows the axis font size.
 fn axis_label_px(options: &TreeRenderOptions, value_drawn: bool) -> f64 {
     if value_drawn && options.reserve_axis_labels && shows_gridlines(options.value_display) {
-        AXIS_LABEL_PX
+        options.axis_font_px() + TICK_OFFSET_PX + AXIS_LABEL_GAP_PX
     } else {
         0.0
     }
+}
+
+/// Pixel length of the longest of `labels` set in `font_px`, estimated from glyph counts.
+pub(super) fn longest_label_px<S: AsRef<str>>(labels: &[S], font_px: f64) -> f64 {
+    labels
+        .iter()
+        .map(|label| label_len_px(label.as_ref(), font_px))
+        .fold(0.0, f64::max)
+}
+
+/// Estimated length in pixels of `text` set in `font_px`.
+fn label_len_px(text: &str, font_px: f64) -> f64 {
+    text.chars().count() as f64 * TICK_CHAR_WIDTH_FRACTION * font_px
 }
 
 /// Pixel space for a tree's label, track, value, and axis bands.
@@ -223,13 +256,18 @@ impl BandShape {
     }
 
     /// SVG path of the gridline at `offset` pixels along the band.
-    fn grid_path(&self, offset: f64) -> String {
+    ///
+    /// The line runs `extend_px` beyond each end leaf, so it reaches past the outermost bars or arcs.
+    fn grid_path(&self, offset: f64, extend_px: f64) -> String {
         match *self {
             Self::Linear {
                 start_x,
                 top,
                 bottom,
-            } => segment((start_x + offset, top), (start_x + offset, bottom)),
+            } => segment(
+                (start_x + offset, top - extend_px),
+                (start_x + offset, bottom + extend_px),
+            ),
             Self::Radial {
                 centre,
                 start_radius,
@@ -238,9 +276,11 @@ impl BandShape {
                 ..
             } => {
                 let radius = start_radius + offset;
-                let sweep = sweep.min(MAX_ARC_SWEEP);
-                let from = polar_point(centre, radius, start_angle);
-                let to = polar_point(centre, radius, start_angle + sweep);
+                let extension = radial_grid_extension(sweep, radius, extend_px);
+                let sweep = (sweep + 2.0 * extension).clamp(0.0, MAX_ARC_SWEEP);
+                let from_angle = start_angle - extension;
+                let from = polar_point(centre, radius, from_angle);
+                let to = polar_point(centre, radius, from_angle + sweep);
                 let large_arc = u8::from(sweep > PI);
                 format!(
                     "M{:.2},{:.2}A{radius:.2},{radius:.2} 0 {large_arc} 1 {:.2},{:.2}",
@@ -250,23 +290,163 @@ impl BandShape {
         }
     }
 
-    /// Anchor `(x, y)` and text baseline for the tick label at `offset` pixels along the band.
-    fn tick_anchor(&self, offset: f64) -> (f64, f64, &'static str) {
+    /// Anchor and text style for the tick label at `offset` pixels along the band.
+    ///
+    /// Labels hang past the end of their gridline and run parallel with it.
+    ///
+    /// A straight band's labels turn 90 degrees to run down from the gridline. A radial band's
+    /// labels run along the arc's tangent, away from the leaves.
+    fn tick_anchor(&self, offset: f64, extend_px: f64) -> TickAnchor {
         match *self {
             Self::Linear {
                 start_x, bottom, ..
-            } => (start_x + offset, bottom + TICK_OFFSET_PX, "top"),
+            } => TickAnchor {
+                x: start_x + offset,
+                y: bottom + extend_px + TICK_OFFSET_PX,
+                angle: 90.0,
+            },
             Self::Radial {
                 centre,
                 start_radius,
                 start_angle,
+                sweep,
                 ..
             } => {
-                let (x, y) = polar_point(centre, start_radius + offset, start_angle);
-                (x, y, "bottom")
+                let radius = start_radius + offset;
+                let extension = radial_grid_extension(sweep, radius, extend_px);
+                let angle = start_angle - extension - angle_for_px(radius, TICK_OFFSET_PX);
+                let (x, y) = polar_point(centre, radius, angle);
+                TickAnchor {
+                    x,
+                    y,
+                    angle: angle.to_degrees() - 90.0,
+                }
             }
         }
     }
+}
+
+/// Where a tick label is anchored, and the angle its text runs at.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TickAnchor {
+    x: f64,
+    y: f64,
+    /// Text angle in degrees, clockwise on screen; zero for an upright label.
+    angle: f64,
+}
+
+impl TickAnchor {
+    /// Text alignment, baseline, and angle in degrees that place the label from its anchor.
+    fn text_style(self) -> (&'static str, &'static str, f64) {
+        if self.angle == 0.0 {
+            ("center", "bottom", 0.0)
+        } else {
+            ("left", "middle", self.angle)
+        }
+    }
+
+    /// Box the label occupies, given its estimated `text_px` length and `font_px` size.
+    ///
+    /// The box is the bounding box of the rotated text, so it follows the label's angle.
+    fn bounds(self, text_px: f64, font_px: f64) -> Bounds {
+        let line_px = font_px * TICK_LINE_HEIGHT_FRACTION;
+        if self.angle == 0.0 {
+            return Bounds {
+                left: self.x - text_px / 2.0,
+                top: self.y - line_px,
+                right: self.x + text_px / 2.0,
+                bottom: self.y,
+            };
+        }
+        let (sin, cos) = self.angle.to_radians().sin_cos();
+        let half_line = line_px / 2.0;
+        let corners = [
+            (0.0, -half_line),
+            (text_px, -half_line),
+            (0.0, half_line),
+            (text_px, half_line),
+        ]
+        .map(|(along, across)| {
+            (
+                self.x + along * cos - across * sin,
+                self.y + along * sin + across * cos,
+            )
+        });
+        let xs = corners.map(|corner| corner.0);
+        let ys = corners.map(|corner| corner.1);
+        Bounds {
+            left: xs.iter().copied().fold(f64::INFINITY, f64::min),
+            top: ys.iter().copied().fold(f64::INFINITY, f64::min),
+            right: xs.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            bottom: ys.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        }
+    }
+}
+
+/// Axis-aligned box in pixels, used to test tick labels for overlap.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Bounds {
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+}
+
+impl Bounds {
+    /// Whether the boxes share any area; boxes that only touch do not overlap.
+    fn overlaps(self, other: Bounds) -> bool {
+        self.left < other.right
+            && other.left < self.right
+            && self.top < other.bottom
+            && other.top < self.bottom
+    }
+}
+
+/// A tick label and its anchor, before it is turned into a mark row.
+#[derive(Debug, Clone, PartialEq)]
+struct TickLabel {
+    anchor: TickAnchor,
+    text: String,
+}
+
+/// Order in which tick labels claim space: both ends first, then the internal ticks in axis order.
+fn label_priority(count: usize) -> Vec<usize> {
+    match count {
+        0 => Vec::new(),
+        1 => vec![0],
+        _ => [0, count - 1].into_iter().chain(1..count - 1).collect(),
+    }
+}
+
+/// Keep the labels that do not overlap a label kept earlier in [`label_priority`] order.
+///
+/// The kept labels stay in axis order. Ends are kept ahead of internal ticks, so a crowded
+/// axis still shows its range.
+fn fitting_labels(labels: Vec<TickLabel>, font_px: f64) -> Vec<TickLabel> {
+    let bounds: Vec<Bounds> = labels
+        .iter()
+        .map(|label| {
+            label
+                .anchor
+                .bounds(label_len_px(&label.text, font_px), font_px)
+        })
+        .collect();
+    let mut kept = vec![false; labels.len()];
+    let mut kept_bounds: Vec<Bounds> = Vec::new();
+    for index in label_priority(labels.len()) {
+        if kept_bounds
+            .iter()
+            .all(|other| !other.overlaps(bounds[index]))
+        {
+            kept[index] = true;
+            kept_bounds.push(bounds[index]);
+        }
+    }
+    labels
+        .into_iter()
+        .zip(kept)
+        .filter_map(|(label, keep)| keep.then_some(label))
+        .collect()
 }
 
 /// Angle in radians from `centre` to `point`, measured clockwise on screen.
@@ -376,10 +556,21 @@ impl ValueBand {
     /// A linear band has no angle, so it returns zero.
     fn half_angle(&self) -> f64 {
         match self.shape {
-            BandShape::Radial { leaf_radius, .. } if leaf_radius > 0.0 => {
-                self.thickness_px / 2.0 / leaf_radius
+            BandShape::Radial { leaf_radius, .. } => {
+                angle_for_px(leaf_radius, self.thickness_px / 2.0)
             }
             _ => 0.0,
+        }
+    }
+
+    /// Distance in pixels that a gridline runs beyond its end bar, which is half a tick font.
+    ///
+    /// A linear band starts at the leaf centre, so its reach also covers half the bar. A radial
+    /// band starts at the sector edge, so the bar is already inside its start angle.
+    fn gridline_reach_px(&self, font_px: f64) -> f64 {
+        match self.shape {
+            BandShape::Linear { .. } => self.thickness_px / 2.0 + font_px / 2.0,
+            BandShape::Radial { .. } => font_px / 2.0,
         }
     }
 
@@ -447,8 +638,10 @@ pub(super) struct ValueMarks {
     arcs: Vec<Value>,
     /// One row per bar, tile, or whisker with `path`, `colour`, and `width`.
     bars: Vec<Value>,
-    /// One row per tick label with `x`, `y`, `label`, and `baseline`.
+    /// One row per tick label with `x`, `y`, `label`, `align`, `baseline`, and `angle`.
     ticks: Vec<Value>,
+    /// Font size in pixels of the tick labels.
+    tick_font_px: f64,
 }
 
 impl ValueMarks {
@@ -463,7 +656,13 @@ impl ValueMarks {
         insert_layer(spec, &grid, self.grid, path_mark(&grid), 0);
         insert_layer(spec, &arcs, self.arcs, fill_mark(&arcs), usize::MAX);
         insert_layer(spec, &bars, self.bars, path_mark(&bars), usize::MAX);
-        insert_layer(spec, &ticks, self.ticks, tick_mark(&ticks), usize::MAX);
+        insert_layer(
+            spec,
+            &ticks,
+            self.ticks,
+            tick_mark(&ticks, self.tick_font_px),
+            usize::MAX,
+        );
     }
 }
 
@@ -491,20 +690,10 @@ pub(super) fn value_marks(
     if options.value_display == ValueDisplay::Off || band.length_px() <= 0.0 {
         return ValueMarks::default();
     }
-    let gridlines = shows_gridlines(options.value_display);
-    let mut marks = ValueMarks {
-        grid: if gridlines {
-            grid_rows(axis, band)
-        } else {
-            Vec::new()
-        },
-        arcs: Vec::new(),
-        bars: Vec::new(),
-        ticks: if gridlines {
-            tick_rows(axis, band)
-        } else {
-            Vec::new()
-        },
+    let mut marks = if shows_gridlines(options.value_display) {
+        axis_marks(axis, band, options)
+    } else {
+        ValueMarks::default()
     };
     for (taxon_id, tip) in tips {
         let Some(fraction) = leaf_number(tree_nodes, taxon_id, &axis.field, "display_value")
@@ -553,14 +742,31 @@ pub(super) fn leaf_number(
         .as_f64()
 }
 
+/// Gridline and tick-label marks for `axis` across `band`, with tick labels at the axis font size.
+///
+/// Used for value tracks and for stacked tracks, so both share one axis style.
+pub(super) fn axis_marks(
+    axis: &AxisMeta,
+    band: ValueBand,
+    options: &TreeRenderOptions,
+) -> ValueMarks {
+    let font_px = options.axis_font_px();
+    ValueMarks {
+        grid: grid_rows(axis, band, font_px),
+        ticks: tick_rows(axis, band, font_px),
+        tick_font_px: font_px,
+        ..ValueMarks::default()
+    }
+}
+
 /// Gridline rows for every tick value that can be placed on the axis.
-fn grid_rows(axis: &AxisMeta, band: ValueBand) -> Vec<Value> {
+fn grid_rows(axis: &AxisMeta, band: ValueBand, font_px: f64) -> Vec<Value> {
     axis.tick_values
         .iter()
         .filter_map(|value| value_fraction(*value, axis))
         .map(|fraction| {
             json!({
-                "path": band.shape.grid_path(band.offset(fraction)),
+                "path": band.shape.grid_path(band.offset(fraction), band.gridline_reach_px(font_px)),
                 "colour": GRID_COLOUR,
                 "width": GRID_WIDTH_PX,
             })
@@ -568,17 +774,39 @@ fn grid_rows(axis: &AxisMeta, band: ValueBand) -> Vec<Value> {
         .collect()
 }
 
-/// Tick label rows; a tick without a matching label is skipped.
-fn tick_rows(axis: &AxisMeta, band: ValueBand) -> Vec<Value> {
-    axis.tick_values
+/// Tick label rows that fit without overlapping; a tick without a matching label is skipped.
+fn tick_rows(axis: &AxisMeta, band: ValueBand, font_px: f64) -> Vec<Value> {
+    let labels: Vec<TickLabel> = axis
+        .tick_values
         .iter()
         .zip(&axis.tick_labels)
-        .filter_map(|(value, label)| {
+        .filter_map(|(value, text)| {
             let fraction = value_fraction(*value, axis)?;
-            let (x, y, baseline) = band.shape.tick_anchor(band.offset(fraction));
-            Some(json!({"x": x, "y": y, "label": label, "baseline": baseline}))
+            let reach = band.gridline_reach_px(font_px);
+            let anchor = band.shape.tick_anchor(band.offset(fraction), reach);
+            Some(TickLabel {
+                anchor,
+                text: text.clone(),
+            })
         })
+        .collect();
+    fitting_labels(labels, font_px)
+        .into_iter()
+        .map(tick_row)
         .collect()
+}
+
+/// Row for a tick label: its anchor, text, and the alignment, baseline, and angle that place it.
+fn tick_row(label: TickLabel) -> Value {
+    let (align, baseline, angle) = label.anchor.text_style();
+    json!({
+        "x": label.anchor.x,
+        "y": label.anchor.y,
+        "label": label.text,
+        "align": align,
+        "baseline": baseline,
+        "angle": angle,
+    })
 }
 
 /// Bar row from the band start to `fraction` of full scale.
@@ -692,7 +920,7 @@ pub(super) fn add_ramp_legend(
 }
 
 /// Text mark that draws each tick row's `label` at its anchor, from the rows named `data_name`.
-fn tick_mark(data_name: &str) -> Value {
+fn tick_mark(data_name: &str, font_px: f64) -> Value {
     json!({
         "type": "text",
         "from": {"data": data_name},
@@ -700,9 +928,10 @@ fn tick_mark(data_name: &str) -> Value {
             "x": {"field": "x"},
             "y": {"field": "y"},
             "text": {"field": "label"},
-            "align": {"value": "center"},
+            "align": {"field": "align"},
             "baseline": {"field": "baseline"},
-            "fontSize": {"value": TICK_FONT_PX},
+            "angle": {"field": "angle"},
+            "fontSize": {"value": font_px},
             "fill": {"value": TICK_COLOUR},
         }},
     })
@@ -967,7 +1196,188 @@ mod tests {
         assert_eq!(marks.grid.len(), 3);
         assert_eq!(marks.ticks.len(), 3);
         assert_eq!(marks.ticks[1]["label"], "50");
-        assert_eq!(marks.ticks[1]["baseline"], "top");
+        assert_eq!(marks.ticks[1]["baseline"], "middle");
+        assert_eq!(marks.ticks[1]["angle"], 90.0);
+    }
+
+    /// Pixels the axis band takes at the default tick font: font, tick offset, and label gap.
+    fn axis_band_px() -> f64 {
+        TreeRenderOptions::default().axis_font_px() + TICK_OFFSET_PX + AXIS_LABEL_GAP_PX
+    }
+
+    #[test]
+    fn angle_for_px_is_arc_length_over_leaf_radius() {
+        assert!((angle_for_px(100.0, 3.0) - 0.03).abs() < 1e-12);
+        assert_eq!(angle_for_px(0.0, 3.0), 0.0);
+    }
+
+    #[test]
+    fn linear_gridline_runs_past_the_outer_bars_by_half_a_tick_font() {
+        let band = linear_band();
+        // Half the bar (3) plus half the tick font (5.5) past the leaves at 0 and 200.
+        let reach = band.gridline_reach_px(11.0);
+        assert_eq!(reach, 8.5);
+        assert_eq!(
+            band.shape.grid_path(0.0, reach),
+            "M100.00,-8.50L100.00,208.50"
+        );
+    }
+
+    #[test]
+    fn linear_tick_labels_hang_below_the_gridline_and_run_parallel_to_it() {
+        let band = linear_band();
+        let anchor = band.shape.tick_anchor(0.0, band.gridline_reach_px(11.0));
+        assert_eq!(
+            anchor,
+            TickAnchor {
+                x: 100.0,
+                y: 211.5,
+                angle: 90.0,
+            }
+        );
+        assert_eq!(anchor.text_style(), ("left", "middle", 90.0));
+    }
+
+    #[test]
+    fn radial_gridline_widens_the_sweep_by_the_extension_at_both_ends() {
+        let shape = BandShape::Radial {
+            centre: (0.0, 0.0),
+            start_radius: 100.0,
+            leaf_radius: 100.0,
+            start_angle: 0.0,
+            sweep: 1.0,
+        };
+        // A 10 px extension on a 100 px leaf radius is 0.1 rad at each end, so the arc starts at -0.1 rad.
+        let path = shape.grid_path(0.0, 10.0);
+        assert!(
+            path.starts_with("M99.50,-9.98A100.00,100.00 0 0 1 "),
+            "unexpected path: {path}"
+        );
+    }
+
+    #[test]
+    fn radial_gridline_reach_is_half_a_tick_font_past_the_sector_edge() {
+        let band = ValueBand {
+            shape: BandShape::Radial {
+                centre: (0.0, 0.0),
+                start_radius: 100.0,
+                leaf_radius: 100.0,
+                start_angle: 0.0,
+                sweep: 1.0,
+            },
+            band_px: 100.0,
+            thickness_px: 40.0,
+        };
+        // Only the tick font's half height, however thick the bar: the sector edge is the start angle.
+        assert_eq!(band.gridline_reach_px(11.0), 5.5);
+    }
+
+    #[test]
+    fn radial_extension_is_capped_at_a_quarter_of_the_gap() {
+        let sweep = 336.0_f64.to_radians();
+        let gap = TAU - sweep;
+        assert!((radial_grid_extension(sweep, 100.0, 10.0) - 0.1).abs() < 1e-9);
+        assert!((radial_grid_extension(sweep, 100.0, 1e6) - gap / 4.0).abs() < 1e-9);
+        assert!(radial_grid_extension(TAU, 100.0, 1e6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn radial_extension_is_extend_px_of_arc_on_the_gridline_ring() {
+        // An outer gridline at radius 200 needs half the angle of one at radius 100 for the same arc.
+        let sweep = 1.0;
+        let arc_px = radial_grid_extension(sweep, 200.0, 10.0) * 200.0;
+        assert!((arc_px - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn radial_tick_labels_run_along_the_gridline_tangent() {
+        let shape = BandShape::Radial {
+            centre: (0.0, 0.0),
+            start_radius: 100.0,
+            leaf_radius: 100.0,
+            start_angle: 0.0,
+            sweep: 1.0,
+        };
+        // The label sits past the gridline's start end (0.1 rad) and a tick offset further on.
+        let angle = -(0.1 + TICK_OFFSET_PX / 100.0);
+        let anchor = shape.tick_anchor(0.0, 10.0);
+        let (x, y) = polar_point((0.0, 0.0), 100.0, angle);
+        assert!((anchor.x - x).abs() < 1e-9);
+        assert!((anchor.y - y).abs() < 1e-9);
+        // Text runs away from the leaves, which is the decreasing-angle direction.
+        assert!((anchor.angle - (angle.to_degrees() - 90.0)).abs() < 1e-9);
+        assert_eq!(anchor.text_style().0, "left");
+    }
+
+    #[test]
+    fn label_priority_keeps_the_ends_before_internal_ticks() {
+        assert_eq!(label_priority(0), Vec::<usize>::new());
+        assert_eq!(label_priority(1), vec![0]);
+        assert_eq!(label_priority(5), vec![0, 4, 1, 2, 3]);
+    }
+
+    fn rotated_label(text: &str, x: f64) -> TickLabel {
+        TickLabel {
+            anchor: TickAnchor {
+                x,
+                y: 0.0,
+                angle: 90.0,
+            },
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn fitting_labels_drops_internal_labels_that_would_overlap() {
+        // At 10 px font, a rotated label is 12 px wide, so labels 10 px apart collide.
+        let labels = (0..5)
+            .map(|index| rotated_label(&index.to_string(), 10.0 * index as f64))
+            .collect();
+        let kept: Vec<String> = fitting_labels(labels, 10.0)
+            .into_iter()
+            .map(|label| label.text)
+            .collect();
+        assert_eq!(kept, vec!["0", "2", "4"]);
+    }
+
+    #[test]
+    fn tick_bounds_run_along_the_label_direction() {
+        let rotated = TickAnchor {
+            x: 50.0,
+            y: 100.0,
+            angle: 90.0,
+        }
+        .bounds(30.0, 10.0);
+        assert_eq!(
+            rotated,
+            Bounds {
+                left: 44.0,
+                top: 100.0,
+                right: 56.0,
+                bottom: 130.0,
+            }
+        );
+        let upright = TickAnchor {
+            x: 50.0,
+            y: 100.0,
+            angle: 0.0,
+        }
+        .bounds(30.0, 10.0);
+        assert_eq!(
+            upright,
+            Bounds {
+                left: 35.0,
+                top: 88.0,
+                right: 65.0,
+                bottom: 100.0,
+            }
+        );
+    }
+
+    #[test]
+    fn longest_label_px_estimates_from_the_longest_label() {
+        assert!((longest_label_px(&["0", "1000"], 10.0) - 24.0).abs() < 1e-9);
+        assert_eq!(longest_label_px::<&str>(&[], 10.0), 0.0);
     }
 
     #[test]
@@ -997,7 +1407,7 @@ mod tests {
             start_angle: 0.0,
             sweep: TAU,
         };
-        let path = shape.grid_path(0.0);
+        let path = shape.grid_path(0.0, 0.0);
         assert!(path.contains(" 0 1 "), "expected large-arc flag 1: {path}");
         assert!(path.starts_with("M100.00,0.00A100.00,100.00 0 1 1 "));
     }
@@ -1227,7 +1637,7 @@ mod tests {
             reserve_axis_labels: true,
             ..TreeRenderOptions::default()
         };
-        assert_eq!(axis_label_px(&reserving, true), AXIS_LABEL_PX);
+        assert_eq!(axis_label_px(&reserving, true), axis_band_px());
         assert_eq!(axis_label_px(&reserving, false), 0.0);
         let ramp = TreeRenderOptions {
             value_display: ValueDisplay::Ramp,
@@ -1265,7 +1675,7 @@ mod tests {
             bands.px(BandKind::Value),
             value_band_px(ValueDisplay::Bar, 600.0)
         );
-        assert_eq!(bands.px(BandKind::Axis), AXIS_LABEL_PX);
+        assert_eq!(bands.px(BandKind::Axis), axis_band_px());
     }
 
     #[test]
@@ -1290,7 +1700,7 @@ mod tests {
         );
         assert_eq!(
             bands.offset_px(BandKind::Label),
-            TIP_GAP_PX + bands.px(BandKind::Track) + bands.px(BandKind::Value) + AXIS_LABEL_PX
+            TIP_GAP_PX + bands.px(BandKind::Track) + bands.px(BandKind::Value) + axis_band_px()
         );
     }
 

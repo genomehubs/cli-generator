@@ -19,6 +19,8 @@ const GRADIENT_THICKNESS_PX: f64 = 8.0;
 const GRADIENT_LENGTH_PX: f64 = 160.0;
 /// Widest legend title in pixels, so wrapped title lines are not truncated.
 const LEGEND_TITLE_LIMIT_PX: f64 = 400.0;
+/// d3-format for legend values: three significant digits with SI suffixes.
+const LEGEND_VALUE_FORMAT: &str = ".3~s";
 
 /// Two-colour sequential ramp from `low` (fraction 0) to `high` (fraction 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +157,7 @@ pub fn ramp_scale(name: &str, scale: &str, domain: [f64; 2], ramp: RampColours) 
 /// Append a ramp `scale` and a compact bottom legend that reads it.
 ///
 /// `title` is a string or a list of lines. The colour bar is kept thin to save vertical space.
+/// Value labels use SI suffixes (`1k`, `2.5M`) to match the axis ticks.
 pub(super) fn append_ramp_legend(spec: &mut Value, scale: Value, title: Value) {
     let fill = scale["name"].clone();
     append_to(spec, "scales", scale);
@@ -164,6 +167,7 @@ pub(super) fn append_ramp_legend(spec: &mut Value, scale: Value, title: Value) {
         json!({
             "fill": fill,
             "title": title,
+            "format": LEGEND_VALUE_FORMAT,
             "orient": "bottom",
             "direction": "horizontal",
             "titleLimit": LEGEND_TITLE_LIMIT_PX,
@@ -255,6 +259,7 @@ mod tests {
         assert_eq!(spec["legends"][0]["fill"], "s");
         assert_eq!(spec["legends"][0]["title"], json!(["a", "b"]));
         assert_eq!(spec["legends"][0]["direction"], "horizontal");
+        assert_eq!(spec["legends"][0]["format"], ".3~s");
         assert_eq!(
             spec["legends"][0]["gradientThickness"],
             GRADIENT_THICKNESS_PX

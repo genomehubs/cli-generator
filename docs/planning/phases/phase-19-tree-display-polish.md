@@ -21,6 +21,12 @@ Each item lists the intended behaviour and any decisions already made. Open ques
 - Centre axis labels on their tick or gridline.
 - Stop axis and gridlines at the inner edge of the widest bar, so they no longer run under the outermost bars (mainly rect).
 - Support axis and gridlines on stacked charts.
+- Extend gridlines to the outer edge of the top and bottom bars or arcs, plus half a tick font size, so every gridline stays visible.
+- Detect available width for tick labels and omit internal labels as needed to avoid overlap. The first and last labels are always kept.
+- Rotate tick labels to run parallel to their gridline. Consecutive plots can collide even with skipping, so this is preferred over horizontal labels.
+- Reserve enough rect-tree space for the longest rotated tick label.
+- Format legend values with SI suffixes (`.3~s`) to match the ticks.
+- Phylopic `rotate` falls back to upright images on rect trees instead of erroring. `scale_on_rotate` is removed.
 
 ### 2. Ticks and gridlines
 

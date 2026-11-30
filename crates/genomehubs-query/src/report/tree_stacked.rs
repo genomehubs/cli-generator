@@ -7,10 +7,13 @@
 
 use serde_json::{json, Map, Value};
 
-use super::tree_bars::{leaf_number, ValueBand};
+use super::display::TickLabelPlacement;
+use super::plot_spec::AxisMeta;
+use super::tree_bars::{axis_marks, leaf_number, ValueBand};
 use super::tree_category::{append_to, insert_layer};
-use super::tree_layout::parse_bar_gap_px;
+use super::tree_layout::{parse_bar_gap_px, TreeRenderOptions};
 use super::tree_track::{entry_field, parse_width_px};
+use super::tree_value_axis::format_number;
 
 /// Vega data name prefix of the stacked segments; the track's index is appended.
 const DATA_STACKED: &str = "stackedTrack";
@@ -137,16 +140,18 @@ fn parse_total(config: &Value) -> Result<StackedTotal, String> {
 /// Add the stacked segments for `tips` and their legend to `spec`.
 ///
 /// `tips` pairs each leaf's `taxon_id` with its position, and `band` gives the bar geometry.
-/// `index` keeps the Vega names unique when a tree has several tracks.
+/// `index` keeps the Vega names unique when a tree has several tracks. `options` sets the axis font.
 pub(super) fn add_stacked(
     spec: &mut Value,
     tree_nodes: &Map<String, Value>,
     tips: &[(&str, (f64, f64))],
     band: ValueBand,
     track: &StackedTrack,
+    options: &TreeRenderOptions,
     index: usize,
 ) {
-    let largest_total = largest_tip_total(tree_nodes, tips, track);
+    let taxon_ids: Vec<&str> = tips.iter().map(|(taxon_id, _)| *taxon_id).collect();
+    let largest_total = largest_tip_total(tree_nodes, &taxon_ids, track);
     let rows: Vec<Value> = tips
         .iter()
         .flat_map(|(taxon_id, tip)| {
@@ -161,7 +166,67 @@ pub(super) fn add_stacked(
         band.region_mark(&data_name),
         usize::MAX,
     );
+    add_stacked_axis(spec, band, track, largest_total, options, index);
     add_stacked_legend(spec, track, index);
+}
+
+/// Gridlines and tick labels for a stacked track, drawn on a straight band only.
+///
+/// Radial bands draw no axis, since their tick labels would crowd the tracks beside them.
+/// Nothing is drawn when the denominator is not positive.
+fn add_stacked_axis(
+    spec: &mut Value,
+    band: ValueBand,
+    track: &StackedTrack,
+    largest_total: f64,
+    options: &TreeRenderOptions,
+    index: usize,
+) {
+    if band.is_radial() {
+        return;
+    }
+    let Some(axis) = stacked_axis(track.total, largest_total) else {
+        return;
+    };
+    axis_marks(&axis, band, options).insert_into(spec, &format!("Stacked{index}"));
+}
+
+/// Axis for a stacked track's band.
+///
+/// A per-tip track runs from 0% to 100% of each tip's sum. A fixed or largest-tip track runs from
+/// zero to its denominator, labelled in data units. Returns `None` when the denominator is not positive.
+pub(super) fn stacked_axis(total: StackedTotal, largest_total: f64) -> Option<AxisMeta> {
+    let (domain_max, as_share) = match total {
+        StackedTotal::PerTip => (1.0, true),
+        StackedTotal::Fixed(fixed) => (fixed, false),
+        StackedTotal::MaxTip => (largest_total, false),
+    };
+    if domain_max <= 0.0 {
+        return None;
+    }
+    let tick_values = vec![0.0, domain_max / 2.0, domain_max];
+    let tick_labels = tick_values
+        .iter()
+        .map(|value| {
+            if as_share {
+                format!("{:.0}%", value * 100.0)
+            } else {
+                format_number(*value)
+            }
+        })
+        .collect();
+    Some(AxisMeta {
+        field: String::new(),
+        label: None,
+        scale: "linear".to_string(),
+        domain: [0.0, domain_max],
+        tick_values,
+        tick_labels,
+        value_type: "float".to_string(),
+        tick_label_placement: TickLabelPlacement::OnTick,
+        tick_label_stride: 1,
+        tick_label_max_length: None,
+    })
 }
 
 /// Segment rows for one tip, each spanning its share of the denominator.
@@ -210,14 +275,15 @@ fn share(part: f64, denominator: f64) -> f64 {
     (part / denominator).min(1.0)
 }
 
-/// Largest sum of segment values over `tips`; zero when there are no tips.
-fn largest_tip_total(
+/// Largest sum of segment values over `taxon_ids`; zero when there are none.
+pub(super) fn largest_tip_total(
     tree_nodes: &Map<String, Value>,
-    tips: &[(&str, (f64, f64))],
+    taxon_ids: &[&str],
     track: &StackedTrack,
 ) -> f64 {
-    tips.iter()
-        .map(|(taxon_id, _)| tip_values(tree_nodes, taxon_id, track).iter().sum::<f64>())
+    taxon_ids
+        .iter()
+        .map(|taxon_id| tip_values(tree_nodes, taxon_id, track).iter().sum::<f64>())
         .fold(0.0, f64::max)
 }
 
@@ -325,9 +391,19 @@ mod tests {
             tips,
             band(),
             track,
+            &TreeRenderOptions::default(),
             0,
         );
         spec
+    }
+
+    fn layer_names(spec: &Value) -> Vec<String> {
+        spec["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["name"].as_str().map(str::to_string))
+            .collect()
     }
 
     fn rows(spec: &Value) -> &[Value] {
@@ -529,5 +605,73 @@ mod tests {
             .find(|entry| entry["name"] == "stackedTrack0")
             .unwrap();
         assert_eq!(data["values"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn per_tip_axis_labels_are_shares_of_each_tip() {
+        let axis = stacked_axis(StackedTotal::PerTip, 42.0).unwrap();
+
+        assert_eq!(axis.tick_values, vec![0.0, 0.5, 1.0]);
+        assert_eq!(axis.tick_labels, vec!["0%", "50%", "100%"]);
+    }
+
+    #[test]
+    fn max_tip_axis_labels_are_in_data_units() {
+        let axis = stacked_axis(StackedTotal::MaxTip, 10.0).unwrap();
+
+        assert_eq!(axis.domain, [0.0, 10.0]);
+        assert_eq!(axis.tick_labels, vec!["0", "5", "10"]);
+    }
+
+    #[test]
+    fn fixed_total_axis_runs_to_the_fixed_total() {
+        let axis = stacked_axis(StackedTotal::Fixed(200.0), 0.0).unwrap();
+
+        assert_eq!(axis.domain, [0.0, 200.0]);
+        assert_eq!(axis.tick_labels, vec!["0", "100", "200"]);
+    }
+
+    #[test]
+    fn axis_is_absent_when_the_denominator_is_not_positive() {
+        assert!(stacked_axis(StackedTotal::MaxTip, 0.0).is_none());
+        assert!(stacked_axis(StackedTotal::Fixed(0.0), 5.0).is_none());
+    }
+
+    #[test]
+    fn linear_band_adds_gridlines_and_tick_labels() {
+        let spec = add(&two_field_track(StackedTotal::PerTip), &json!({}), &[]);
+        let names = layer_names(&spec);
+
+        assert!(names.contains(&"valueGridStacked0".to_string()));
+        assert!(names.contains(&"valueTicksStacked0".to_string()));
+    }
+
+    #[test]
+    fn radial_band_adds_no_axis() {
+        let radial = ValueBand {
+            shape: BandShape::Radial {
+                centre: (0.0, 0.0),
+                start_radius: 10.0,
+                leaf_radius: 100.0,
+                start_angle: 0.0,
+                sweep: 1.0,
+            },
+            band_px: 12.0,
+            thickness_px: 6.0,
+        };
+        let mut spec = json!({"data": [], "marks": [], "scales": [], "legends": []});
+        add_stacked(
+            &mut spec,
+            &Map::new(),
+            &[],
+            radial,
+            &two_field_track(StackedTotal::PerTip),
+            &TreeRenderOptions::default(),
+            0,
+        );
+
+        assert!(!layer_names(&spec)
+            .iter()
+            .any(|name| name.starts_with("valueGrid") || name.starts_with("valueTicks")));
     }
 }
