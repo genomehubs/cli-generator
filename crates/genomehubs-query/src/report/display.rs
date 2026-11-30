@@ -205,6 +205,8 @@ pub struct TreeOptions {
     pub gridline_width_px: Option<f64>,
     /// Multiplier on every tree font size: labels, tick labels, legend, ring labels, and the credit footer. Applied after `font_size`, `font_scale`, and the fitted default, so one value rescales all text. Default: `1`.
     pub text_scale: Option<f64>,
+    /// Colour theme: a preset name (`"light"` or `"dark"`) or an object with a `preset` and per-role hex overrides. Default: `"light"`.
+    pub theme: Option<serde_json::Value>,
     /// How the category axis is drawn: `"fill"` (ring arcs only, default for `"ring"`), `"dot"` (dot on each node, default elsewhere), `"branch"` (branch coloured by its node's category), or `"box"` (box around each clade sharing a category). `"fill"` is only valid for `"ring"`; the other modes are only valid for the other styles.
     pub category_display: Option<String>,
     /// Value band beside the tips: `"bar"` (default, a bar per tip with error whiskers), `"arc"` (a wedge per tip with error whiskers; circular layouts only), `"ramp"` (a colour tile per tip on a light-to-dark scale with a legend), or `"none"` (no value band). Applies to `"rect"`, `"circ"`, `"radial"`, and `"ring"`; `"arc"` falls back to `"bar"` on `"rect"`.

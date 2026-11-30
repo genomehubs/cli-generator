@@ -14,6 +14,7 @@ use super::tree_layout::{
     Band, BandKind, ErrorBarWidth, TipBandOrder, TreeBands, TreeRenderOptions, ValueDisplay,
 };
 use super::tree_ramp::{append_ramp_legend, ramp_scale, scale_fraction, RampColours};
+use super::tree_theme::TreeTheme;
 
 /// Gap between the tips and the first band beside them, in pixels.
 const TIP_GAP_PX: f64 = 10.0;
@@ -23,23 +24,14 @@ const AXIS_LABEL_GAP_PX: f64 = 10.0;
 const BAR_BAND_FRACTION: f64 = 0.2;
 /// Share of the plot extent reserved for the colour ramp.
 const RAMP_BAND_FRACTION: f64 = 0.06;
-/// Bar colour for tips without a category colour.
-pub(super) const DEFAULT_BAR_COLOUR: &str = "#4e79a7";
-const WHISKER_COLOUR: &str = "#333333";
 const WHISKER_WIDTH_PX: f64 = 1.0;
 /// Whisker end-cap half-length as a share of the bar thickness, with a floor of one pixel.
 const CAP_FRACTION: f64 = 0.5;
 const MIN_CAP_PX: f64 = 1.0;
 /// Error bar width in pixels at or below which the whisker is a bare line with no caps.
 const BARE_ERROR_BAR_PX: f64 = 1.0;
-const GRID_COLOUR: &str = "#d0d0d0";
-/// Gridline colour under the `invert` style, drawn over the shaded band.
-const INVERT_GRID_COLOUR: &str = "#ffffff";
-/// Shading between the outermost gridlines under the `invert` style.
-const INVERT_SHADE_COLOUR: &str = "#eeeeee";
 /// Dash pattern of gridlines under the `dash` style, in pixels.
 const DASH_PATTERN_PX: [f64; 2] = [4.0, 3.0];
-const TICK_COLOUR: &str = "#666666";
 /// Gap between a straight band's tick labels and the end of its gridlines, in pixels.
 pub(super) const TICK_OFFSET_PX: f64 = 3.0;
 /// Average glyph width as a share of the font size, used to estimate tick label length.
@@ -748,6 +740,8 @@ pub(super) struct ValueMarks {
     ticks: Vec<Value>,
     /// Font size in pixels of the tick labels.
     tick_font_px: f64,
+    /// Colour of the tick labels.
+    tick_colour: String,
     /// Whether the gridlines are dashed.
     grid_dash: bool,
     /// One row per shaded area with `path` and `colour`, drawn beneath the gridlines.
@@ -774,17 +768,20 @@ impl ValueMarks {
             spec,
             &ticks,
             self.ticks,
-            tick_mark(&ticks, self.tick_font_px),
+            tick_mark(&ticks, self.tick_font_px, &self.tick_colour),
             usize::MAX,
         );
     }
 }
 
-/// Colour of a value mark: the tip's category colour, or the default bar colour.
-pub(super) fn category_bar_colour(tree_nodes: &Map<String, Value>) -> impl Fn(&str) -> String + '_ {
+/// Colour of a value mark: the tip's category colour, or `default_bar` for tips without one.
+pub(super) fn category_bar_colour<'a>(
+    tree_nodes: &'a Map<String, Value>,
+    default_bar: &'a str,
+) -> impl Fn(&str) -> String + 'a {
     move |taxon_id| {
         node_colour(tree_nodes, taxon_id)
-            .unwrap_or(DEFAULT_BAR_COLOUR)
+            .unwrap_or(default_bar)
             .to_string()
     }
 }
@@ -852,6 +849,7 @@ pub(super) fn value_marks_styled(
                 band,
                 *tip,
                 options.error_bar_width,
+                &options.theme.whisker,
             ));
         }
     }
@@ -887,7 +885,11 @@ fn axis_layers(
     }
     let mut marks = axis_marks(axis, band, options, axis_style);
     if axis_style.gridlines == GridlineStyle::Invert {
-        marks.shade = vec![shade_row(band, options.axis_font_px())];
+        marks.shade = vec![shade_row(
+            band,
+            options.axis_font_px(),
+            &options.theme.invert_shade,
+        )];
     }
     marks
 }
@@ -910,6 +912,7 @@ pub(super) fn axis_marks(
             font_px,
             axis_style.gridlines,
             options.gridline_width(),
+            &options.theme,
         ),
         grid_dash: axis_style.gridlines == GridlineStyle::Dash,
         ticks: if axis_style.ticks {
@@ -918,35 +921,37 @@ pub(super) fn axis_marks(
             Vec::new()
         },
         tick_font_px: font_px,
+        tick_colour: options.theme.tick.clone(),
         ..ValueMarks::default()
     }
 }
 
 /// Shaded row for the `invert` style: the whole axis from its min to its max, out to the gridline ends.
-fn shade_row(band: ValueBand, font_px: f64) -> Value {
+fn shade_row(band: ValueBand, font_px: f64, colour: &str) -> Value {
     json!({
         "path": band.shape.area_path(band.offset(0.0), band.offset(1.0), band.gridline_reach_px(font_px)),
-        "colour": INVERT_SHADE_COLOUR,
+        "colour": colour,
     })
 }
 
 /// Gridline rows for every tick value that can be placed on the axis; none when `style` is `Off`.
 ///
-/// Each row is stroked `width_px` wide.
+/// Each row is stroked `width_px` wide in the theme's gridline colour.
 fn grid_rows(
     axis: &AxisMeta,
     band: ValueBand,
     font_px: f64,
     style: GridlineStyle,
     width_px: f64,
+    theme: &TreeTheme,
 ) -> Vec<Value> {
     if style == GridlineStyle::Off {
         return Vec::new();
     }
     let colour = if style == GridlineStyle::Invert {
-        INVERT_GRID_COLOUR
+        theme.invert_grid.as_str()
     } else {
-        GRID_COLOUR
+        theme.grid.as_str()
     };
     axis.tick_values
         .iter()
@@ -1032,6 +1037,7 @@ fn whisker_row(
     band: ValueBand,
     tip: (f64, f64),
     width: ErrorBarWidth,
+    colour: &str,
 ) -> Option<Value> {
     let low = value_fraction(leaf_number(tree_nodes, taxon_id, &axis.field, "min")?, axis)?;
     let high = value_fraction(leaf_number(tree_nodes, taxon_id, &axis.field, "max")?, axis)?;
@@ -1045,7 +1051,7 @@ fn whisker_row(
         ),
         None => span,
     };
-    Some(json!({"path": path, "colour": WHISKER_COLOUR, "width": WHISKER_WIDTH_PX}))
+    Some(json!({"path": path, "colour": colour, "width": WHISKER_WIDTH_PX}))
 }
 
 /// Half the length in pixels of each min and max cap, or `None` when the whisker has no caps.
@@ -1116,7 +1122,7 @@ pub(super) fn add_ramp_legend(
 }
 
 /// Text mark that draws each tick row's `label` at its anchor, from the rows named `data_name`.
-fn tick_mark(data_name: &str, font_px: f64) -> Value {
+fn tick_mark(data_name: &str, font_px: f64, colour: &str) -> Value {
     json!({
         "type": "text",
         "from": {"data": data_name},
@@ -1128,7 +1134,7 @@ fn tick_mark(data_name: &str, font_px: f64) -> Value {
             "baseline": {"field": "baseline"},
             "angle": {"field": "angle"},
             "fontSize": {"value": font_px},
-            "fill": {"value": TICK_COLOUR},
+            "fill": {"value": colour},
         }},
     })
 }
@@ -1138,6 +1144,13 @@ mod tests {
     use super::*;
     use crate::report::display::TickLabelPlacement;
     use crate::report::tree_layout::TipAlignment;
+
+    /// Light theme colours that the tests compare against.
+    const DEFAULT_BAR_COLOUR: &str = "#4e79a7";
+    const WHISKER_COLOUR: &str = "#333333";
+    const GRID_COLOUR: &str = "#d0d0d0";
+    const INVERT_GRID_COLOUR: &str = "#ffffff";
+    const INVERT_SHADE_COLOUR: &str = "#eeeeee";
 
     fn axis(scale: &str, domain: [f64; 2]) -> AxisMeta {
         AxisMeta {
@@ -1187,7 +1200,14 @@ mod tests {
             ..axis("linear", [0.0, 100.0])
         };
 
-        let rows = grid_rows(&axis, linear_band(), 11.0, GridlineStyle::Solid, 2.0);
+        let rows = grid_rows(
+            &axis,
+            linear_band(),
+            11.0,
+            GridlineStyle::Solid,
+            2.0,
+            &TreeTheme::light(),
+        );
 
         assert_eq!(rows.len(), 3);
         assert!(rows.iter().all(|row| row["width"] == 2.0), "{rows:?}");
@@ -1201,7 +1221,14 @@ mod tests {
         };
         let width = options(ValueDisplay::Bar, false).gridline_width();
 
-        let rows = grid_rows(&axis, linear_band(), 11.0, GridlineStyle::Solid, width);
+        let rows = grid_rows(
+            &axis,
+            linear_band(),
+            11.0,
+            GridlineStyle::Solid,
+            width,
+            &TreeTheme::light(),
+        );
 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["width"], 0.5);
@@ -1322,7 +1349,7 @@ mod tests {
             &axis("linear", [0.0, 100.0]),
             linear_band(),
             &options(ValueDisplay::Bar, true),
-            category_bar_colour(&nodes),
+            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
         );
         assert_eq!(marks.bars.len(), 1);
         assert_eq!(marks.bars[0]["width"], 6.0);
@@ -1338,7 +1365,7 @@ mod tests {
             &axis("linear", [0.0, 100.0]),
             linear_band(),
             &options(ValueDisplay::Bar, true),
-            category_bar_colour(&nodes),
+            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
         );
         // Band length is 120; a full-scale value runs from the tip at x=100 to x=220.
         assert_eq!(marks.bars[0]["path"], "M100.00,10.00L220.00,10.00");
@@ -1356,7 +1383,7 @@ mod tests {
             &meta,
             linear_band(),
             &options(ValueDisplay::Bar, false),
-            category_bar_colour(&nodes),
+            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
         );
         let hidden = value_marks(
             &nodes,
@@ -1364,7 +1391,7 @@ mod tests {
             &meta,
             linear_band(),
             &options(ValueDisplay::Bar, true),
-            category_bar_colour(&nodes),
+            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
         );
         assert_eq!(shown.bars.len(), 2);
         assert_eq!(hidden.bars.len(), 1);
@@ -1382,7 +1409,7 @@ mod tests {
             &axis("linear", [0.0, 100.0]),
             linear_band(),
             &options(ValueDisplay::Ramp, false),
-            category_bar_colour(&nodes),
+            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
         );
         assert_eq!(marks.bars.len(), 1);
         assert_eq!(marks.bars[0]["colour"], "#08306b");
@@ -1398,7 +1425,7 @@ mod tests {
             &axis("linear", [0.0, 100.0]),
             linear_band(),
             &options(ValueDisplay::Off, false),
-            category_bar_colour(&nodes),
+            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
         );
         assert_eq!(marks, ValueMarks::default());
     }
@@ -1414,7 +1441,7 @@ mod tests {
             &meta,
             linear_band(),
             &options(ValueDisplay::Bar, false),
-            category_bar_colour(&tree(json!({}))),
+            category_bar_colour(&tree(json!({})), DEFAULT_BAR_COLOUR),
         );
         assert_eq!(marks.grid.len(), 3);
         assert_eq!(marks.ticks.len(), 3);
@@ -1767,7 +1794,7 @@ mod tests {
             &meta,
             linear_band(),
             &options(ValueDisplay::Bar, true),
-            category_bar_colour(&nodes),
+            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
         );
         let mut spec = json!({"data": [], "marks": [{"type": "symbol"}]});
         marks.insert_into(&mut spec, "");
@@ -1869,7 +1896,7 @@ mod tests {
             &axis("linear", [0.0, 100.0]),
             radial_band(),
             &options(ValueDisplay::Arc, true),
-            category_bar_colour(&nodes),
+            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
         );
         assert_eq!(marks.arcs.len(), 1);
         assert!(marks.bars.is_empty());
@@ -1885,7 +1912,7 @@ mod tests {
             &axis("linear", [0.0, 100.0]),
             linear_band(),
             &options(ValueDisplay::Arc, true),
-            category_bar_colour(&nodes),
+            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
         );
         assert!(marks.arcs.is_empty());
         assert_eq!(marks.bars.len(), 1);
@@ -1958,7 +1985,7 @@ mod tests {
             &meta,
             linear_band(),
             &options(ValueDisplay::Ramp, true),
-            category_bar_colour(&nodes),
+            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
         );
         assert!(marks.grid.is_empty());
         assert!(marks.ticks.is_empty());
@@ -1984,7 +2011,7 @@ mod tests {
         assert_eq!(axis_label_px(&reserving, false), 0.0);
         let ramp = TreeRenderOptions {
             value_display: ValueDisplay::Ramp,
-            ..reserving
+            ..reserving.clone()
         };
         assert_eq!(axis_label_px(&ramp, true), 0.0);
         let not_reserved = TreeRenderOptions {

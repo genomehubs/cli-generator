@@ -13,7 +13,7 @@ use super::palette::is_hex_colour;
 use super::plot_spec::AxisMeta;
 use super::tree_bars::{
     add_ramp_legend, value_band_px, value_marks_styled, AxisStyle, GridlineStyle, ValueBand,
-    DEFAULT_BAR_COLOUR, RAMP_SCALE,
+    RAMP_SCALE,
 };
 use super::tree_category::{field_colour, insert_layer, node_colour};
 use super::tree_layout::{
@@ -256,13 +256,14 @@ fn category_track_colour(
     }
 }
 
-/// Colour function for value marks: the track colour, or the default bar colour when a tip has no category colour.
+/// Colour function for value marks: the track colour, or `default_bar` when a tip has no category colour.
 fn value_colour_of<'a>(
     tree_nodes: &'a Map<String, Value>,
     colour: &'a TrackColour,
+    default_bar: &'a str,
 ) -> impl Fn(&str) -> String + 'a {
     move |taxon_id| {
-        track_colour(tree_nodes, taxon_id, colour).unwrap_or_else(|| DEFAULT_BAR_COLOUR.to_string())
+        track_colour(tree_nodes, taxon_id, colour).unwrap_or_else(|| default_bar.to_string())
     }
 }
 
@@ -285,7 +286,7 @@ pub(super) fn add_value_track(
         error_bar_width: track
             .error_bar_width
             .unwrap_or(inputs.options.error_bar_width),
-        ..*inputs.options
+        ..inputs.options.clone()
     };
     let suffix = format!("{VALUE_SUFFIX}{index}");
     let ticked = track.ticked_axis(axis);
@@ -296,7 +297,11 @@ pub(super) fn add_value_track(
         band,
         &options,
         track.axis_style(),
-        value_colour_of(inputs.tree_nodes, &track.colour),
+        value_colour_of(
+            inputs.tree_nodes,
+            &track.colour,
+            &inputs.options.theme.default_bar,
+        ),
     )
     .insert_into(spec, &suffix);
     if track.display == ValueDisplay::Ramp {
@@ -348,6 +353,7 @@ mod tests {
     use crate::report::tree_layout::TipAlignment;
 
     const PALETTE_COLOUR: &str = "#aaaaaa";
+    const DEFAULT_BAR_COLOUR: &str = "#4e79a7";
 
     fn axis() -> AxisMeta {
         AxisMeta {

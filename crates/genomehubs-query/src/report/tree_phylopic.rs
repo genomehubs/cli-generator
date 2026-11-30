@@ -45,8 +45,6 @@ const CREDIT_PREFIX: &str = "Silhouettes via PhyloPic: ";
 const CREDIT_INSET_PX: f64 = 4.0;
 /// Font size in pixels of the credit footer before `text_scale` is applied.
 const CREDIT_FONT_PX: f64 = 9.0;
-/// Colour of the credit footer text.
-const CREDIT_COLOUR: &str = "#666666";
 /// Licence value used when PhyloPic gives no licence that maps to an SPDX identifier.
 const UNKNOWN_LICENCE: &str = "unknown";
 /// Licence that needs no credit line, as an SPDX identifier.
@@ -443,17 +441,29 @@ pub(super) fn add_phylopics(
     }
     let rows: Vec<Value> = placed
         .iter()
-        .map(|(image, tip)| image_row(band, track, image, *tip))
+        .map(|(image, tip)| image_row(band, track, image, *tip, &inputs.options.theme.silhouette))
         .collect();
     let data_name = format!("{DATA_IMAGES}{index}");
     insert_layer(spec, &data_name, rows, image_mark(&data_name), usize::MAX);
     let images: Vec<&PhylopicImage> = placed.iter().map(|(image, _)| image).collect();
     let credit_px = CREDIT_FONT_PX * inputs.options.text_ratio();
-    add_credits(spec, &images, track.credits, credit_px);
+    add_credits(
+        spec,
+        &images,
+        track.credits,
+        credit_px,
+        &inputs.options.theme.credit,
+    );
 }
 
 /// Show the credits of `images` as `mode` says: a strip below the tree, or legend rows in data.
-fn add_credits(spec: &mut Value, images: &[&PhylopicImage], mode: CreditMode, credit_px: f64) {
+fn add_credits(
+    spec: &mut Value,
+    images: &[&PhylopicImage],
+    mode: CreditMode,
+    credit_px: f64,
+    colour: &str,
+) {
     let lines: BTreeSet<String> = images
         .iter()
         .filter(|image| mode.includes(image))
@@ -463,7 +473,7 @@ fn add_credits(spec: &mut Value, images: &[&PhylopicImage], mode: CreditMode, cr
         return;
     }
     match mode {
-        CreditMode::Footer | CreditMode::Required => add_footer(spec, &lines, credit_px),
+        CreditMode::Footer | CreditMode::Required => add_footer(spec, &lines, credit_px, colour),
         CreditMode::Legend => add_legend(spec, &lines),
         CreditMode::Hidden => {}
     }
@@ -472,7 +482,7 @@ fn add_credits(spec: &mut Value, images: &[&PhylopicImage], mode: CreditMode, cr
 /// Grow the canvas by a strip below the tree, and draw the credit `lines` in it.
 ///
 /// The tree keeps its place at the top, so the strip never overlaps the tips or their labels.
-fn add_footer(spec: &mut Value, lines: &BTreeSet<String>, credit_px: f64) {
+fn add_footer(spec: &mut Value, lines: &BTreeSet<String>, credit_px: f64, colour: &str) {
     let Some(tree_height) = spec.get("height").and_then(Value::as_f64) else {
         return;
     };
@@ -492,7 +502,7 @@ fn add_footer(spec: &mut Value, lines: &BTreeSet<String>, credit_px: f64) {
         spec,
         DATA_CREDITS,
         footer,
-        credit_mark(credit_px),
+        credit_mark(credit_px, colour),
         usize::MAX,
     );
 }
@@ -533,9 +543,10 @@ fn image_row(
     track: &PhylopicTrack,
     image: &PhylopicImage,
     tip: (f64, f64),
+    silhouette: &str,
 ) -> Value {
     let (x, y) = band.point_at(tip, band.band_px / 2.0);
-    if let Some(url) = turned_url(band, tip, track, image) {
+    if let Some(url) = turned_url(band, tip, track, image, silhouette) {
         return json!({"x": x, "y": y, "width": track.size_px, "height": track.size_px, "url": url});
     }
     let (width, height) = fit_box(track.size_px, image.ratio);
@@ -551,11 +562,12 @@ fn turned_url(
     tip: (f64, f64),
     track: &PhylopicTrack,
     image: &PhylopicImage,
+    silhouette: &str,
 ) -> Option<String> {
     if !track.rotate || !band.is_radial() {
         return None;
     }
-    rotated_svg_data_uri(image.svg.as_deref()?, image_rotation(band, tip))
+    rotated_svg_data_uri(image.svg.as_deref()?, image_rotation(band, tip), silhouette)
 }
 
 /// Prefix of a data URI that holds SVG markup.
@@ -591,7 +603,8 @@ fn view_box_size(view_box: &str) -> Option<(f64, f64)> {
 /// Data URI of the SVG `svg` turned by `degrees` about the centre of its box, or `None` without a `viewBox`.
 ///
 /// The content is drawn at a fixed size, fitted to the box when upright, so it does not shrink as it turns.
-fn rotated_svg_data_uri(svg: &str, degrees: f64) -> Option<String> {
+/// `silhouette` replaces the content's `fill` and `stroke` paints, except `none`, so transparent parts stay transparent.
+fn rotated_svg_data_uri(svg: &str, degrees: f64, silhouette: &str) -> Option<String> {
     let open = svg.find("<svg")?;
     let open_end = open + svg[open..].find('>')?;
     let view_box = attribute(&svg[open..=open_end], "viewBox")?;
@@ -600,13 +613,13 @@ fn rotated_svg_data_uri(svg: &str, degrees: f64) -> Option<String> {
     if close <= open_end {
         return None;
     }
-    let content = &svg[open_end + 1..close];
+    let content = silhouette_paint(&svg[open_end + 1..close], silhouette);
     let scale = 1.0 / view_width.max(view_height);
     let (width, height) = (view_width * scale, view_height * scale);
     let (x, y) = ((1.0 - width) / 2.0, (1.0 - height) / 2.0);
     let wrapped = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 1 1\">\
-         <g transform=\"rotate({degrees} 0.5 0.5)\">\
+         <g transform=\"rotate({degrees} 0.5 0.5)\" fill=\"{silhouette}\">\
          <svg x=\"{x}\" y=\"{y}\" width=\"{width}\" height=\"{height}\" viewBox=\"{view_box}\">{content}</svg>\
          </g></svg>"
     );
@@ -614,6 +627,83 @@ fn rotated_svg_data_uri(svg: &str, degrees: f64) -> Option<String> {
         "{SVG_DATA_URI_PREFIX}{}",
         utf8_percent_encode(&wrapped, SVG_DATA_URI_SET)
     ))
+}
+
+/// `content` with each `fill` and `stroke` paint, attribute or inline style, set to `silhouette` unless `none`.
+fn silhouette_paint(content: &str, silhouette: &str) -> String {
+    let mut recoloured = String::with_capacity(content.len());
+    let mut copied_to = 0;
+    while let Some(paint) = next_paint_value(content, copied_to) {
+        recoloured.push_str(&content[copied_to..paint.start]);
+        recoloured.push_str(&recolour_value(
+            paint.name,
+            &content[paint.start..paint.end],
+            silhouette,
+        ));
+        copied_to = paint.end;
+    }
+    recoloured.push_str(&content[copied_to..]);
+    recoloured
+}
+
+/// A quoted `fill`, `stroke` or `style` attribute value; `start..end` excludes the quotes.
+struct PaintValue {
+    name: &'static str,
+    start: usize,
+    end: usize,
+}
+
+/// The first paint attribute at or after `from` in `content`.
+fn next_paint_value(content: &str, from: usize) -> Option<PaintValue> {
+    content[from..]
+        .match_indices('=')
+        .find_map(|(offset, _)| paint_value_at(content, from + offset))
+}
+
+/// The paint attribute whose `=` is at `equals`, if it is a whole attribute name.
+fn paint_value_at(content: &str, equals: usize) -> Option<PaintValue> {
+    let before = &content[..equals];
+    let name = ["fill", "stroke", "style"]
+        .into_iter()
+        .find(|name| before.ends_with(*name))?;
+    let before_name = &before[..before.len() - name.len()];
+    if !before_name.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let quote = content[equals + 1..]
+        .chars()
+        .next()
+        .filter(|c| *c == '"' || *c == '\'')?;
+    let start = equals + 2;
+    let end = start + content[start..].find(quote)?;
+    Some(PaintValue { name, start, end })
+}
+
+/// `value` with its paint replaced by `silhouette`, or left as it is when `none`.
+fn recolour_value(name: &str, value: &str, silhouette: &str) -> String {
+    if name == "style" {
+        return recolour_style(value, silhouette);
+    }
+    if value.trim() == "none" {
+        return value.to_string();
+    }
+    silhouette.to_string()
+}
+
+/// The inline `style` declarations in `style` with `fill` and `stroke` set to `silhouette`, unless `none`.
+fn recolour_style(style: &str, silhouette: &str) -> String {
+    style
+        .split(';')
+        .map(|declaration| match declaration.split_once(':') {
+            Some((property, value))
+                if matches!(property.trim(), "fill" | "stroke") && value.trim() != "none" =>
+            {
+                format!("{}:{silhouette}", property.trim())
+            }
+            _ => declaration.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 /// Value of attribute `name` in the start tag `tag`, whichever quote mark it uses.
@@ -643,7 +733,7 @@ fn image_mark(data_name: &str) -> Value {
 }
 
 /// Vega mark that draws the credit footer line.
-fn credit_mark(font_px: f64) -> Value {
+fn credit_mark(font_px: f64, colour: &str) -> Value {
     json!({
         "type": "text",
         "from": {"data": DATA_CREDITS},
@@ -653,7 +743,7 @@ fn credit_mark(font_px: f64) -> Value {
             "text": {"field": "text"},
             "baseline": {"value": "bottom"},
             "fontSize": {"value": font_px},
-            "fill": {"value": CREDIT_COLOUR}
+            "fill": {"value": colour}
         }}
     })
 }
@@ -663,6 +753,12 @@ mod tests {
     use super::super::tree_bars::BandShape;
     use super::super::tree_layout::TreeRenderOptions;
     use super::*;
+
+    #[test]
+    fn credit_mark_fills_text_with_the_given_colour() {
+        let mark = credit_mark(9.0, "#abcdef");
+        assert_eq!(mark["encode"]["enter"]["fill"]["value"], "#abcdef");
+    }
 
     /// Candidates at fractions `0.0, 0.1, ..., 0.9`, named `t0`, `t1`, ...
     fn tenths() -> Vec<(String, f64)> {
@@ -966,9 +1062,30 @@ mod tests {
             credits: CreditMode::Hidden,
             rotate,
         };
-        assert!(turned_url(radial_band(), (600.0, 300.0), &track(true), &image).is_some());
-        assert!(turned_url(radial_band(), (600.0, 300.0), &track(false), &image).is_none());
-        assert!(turned_url(linear_band(), (100.0, 50.0), &track(true), &image).is_none());
+        assert!(turned_url(
+            radial_band(),
+            (600.0, 300.0),
+            &track(true),
+            &image,
+            "#000000"
+        )
+        .is_some());
+        assert!(turned_url(
+            radial_band(),
+            (600.0, 300.0),
+            &track(false),
+            &image,
+            "#000000"
+        )
+        .is_none());
+        assert!(turned_url(
+            linear_band(),
+            (100.0, 50.0),
+            &track(true),
+            &image,
+            "#000000"
+        )
+        .is_none());
     }
 
     /// Vector markup of a silhouette, as PhyloPic serves it, with a `viewBox`.
@@ -1022,7 +1139,7 @@ mod tests {
         assert_eq!(row["width"], json!(16.0));
         assert_eq!(row["height"], json!(16.0));
         let markup = decode_svg_data_uri(row["url"].as_str().unwrap());
-        assert!(markup.contains("<g transform=\"rotate(180 0.5 0.5)\">"));
+        assert!(markup.contains("<g transform=\"rotate(180 0.5 0.5)\" fill=\"#000000\">"));
         assert!(markup.contains("<path d=\"M0 0h80v40H0z\"/>"));
         assert!(spec["data"][0]["values"][0]["url"]
             .as_str()
@@ -1048,24 +1165,35 @@ mod tests {
 
     #[test]
     fn rotated_svg_data_uri_redraws_content_turned_about_its_centre() {
-        let uri = rotated_svg_data_uri(TEST_SVG, 90.0).unwrap();
+        let uri = rotated_svg_data_uri(TEST_SVG, 90.0, "#ffffff").unwrap();
         let markup = decode_svg_data_uri(&uri);
-        assert!(markup.contains("<g transform=\"rotate(90 0.5 0.5)\">"));
+        assert!(markup.contains("<g transform=\"rotate(90 0.5 0.5)\" fill=\"#ffffff\">"));
         assert!(markup.contains("viewBox=\"0 0 80 40\""));
         assert!(markup.contains("<path d=\"M0 0h80v40H0z\"/>"));
         assert!(!uri.contains(' '));
     }
 
     #[test]
+    fn rotated_svg_data_uri_recolours_fills_and_strokes_but_keeps_none() {
+        let svg = r##"<svg viewBox="0 0 10 10"><path fill="#000000" fill-rule="evenodd" d="M0 0h10v10H0z"/><path fill="none" stroke="#333333" d="M0 0l10 10"/><path style="fill:#222222;stroke:none" d="M10 0l-10 10"/></svg>"##;
+        let markup = decode_svg_data_uri(&rotated_svg_data_uri(svg, 0.0, "#ffffff").unwrap());
+        assert!(
+            markup.contains("<path fill=\"#ffffff\" fill-rule=\"evenodd\" d=\"M0 0h10v10H0z\"/>")
+        );
+        assert!(markup.contains("<path fill=\"none\" stroke=\"#ffffff\" d=\"M0 0l10 10\"/>"));
+        assert!(markup.contains("<path style=\"fill:#ffffff;stroke:none\" d=\"M10 0l-10 10\"/>"));
+    }
+
+    #[test]
     fn rotated_svg_data_uri_needs_a_viewbox() {
-        assert!(rotated_svg_data_uri("<svg width=\"10\"></svg>", 0.0).is_none());
-        assert!(rotated_svg_data_uri("<svg viewBox=\"0 0 0 1\"></svg>", 0.0).is_none());
-        assert!(rotated_svg_data_uri("not svg", 0.0).is_none());
+        assert!(rotated_svg_data_uri("<svg width=\"10\"></svg>", 0.0, "#000000").is_none());
+        assert!(rotated_svg_data_uri("<svg viewBox=\"0 0 0 1\"></svg>", 0.0, "#000000").is_none());
+        assert!(rotated_svg_data_uri("not svg", 0.0, "#000000").is_none());
     }
 
     /// The drawn `width` and `height` of the inner `svg` of a turned silhouette.
     fn drawn_size(degrees: f64) -> String {
-        let uri = rotated_svg_data_uri(TEST_SVG, degrees).unwrap();
+        let uri = rotated_svg_data_uri(TEST_SVG, degrees, "#000000").unwrap();
         let markup = decode_svg_data_uri(&uri);
         let start = markup.find("width=").unwrap();
         let end = markup.find(" viewBox=\"0 0 80 40\"").unwrap();

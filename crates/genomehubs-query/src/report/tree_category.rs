@@ -17,8 +17,6 @@ use super::tree_rect::LayoutNode;
 pub(super) const CAT_COLOUR_KEY: &str = "catColour";
 /// Node key holding each category-track field's colour, keyed by field name.
 const FIELD_COLOURS_KEY: &str = "fieldColours";
-/// Stroke colour for branches and tips without a category.
-pub(super) const PLAIN_COLOUR: &str = "#555555";
 /// Name of the Vega ordinal scale that maps category labels to colours.
 pub(super) const CATEGORY_SCALE: &str = "category";
 /// Vega data set holding the dot rows.
@@ -249,16 +247,17 @@ fn set_field_colour(node: &mut Map<String, Value>, field: &str, colour: &str) {
 /// Link rows for a rectangular or polar layout, each carrying its stroke `colour`.
 ///
 /// In `Branch` mode both paths of a node take that node's category colour. Every
-/// other mode uses the plain colour.
-pub(super) fn link_rows(
+/// other mode, and any uncategorised node, takes `plain_colour`.
+pub(super) fn link_rows<'a>(
     nodes: &[LayoutNode],
-    tree_nodes: &Map<String, Value>,
+    tree_nodes: &'a Map<String, Value>,
     display: CategoryDisplay,
+    plain_colour: &'a str,
 ) -> Vec<Value> {
     nodes
         .iter()
         .flat_map(|node| {
-            let colour = branch_colour(tree_nodes, &node.taxon_id, display);
+            let colour = branch_colour(tree_nodes, &node.taxon_id, display, plain_colour);
             [node.arm_path.as_deref(), node.bar_path.as_deref()]
                 .into_iter()
                 .flatten()
@@ -267,15 +266,16 @@ pub(super) fn link_rows(
         .collect()
 }
 
-/// Stroke colour for the branches of `taxon_id` under `display`.
+/// Stroke colour for the branches of `taxon_id` under `display`, falling back to `plain_colour`.
 fn branch_colour<'a>(
     tree_nodes: &'a Map<String, Value>,
     taxon_id: &str,
     display: CategoryDisplay,
+    plain_colour: &'a str,
 ) -> &'a str {
     match display {
-        CategoryDisplay::Branch => node_colour(tree_nodes, taxon_id).unwrap_or(PLAIN_COLOUR),
-        CategoryDisplay::Fill | CategoryDisplay::Dot | CategoryDisplay::Box => PLAIN_COLOUR,
+        CategoryDisplay::Branch => node_colour(tree_nodes, taxon_id).unwrap_or(plain_colour),
+        CategoryDisplay::Fill | CategoryDisplay::Dot | CategoryDisplay::Box => plain_colour,
     }
 }
 
@@ -677,6 +677,8 @@ mod tests {
         assert_eq!(bounding_box(&[], 1.0), None);
     }
 
+    const PLAIN_COLOUR: &str = "#555555";
+
     #[test]
     fn branch_mode_colours_links_of_categorised_nodes_only() {
         let nodes = tree(json!({"a": {"catColour": "#ff0000"}, "b": {}}));
@@ -685,8 +687,8 @@ mod tests {
             layout_node("b", 0.0, 0.0, Some("M0,0L2,2")),
         ];
 
-        let branch = link_rows(&layout, &nodes, CategoryDisplay::Branch);
-        let dot = link_rows(&layout, &nodes, CategoryDisplay::Dot);
+        let branch = link_rows(&layout, &nodes, CategoryDisplay::Branch, PLAIN_COLOUR);
+        let dot = link_rows(&layout, &nodes, CategoryDisplay::Dot, PLAIN_COLOUR);
 
         assert_eq!(branch[0]["colour"], json!("#ff0000"));
         assert_eq!(branch[1]["colour"], json!(PLAIN_COLOUR));

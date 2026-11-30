@@ -6,6 +6,7 @@
 //! hop counts.
 
 use super::tree_ramp::RampColours;
+use super::tree_theme::TreeTheme;
 use std::collections::{HashMap, HashSet};
 
 /// How tip positions are chosen for a tree report.
@@ -262,7 +263,7 @@ pub(super) const DEFAULT_LEGEND_FONT_PX: f64 = 11.0;
 pub(super) const DEFAULT_GRIDLINE_WIDTH_PX: f64 = 0.5;
 
 /// Display options shared by every tree layout.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct TreeRenderOptions {
     /// Tip placement for `"rect"`, `"circ"`, and `"radial"` layouts.
     pub alignment: TipAlignment,
@@ -300,6 +301,8 @@ pub struct TreeRenderOptions {
     pub gridline_width_px: Option<f64>,
     /// Multiplier applied to every tree font size; `None` keeps sizes unchanged.
     pub text_scale: Option<f64>,
+    /// Colours for every tree mark that a track does not colour itself.
+    pub theme: TreeTheme,
 }
 
 impl TreeRenderOptions {

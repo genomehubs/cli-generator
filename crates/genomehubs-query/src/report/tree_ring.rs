@@ -26,10 +26,6 @@ use super::tree_polar::{validate_angles, CENTRE_HOLE_PX};
 use super::tree_rect::{layout_nodes_from_tree_nodes, tip_label, topology, PADDING_PX};
 use super::tree_track::{add_tracks, legacy_value_axis, track_widths, TrackInputs, TreeTrack};
 
-/// Fill colour of every annular sector.
-const RING_FILL: &str = "#9b9ca1";
-/// Colour of the sector separators and the labels.
-const RING_LIGHT: &str = "#ffffff";
 /// Label font size in pixels when no `font_size` is set; shared by every sector.
 const DEFAULT_RING_FONT_PX: f64 = 10.0;
 /// Stroke width of the sector borders in pixels.
@@ -102,7 +98,8 @@ pub fn ring_tree_vega(
     let paths: Vec<Value> = arcs
         .iter()
         .map(|arc| {
-            let colour = node_colour(tree_nodes, &arc.taxon_id).unwrap_or(RING_FILL);
+            let colour =
+                node_colour(tree_nodes, &arc.taxon_id).unwrap_or(options.theme.ring_fill.as_str());
             json!({ "d": arc_path(arc, centre), "colour": colour })
         })
         .collect();
@@ -115,7 +112,14 @@ pub fn ring_tree_vega(
         options.label_orientation,
         options.tip_label_width,
     );
-    let mut spec = ring_vega_spec(paths, labels, width, height, title);
+    let mut spec = ring_vega_spec(
+        paths,
+        labels,
+        width,
+        height,
+        title,
+        &options.theme.ring_light,
+    );
     let outer = ring_outer_radius(plot_width, plot_height, bands.clone());
     let leaves = ring_leaf_tips(&arcs, centre);
     let arc_px = outer * total_angle.to_radians() / leaves.len().max(1) as f64;
@@ -156,7 +160,7 @@ pub fn ring_tree_vega(
             axis,
             band,
             &options,
-            category_bar_colour(tree_nodes),
+            category_bar_colour(tree_nodes, &options.theme.default_bar),
         )
         .insert_into(&mut spec, "");
     }
@@ -509,6 +513,7 @@ fn ring_vega_spec(
     width: u64,
     height: u64,
     title: Option<&str>,
+    ring_light: &str,
 ) -> Value {
     let mut spec = json!({
         "$schema": "https://vega.github.io/schema/vega/v6.json",
@@ -525,7 +530,7 @@ fn ring_vega_spec(
                 "encode": {"enter": {
                     "path": {"field": "d"},
                     "fill": {"field": "colour"},
-                    "stroke": {"value": RING_LIGHT},
+                    "stroke": {"value": ring_light},
                     "strokeWidth": {"value": RING_BORDER_PX}
                 }}
             },
@@ -540,7 +545,7 @@ fn ring_vega_spec(
                     "align": {"field": "align"},
                     "baseline": {"value": "middle"},
                     "fontSize": {"field": "fontSize"},
-                    "fill": {"value": RING_LIGHT}
+                    "fill": {"value": ring_light}
                 }}
             }
         ]
@@ -958,6 +963,12 @@ mod tests {
         assert_eq!(spec["data"][0]["name"], "arcs");
         assert_eq!(spec["data"][0]["values"].as_array().unwrap().len(), 4);
         assert_eq!(spec["title"]["text"], "Ring");
+    }
+
+    #[test]
+    fn ring_vega_spec_draws_separators_in_the_given_light_colour() {
+        let spec = ring_vega_spec(Vec::new(), Vec::new(), 100, 100, None, "#123456");
+        assert!(spec.to_string().contains("#123456"));
     }
 
     #[test]

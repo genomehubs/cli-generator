@@ -26,6 +26,7 @@ pub mod tree_ramp;
 pub mod tree_rect;
 pub mod tree_ring;
 pub mod tree_stacked;
+pub mod tree_theme;
 pub mod tree_track;
 pub mod tree_value_axis;
 
@@ -187,12 +188,14 @@ pub fn plot_spec_to_render_json(input: &str) -> String {
 ///
 /// `font_size` and `font_scale` are resolved against the canvas. Setting both is an error.
 /// A `category_display` mode that does not suit `style` is also an error.
+/// `theme_style` is the top-level `style` of the input, which overrides `display.tree.theme`.
 fn tree_render_options(
     display: &serde_json::Value,
     tree: &serde_json::Value,
     style: &str,
     width: f64,
     height: f64,
+    theme_style: Option<&serde_json::Value>,
 ) -> Result<tree_layout::TreeRenderOptions, String> {
     let alignment =
         tree_layout::TipAlignment::parse(tree.get("tip_alignment").and_then(|v| v.as_str()))?;
@@ -251,6 +254,7 @@ fn tree_render_options(
             "dot_size_px",
         )?)?,
         hide_tip_dots: false,
+        theme: tree_theme::resolve(tree.get("theme"), theme_style)?,
     })
 }
 
@@ -435,7 +439,14 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
         .and_then(|v| v.as_object())
         .cloned()
         .unwrap_or_default();
-    let mut options = match tree_render_options(display, tree, style, width as f64, height as f64) {
+    let mut options = match tree_render_options(
+        display,
+        tree,
+        style,
+        width as f64,
+        height as f64,
+        spec_val.get("style"),
+    ) {
         Ok(options) => options,
         Err(e) => return serde_json::json!({"error": e}).to_string(),
     };
@@ -443,7 +454,7 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
         Ok(palette) => palette,
         Err(e) => return serde_json::json!({"error": e}).to_string(),
     };
-    let mut tracks = match tree_track::parse_tree_tracks(tree, &palette) {
+    let mut tracks = match tree_track::parse_tree_tracks(tree, &palette, &options.theme) {
         Ok(track) => track,
         Err(e) => return serde_json::json!({"error": e}).to_string(),
     };
@@ -493,7 +504,7 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
             title,
             value_axis,
             &tracks,
-            options,
+            options.clone(),
         ),
         "circ" => tree_polar::circ_tree_vega(
             &tree_nodes,
@@ -504,7 +515,7 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
             start_angle,
             value_axis,
             &tracks,
-            options,
+            options.clone(),
         ),
         "radial" => tree_polar::radial_tree_vega(
             &tree_nodes,
@@ -515,7 +526,7 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
             start_angle,
             value_axis,
             &tracks,
-            options,
+            options.clone(),
         ),
         "ring" => tree_ring::ring_tree_vega(
             &tree_nodes,
@@ -526,13 +537,14 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
             start_angle,
             value_axis,
             &tracks,
-            options,
+            options.clone(),
         ),
         other => Err(format!("unknown tree_style: {other}")),
     };
     match rendered {
         Ok(mut spec) => {
-            spec["config"] = legend_config(options.legend_font_px());
+            spec["config"] = legend_config(options.legend_font_px(), &options.theme);
+            spec["background"] = serde_json::json!(options.theme.background);
             tree_category::add_category_legend(
                 &mut spec,
                 &legend,
@@ -551,13 +563,18 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
     }
 }
 
-/// Vega config that sets legend label and title sizes; the title is one pixel larger than the labels.
-fn legend_config(label_px: f64) -> serde_json::Value {
+/// Vega config for legend and title sizes and text colours.
+///
+/// The legend title is one pixel larger than its labels. Legend and title text use `theme.text`.
+fn legend_config(label_px: f64, theme: &tree_theme::TreeTheme) -> serde_json::Value {
     serde_json::json!({
         "legend": {
             "labelFontSize": label_px,
-            "titleFontSize": label_px + 1.0
-        }
+            "titleFontSize": label_px + 1.0,
+            "labelColor": theme.text,
+            "titleColor": theme.text
+        },
+        "title": {"color": theme.text}
     })
 }
 
@@ -586,11 +603,11 @@ pub fn tree_phylopic_plan(
         .and_then(|v| v.as_f64())
         .unwrap_or(360.0);
     let palette = palette::categorical_palette(display.get("color_scheme"))?;
-    let tracks = tree_track::parse_tree_tracks(tree, &palette)?;
+    let options = tree_render_options(display, tree, style, width, height, spec_val.get("style"))?;
+    let tracks = tree_track::parse_tree_tracks(tree, &palette, &options.theme)?;
     let Some((track_index, track)) = tree_track::phylopic_track(&tracks) else {
         return Ok(None);
     };
-    let options = tree_render_options(display, tree, style, width, height)?;
     let no_nodes = serde_json::Map::new();
     let tree_nodes = spec_val
         .pointer("/data/treeNodes")
@@ -3895,6 +3912,14 @@ mod tests {
         assert_ne!(full["data"][0]["values"], half["data"][0]["values"]);
     }
 
+    #[test]
+    fn theme_preset_sets_spec_background() {
+        let out = tree_vega_for(serde_json::json!({"theme": "dark"}));
+
+        assert!(out.get("error").is_none(), "{out}");
+        assert_eq!(out["background"], "#121212");
+    }
+
     /// Render a nested tree whose `display.tree` object is `tree`.
     fn tree_vega_for(tree: serde_json::Value) -> serde_json::Value {
         let spec = serde_json::json!({
@@ -3936,7 +3961,7 @@ mod tests {
 
     #[test]
     fn legend_config_sets_label_and_one_pixel_larger_title() {
-        let config = legend_config(11.0);
+        let config = legend_config(11.0, &tree_theme::TreeTheme::light());
 
         assert_eq!(config["legend"]["labelFontSize"], 11.0);
         assert_eq!(config["legend"]["titleFontSize"], 12.0);

@@ -24,11 +24,8 @@ use super::tree_heatmap::{add_heatmap, parse_heatmap_track, HeatmapTrack};
 use super::tree_layout::{parse_bar_gap_px, TreeRenderOptions};
 use super::tree_phylopic::{add_phylopics, parse_phylopic_track, PhylopicTrack};
 use super::tree_stacked::{add_stacked, parse_stacked_track, StackedTrack};
+use super::tree_theme::TreeTheme;
 
-/// Fill colour for tips that have a value, when none is configured.
-const DEFAULT_PRESENT_COLOUR: &str = "#4e79a7";
-/// Fill colour for tips without a value, when none is configured.
-const DEFAULT_ABSENT_COLOUR: &str = "#e0e0e0";
 /// Band width in pixels, when none is configured.
 pub(super) const DEFAULT_TRACK_WIDTH_PX: f64 = 12.0;
 /// Vega data name prefix of binary track cells; the track's index is appended.
@@ -79,6 +76,7 @@ pub struct BinaryTrack {
 pub(super) fn parse_tree_tracks(
     tree: &Value,
     palette: &[String],
+    theme: &TreeTheme,
 ) -> Result<Vec<TreeTrack>, String> {
     let Some(entries) = tree.get("tracks").filter(|tracks| !tracks.is_null()) else {
         return Ok(Vec::new());
@@ -89,7 +87,7 @@ pub(super) fn parse_tree_tracks(
     let tracks: Vec<TreeTrack> = entries
         .iter()
         .enumerate()
-        .map(|(index, entry)| parse_track(entry, index, palette))
+        .map(|(index, entry)| parse_track(entry, index, palette, theme))
         .collect::<Result<_, _>>()?;
     let phylopic_count = tracks
         .iter()
@@ -102,7 +100,12 @@ pub(super) fn parse_tree_tracks(
 }
 
 /// Read one entry of `tracks` at position `index`, dispatching on its `kind`.
-fn parse_track(entry: &Value, index: usize, palette: &[String]) -> Result<TreeTrack, String> {
+fn parse_track(
+    entry: &Value,
+    index: usize,
+    palette: &[String],
+    theme: &TreeTheme,
+) -> Result<TreeTrack, String> {
     if let Some(kind) = entry
         .get("kind")
         .and_then(Value::as_str)
@@ -111,15 +114,16 @@ fn parse_track(entry: &Value, index: usize, palette: &[String]) -> Result<TreeTr
         reject_value_only_keys(entry, kind)?;
     }
     match entry.get("kind").and_then(Value::as_str) {
-        Some("binary") => parse_binary_track(entry).map(TreeTrack::Binary),
+        Some("binary") => parse_binary_track(entry, theme).map(TreeTrack::Binary),
         Some("stacked") => parse_stacked_track(entry, palette).map(TreeTrack::Stacked),
         Some("heatmap") => parse_heatmap_track(entry).map(TreeTrack::Heatmap),
         Some("value") => {
-            parse_value_track(entry, &palette_colour(palette, index))
+            parse_value_track(entry, &palette_colour(palette, index, &theme.default_bar))
                 .map(|track| TreeTrack::Value(Box::new(track)))
         }
         Some("category") => {
-            parse_category_track(entry, &palette_colour(palette, index)).map(TreeTrack::Category)
+            parse_category_track(entry, &palette_colour(palette, index, &theme.default_bar))
+                .map(TreeTrack::Category)
         }
         Some("phylopic") => parse_phylopic_track(entry).map(TreeTrack::Phylopic),
         Some(other) => Err(format!(
@@ -147,10 +151,10 @@ fn reject_value_only_keys(entry: &Value, kind: &str) -> Result<(), String> {
     }
 }
 
-/// Palette colour for the track at `index`, cycling through `palette`.
-fn palette_colour(palette: &[String], index: usize) -> String {
+/// Palette colour for the track at `index`, cycling through `palette`, or `fallback` when empty.
+fn palette_colour(palette: &[String], index: usize, fallback: &str) -> String {
     if palette.is_empty() {
-        return DEFAULT_PRESENT_COLOUR.to_string();
+        return fallback.to_string();
     }
     palette[index % palette.len()].clone()
 }
@@ -205,11 +209,11 @@ pub(super) fn entry_field(entry: &Value) -> Option<&str> {
 }
 
 /// Read a binary track: a required `field`, optional `colours` as `[present, absent]`, and `width_px`.
-pub(super) fn parse_binary_track(config: &Value) -> Result<BinaryTrack, String> {
+pub(super) fn parse_binary_track(config: &Value, theme: &TreeTheme) -> Result<BinaryTrack, String> {
     let field = entry_field(config)
         .filter(|field| !field.is_empty())
         .ok_or("binary track needs a non-empty \"field\"")?;
-    let (present_colour, absent_colour) = parse_colours(config)?;
+    let (present_colour, absent_colour) = parse_colours(config, theme)?;
     Ok(BinaryTrack {
         field: field.to_string(),
         width_px: parse_width_px(config, "binary track")?,
@@ -219,13 +223,10 @@ pub(super) fn parse_binary_track(config: &Value) -> Result<BinaryTrack, String> 
     })
 }
 
-/// Read `colours` as a list of exactly two colour strings, defaulting to the module colours.
-fn parse_colours(config: &Value) -> Result<(String, String), String> {
+/// Read `colours` as a list of exactly two colour strings, defaulting to the theme's present and absent colours.
+fn parse_colours(config: &Value, theme: &TreeTheme) -> Result<(String, String), String> {
     let Some(colours) = config.get("colours").filter(|colours| !colours.is_null()) else {
-        return Ok((
-            DEFAULT_PRESENT_COLOUR.to_string(),
-            DEFAULT_ABSENT_COLOUR.to_string(),
-        ));
+        return Ok((theme.present.clone(), theme.absent.clone()));
     };
     let pair = colours.as_array().and_then(|list| match list.as_slice() {
         [present, absent] => Some((present.as_str()?, absent.as_str()?)),
@@ -513,7 +514,7 @@ mod tests {
     }
 
     fn parse(tree: Value) -> Result<Vec<TreeTrack>, String> {
-        parse_tree_tracks(&tree, &palette())
+        parse_tree_tracks(&tree, &palette(), &TreeTheme::light())
     }
 
     /// A parsed value track with `ticks` set and an axis attached, as the tree value axis would.
@@ -610,29 +611,40 @@ mod tests {
 
     #[test]
     fn parse_binary_track_requires_a_non_empty_field() {
-        assert!(parse_binary_track(&json!({"width_px": 8})).is_err());
-        assert!(parse_binary_track(&json!({"field": ""})).is_err());
+        assert!(parse_binary_track(&json!({"width_px": 8}), &TreeTheme::light()).is_err());
+        assert!(parse_binary_track(&json!({"field": ""}), &TreeTheme::light()).is_err());
     }
 
     #[test]
     fn parse_binary_track_rejects_non_positive_width() {
-        assert!(parse_binary_track(&json!({"field": "genome_size", "width_px": 0})).is_err());
-        assert!(parse_binary_track(&json!({"field": "genome_size", "width_px": -3})).is_err());
+        assert!(parse_binary_track(
+            &json!({"field": "genome_size", "width_px": 0}),
+            &TreeTheme::light()
+        )
+        .is_err());
+        assert!(parse_binary_track(
+            &json!({"field": "genome_size", "width_px": -3}),
+            &TreeTheme::light()
+        )
+        .is_err());
     }
 
     #[test]
     fn parse_binary_track_applies_defaults_when_only_field_is_given() {
-        let parsed = parse_binary_track(&json!({"field": "genome_size"})).unwrap();
+        let parsed =
+            parse_binary_track(&json!({"field": "genome_size"}), &TreeTheme::light()).unwrap();
+        let theme = TreeTheme::light();
         assert_eq!(parsed.field, "genome_size");
         assert_eq!(parsed.width_px, DEFAULT_TRACK_WIDTH_PX);
-        assert_eq!(parsed.present_colour, DEFAULT_PRESENT_COLOUR);
-        assert_eq!(parsed.absent_colour, DEFAULT_ABSENT_COLOUR);
+        assert_eq!(parsed.present_colour, theme.present);
+        assert_eq!(parsed.absent_colour, theme.absent);
     }
 
     #[test]
     fn parse_binary_track_reads_colours_and_width() {
         let parsed = parse_binary_track(
             &json!({"field": "genome_size", "width_px": 9.5, "colours": ["#000000", "#ffffff"]}),
+            &TreeTheme::light(),
         )
         .unwrap();
         assert_eq!(parsed.width_px, 9.5);
@@ -641,9 +653,25 @@ mod tests {
     }
 
     #[test]
+    fn parse_binary_track_defaults_follow_the_theme() {
+        let dark = TreeTheme::dark();
+        let parsed = parse_binary_track(&json!({"field": "genome_size"}), &dark).unwrap();
+        assert_eq!(parsed.present_colour, dark.present);
+        assert_eq!(parsed.absent_colour, dark.absent);
+    }
+
+    #[test]
     fn parse_binary_track_rejects_colours_that_are_not_two_strings() {
-        assert!(parse_binary_track(&json!({"field": "a", "colours": ["#000000"]})).is_err());
-        assert!(parse_binary_track(&json!({"field": "a", "colours": [1, 2]})).is_err());
+        assert!(parse_binary_track(
+            &json!({"field": "a", "colours": ["#000000"]}),
+            &TreeTheme::light()
+        )
+        .is_err());
+        assert!(parse_binary_track(
+            &json!({"field": "a", "colours": [1, 2]}),
+            &TreeTheme::light()
+        )
+        .is_err());
     }
 
     #[test]
@@ -1012,7 +1040,10 @@ mod tests {
     }
 
     fn span_tracks() -> Vec<TreeTrack> {
-        let binary = parse_binary_track(&json!({"field": "assembly_span", "width_px": 12.0}));
+        let binary = parse_binary_track(
+            &json!({"field": "assembly_span", "width_px": 12.0}),
+            &TreeTheme::light(),
+        );
         vec![TreeTrack::Binary(binary.unwrap())]
     }
 
@@ -1044,8 +1075,9 @@ mod tests {
     fn assert_track_layout(spec: &Value) {
         let rows = track_rows(spec);
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0]["colour"], DEFAULT_PRESENT_COLOUR);
-        assert_eq!(rows[1]["colour"], DEFAULT_ABSENT_COLOUR);
+        let theme = TreeTheme::light();
+        assert_eq!(rows[0]["colour"], theme.present.as_str());
+        assert_eq!(rows[1]["colour"], theme.absent.as_str());
         assert!(has_track_legend(spec));
     }
 

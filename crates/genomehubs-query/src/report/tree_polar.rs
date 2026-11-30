@@ -151,8 +151,14 @@ fn polar_tree_vega(
     let centre = (plot.0 / 2.0, plot.1 / 2.0);
     let outer = outer_radius(plot.0, plot.1, metrics.bands.clone());
     let label_radius = outer + metrics.bands.offset_px(BandKind::Label) + LABEL_OFFSET_PX;
-    let links = link_rows(&polar_nodes, tree_nodes, options.category_display);
-    let (tips, leaders) = polar_tip_marks(&polar_nodes, centre, label_radius, &labels, options);
+    let links = link_rows(
+        &polar_nodes,
+        tree_nodes,
+        options.category_display,
+        &options.theme.tree_lines,
+    );
+    let (tips, leaders) =
+        polar_tip_marks(&polar_nodes, centre, label_radius, &labels, options.clone());
     let mut spec = tree_vega_spec(links, leaders, tips, width, height, title, metrics.font_px);
     category_marks(
         tree_nodes,
@@ -200,7 +206,7 @@ fn polar_tree_vega(
             axis,
             band,
             &options,
-            category_bar_colour(tree_nodes),
+            category_bar_colour(tree_nodes, &options.theme.default_bar),
         )
         .insert_into(&mut spec, "");
     }
@@ -385,7 +391,7 @@ fn polar_tip_marks(
                     centre.1 + label_radius * angle.sin(),
                 );
                 let leader = leader_path((node.x, node.y), anchor);
-                leaders.push(json!({ "d": leader }));
+                leaders.push(json!({ "d": leader, "colour": options.theme.leader }));
                 anchor
             } else {
                 (

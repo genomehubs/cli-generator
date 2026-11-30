@@ -166,7 +166,7 @@ pub fn rect_tree_vega(
     // Ticks sit below the lowest tip, so the tree reserves their space instead of the band.
     let band_options = TreeRenderOptions {
         reserve_axis_labels: false,
-        ..options
+        ..options.clone()
     };
     let bands = tree_bands(
         label_band_px(labels.widest_px),
@@ -183,13 +183,19 @@ pub fn rect_tree_vega(
         options.alignment,
         bands.clone(),
     )?;
-    let links = link_rows(&rect_nodes, tree_nodes, options.category_display);
+    let links = link_rows(
+        &rect_nodes,
+        tree_nodes,
+        options.category_display,
+        &options.theme.tree_lines,
+    );
     let (tips, leaders) = rect_tip_marks(
         &rect_nodes,
         plot_width,
         &bands,
         options.labels_in_column(),
         &labels,
+        &options.theme.leader,
     );
     let mut spec = tree_vega_spec(links, leaders, tips, width, height, title, font_size);
     category_marks(
@@ -358,7 +364,7 @@ fn rect_value_marks(
         axis,
         rect_band(space, BandKind::Value),
         options,
-        category_bar_colour(tree_nodes),
+        category_bar_colour(tree_nodes, &options.theme.default_bar),
     )
 }
 
@@ -373,6 +379,7 @@ fn rect_tip_marks(
     bands: &TreeBands,
     in_column: bool,
     labels: &TipLabels,
+    leader_colour: &str,
 ) -> (Vec<Value>, Vec<Value>) {
     let label_x = label_column_x(plot_width, bands);
     let mut leaders: Vec<Value> = Vec::new();
@@ -383,7 +390,7 @@ fn rect_tip_marks(
             let text = labels.text.get(&node.taxon_id)?;
             let x = if in_column {
                 let leader = leader_path((node.x, node.y), (label_x, node.y));
-                leaders.push(json!({ "d": leader }));
+                leaders.push(json!({ "d": leader, "colour": leader_colour }));
                 label_x
             } else {
                 node.x + LABEL_OFFSET_PX
@@ -437,7 +444,7 @@ pub(super) fn tree_vega_spec(
                 "from": {"data": "leaders"},
                 "encode": {"enter": {
                     "path": {"field": "d"},
-                    "stroke": {"value": "#999999"},
+                    "stroke": {"field": "colour"},
                     "strokeWidth": {"value": 1},
                     "strokeDash": {"value": [2, 3]}
                 }}
@@ -701,6 +708,19 @@ mod tests {
     use proptest::prelude::*;
 
     const WIDTH: u64 = 800;
+
+    #[test]
+    fn tree_vega_spec_colours_each_leader_from_its_row() {
+        let leaders = vec![json!({"d": "M0,0L10,0", "colour": "#123456"})];
+        let spec = tree_vega_spec(Vec::new(), leaders, Vec::new(), WIDTH, WIDTH, None, 10.0);
+        let leader_mark = spec["marks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|mark| mark["from"]["data"] == "leaders")
+            .unwrap();
+        assert_eq!(leader_mark["encode"]["enter"]["stroke"]["field"], "colour");
+    }
     const HEIGHT: u64 = 600;
 
     fn node(taxon_id: &str, parent_id: Option<&str>) -> TreeLayoutNode {

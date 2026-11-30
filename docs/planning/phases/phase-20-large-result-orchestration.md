@@ -114,6 +114,18 @@ scope because it changes how the CLI and API split work.
 - `bash scripts/dev_site.sh --python goat` after any generated-project change.
 - Re-run the timing from 20.1 and record before and after.
 
+### 20.8 Silhouette markup for all PhyloPic images
+
+- Phase 19 recolours silhouettes only on rotated tracks. Their markup is the only
+  part Vega can style, through the `silhouette` theme role on the rotated group's
+  `fill`.
+- Fetch and store the SVG markup for every PhyloPic track, not only rotated ones.
+  Embed upright images as data URIs through the same rewrite, so the dark theme
+  can recolour all silhouettes.
+- Depends on the fetch changes in 20.3 and 20.4. Do this with them, not before.
+- Test: upright and rotated images both carry the theme fill. Only the markup
+  source changes, so a `url`-only record still renders unchanged.
+
 ## Suggested order
 
 1. 20.1 (measure)
