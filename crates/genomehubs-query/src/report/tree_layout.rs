@@ -262,6 +262,9 @@ pub(super) const DEFAULT_LEGEND_FONT_PX: f64 = 11.0;
 /// Default gridline stroke width in pixels.
 pub(super) const DEFAULT_GRIDLINE_WIDTH_PX: f64 = 0.5;
 
+/// Default stroke width in pixels of tree branches.
+pub(super) const DEFAULT_LINE_THICKNESS_PX: f64 = 1.0;
+
 /// Display options shared by every tree layout.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TreeRenderOptions {
@@ -301,6 +304,14 @@ pub struct TreeRenderOptions {
     pub gridline_width_px: Option<f64>,
     /// Multiplier applied to every tree font size; `None` keeps sizes unchanged.
     pub text_scale: Option<f64>,
+    /// Branch stroke width in pixels; `None` keeps `DEFAULT_LINE_THICKNESS_PX`.
+    pub line_thickness_px: Option<f64>,
+    /// Whether internal nodes get their scientific name along their branch, ending at the node.
+    pub internal_labels: bool,
+    /// Whether internal names are drawn in full, even when they overhang their branch.
+    pub internal_full_names: bool,
+    /// Internal name font size in pixels; `None` keeps the tip label size.
+    pub internal_font_size: Option<f64>,
     /// Colours for every tree mark that a track does not colour itself.
     pub theme: TreeTheme,
 }
@@ -324,6 +335,12 @@ impl TreeRenderOptions {
         self.font_size.unwrap_or_else(fitted) * self.text_ratio()
     }
 
+    /// Internal name font size in pixels: `internal_font_size` times `text_ratio` when set, else `tip_px`.
+    pub fn internal_font_px(&self, tip_px: f64) -> f64 {
+        self.internal_font_size
+            .map_or(tip_px, |size| size * self.text_ratio())
+    }
+
     /// Tick label font size in pixels for value axes, times `text_ratio`.
     pub fn axis_font_px(&self) -> f64 {
         self.axis_font_size.unwrap_or(DEFAULT_AXIS_FONT_PX) * self.text_ratio()
@@ -337,6 +354,11 @@ impl TreeRenderOptions {
     /// Gridline stroke width in pixels, defaulting to `DEFAULT_GRIDLINE_WIDTH_PX`.
     pub fn gridline_width(&self) -> f64 {
         self.gridline_width_px.unwrap_or(DEFAULT_GRIDLINE_WIDTH_PX)
+    }
+
+    /// Branch stroke width in pixels, defaulting to `DEFAULT_LINE_THICKNESS_PX`.
+    pub fn line_thickness(&self) -> f64 {
+        self.line_thickness_px.unwrap_or(DEFAULT_LINE_THICKNESS_PX)
     }
 
     /// Whether tip labels are hidden, which is the case when their width is zero.
@@ -466,6 +488,20 @@ pub fn resolve_gridline_width_px(value: Option<f64>) -> Result<Option<f64>, Stri
 /// Resolve `text_scale`, a multiplier on every tree font size; a value must be finite and positive.
 pub fn resolve_text_scale(value: Option<f64>) -> Result<Option<f64>, String> {
     value.map(|scale| positive(scale, "text_scale")).transpose()
+}
+
+/// Resolve `line_thickness_px` in pixels; a value must be finite and not negative. Zero hides branches.
+pub fn resolve_line_thickness_px(value: Option<f64>) -> Result<Option<f64>, String> {
+    resolve_non_negative_px("line_thickness_px", value)
+}
+
+/// Read the boolean option `name`; absent and `null` mean `false`, otherwise the value must be a boolean.
+pub fn parse_bool_option(name: &str, value: Option<&serde_json::Value>) -> Result<bool, String> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::Bool(flag)) => Ok(*flag),
+        Some(other) => Err(format!("{name} must be true or false, got {other}")),
+    }
 }
 
 /// Check that `value`, if set, is finite and not negative; `name` labels the error.
@@ -877,6 +913,43 @@ mod tests {
         assert!(resolve_text_scale(Some(0.0)).is_err());
         assert!(resolve_text_scale(Some(-2.0)).is_err());
         assert!(resolve_text_scale(Some(f64::INFINITY)).is_err());
+    }
+
+    #[test]
+    fn line_thickness_defaults_to_one_and_resolves_non_negative() {
+        assert_eq!(TreeRenderOptions::default().line_thickness(), 1.0);
+        assert_eq!(resolve_line_thickness_px(None), Ok(None));
+        assert_eq!(resolve_line_thickness_px(Some(0.0)), Ok(Some(0.0)));
+        assert_eq!(resolve_line_thickness_px(Some(3.0)), Ok(Some(3.0)));
+        assert!(resolve_line_thickness_px(Some(-1.0)).is_err());
+        assert!(resolve_line_thickness_px(Some(f64::NAN)).is_err());
+    }
+
+    #[test]
+    fn bool_options_parse_booleans_and_default_to_off() {
+        assert_eq!(parse_bool_option("internal_labels", None), Ok(false));
+        assert_eq!(
+            parse_bool_option("internal_labels", Some(&serde_json::Value::Null)),
+            Ok(false)
+        );
+        assert_eq!(
+            parse_bool_option("internal_labels", Some(&serde_json::json!(true))),
+            Ok(true)
+        );
+        assert!(parse_bool_option("internal_labels", Some(&serde_json::json!("yes"))).is_err());
+    }
+
+    #[test]
+    fn internal_font_px_uses_tip_size_unless_set_and_follows_text_scale() {
+        let tip_sized = TreeRenderOptions::default();
+        assert_eq!(tip_sized.internal_font_px(10.0), 10.0);
+
+        let scaled = TreeRenderOptions {
+            internal_font_size: Some(14.0),
+            text_scale: Some(0.5),
+            ..TreeRenderOptions::default()
+        };
+        assert_eq!(scaled.internal_font_px(10.0), 7.0);
     }
 
     #[test]

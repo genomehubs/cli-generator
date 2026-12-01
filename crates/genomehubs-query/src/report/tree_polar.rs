@@ -14,15 +14,15 @@ use super::plot_spec::AxisMeta;
 use super::tree_bars::{
     bar_thickness_px, category_bar_colour, tree_bands, value_marks, BandShape, ValueBand,
 };
-use super::tree_category::{category_marks, link_rows, BoxShape};
+use super::tree_category::{category_marks, link_rows, parent_by_child, BoxShape};
 use super::tree_layout::{
     check_band_budget, label_band_px, label_cap_px, BandKind, LabelOrientation, TipAlignment,
     TreeBands, TreeLayoutNode, TreeRenderOptions, LABEL_BAND_PAD_PX, POLAR_AUTO_LABEL_SHARE,
 };
 use super::tree_rect::{
-    fit_tip_labels, layout_nodes_from_tree_nodes, leader_path, leaf_ids, leaf_points,
-    spread_positions, tip_font_for_row, topology, tree_vega_spec, LayoutNode, TipLabels, Topology,
-    LABEL_OFFSET_PX, PADDING_PX,
+    fit_tip_labels, insert_internal_labels, internal_label_text, layout_nodes_from_tree_nodes,
+    leader_path, leaf_ids, leaf_points, spread_positions, tip_font_for_row, tip_label, topology,
+    tree_vega_spec, LayoutNode, SpecSizes, TipLabels, Topology, LABEL_OFFSET_PX, PADDING_PX,
 };
 use super::tree_track::{add_tracks, legacy_value_axis, track_widths, TrackInputs, TreeTrack};
 
@@ -159,7 +159,24 @@ fn polar_tree_vega(
     );
     let (tips, leaders) =
         polar_tip_marks(&polar_nodes, centre, label_radius, &labels, options.clone());
-    let mut spec = tree_vega_spec(links, leaders, tips, width, height, title, metrics.font_px);
+    let sizes = SpecSizes {
+        font_px: metrics.font_px,
+        line_px: options.line_thickness(),
+    };
+    let mut spec = tree_vega_spec(links, leaders, tips, width, height, title, sizes);
+    if options.internal_labels {
+        let internal_px = options.internal_font_px(metrics.font_px);
+        let rows = polar_internal_label_rows(
+            tree_nodes,
+            &polar_nodes,
+            centre,
+            sweep.connector,
+            internal_px,
+            options.label_orientation,
+            options.internal_full_names,
+        );
+        insert_internal_labels(&mut spec, rows, internal_px);
+    }
     category_marks(
         tree_nodes,
         &polar_nodes,
@@ -411,6 +428,96 @@ fn polar_tip_marks(
     (tips, leaders)
 }
 
+/// Text rows for internal node names, each set along the arm that leads to its node.
+///
+/// The root has no arm and gets no label. Arms too short for the text get none either,
+/// unless `full_names` keeps the whole name.
+fn polar_internal_label_rows(
+    tree_nodes: &Map<String, Value>,
+    polar_nodes: &[LayoutNode],
+    centre: (f64, f64),
+    connector: Connector,
+    font_px: f64,
+    orientation: LabelOrientation,
+    full_names: bool,
+) -> Vec<Value> {
+    let parents = parent_by_child(tree_nodes);
+    let point_by_id: HashMap<&str, (f64, f64)> = polar_nodes
+        .iter()
+        .map(|node| (node.taxon_id.as_str(), (node.x, node.y)))
+        .collect();
+    polar_nodes
+        .iter()
+        .filter(|node| !node.is_leaf)
+        .filter_map(|node| {
+            let parent_id = parents.get(node.taxon_id.as_str()).copied()?;
+            let parent = *point_by_id.get(parent_id)?;
+            let end = (node.x, node.y);
+            let start = arm_start(parent, end, centre, connector)?;
+            arm_label_row(
+                &tip_label(tree_nodes, &node.taxon_id),
+                start,
+                end,
+                font_px,
+                orientation,
+                full_names,
+            )
+        })
+        .collect()
+}
+
+/// Point where an arm leaves its parent: on the parent's ring at the node's angle for arcs,
+/// or the parent's own point for rays. `None` when the node sits on the centre.
+fn arm_start(
+    parent: (f64, f64),
+    end: (f64, f64),
+    centre: (f64, f64),
+    connector: Connector,
+) -> Option<(f64, f64)> {
+    match connector {
+        Connector::Ray => Some(parent),
+        Connector::Arc => {
+            let node_radius = (end.0 - centre.0).hypot(end.1 - centre.1);
+            if node_radius <= 0.0 {
+                return None;
+            }
+            let parent_radius = (parent.0 - centre.0).hypot(parent.1 - centre.1);
+            let scale = parent_radius / node_radius;
+            Some((
+                centre.0 + (end.0 - centre.0) * scale,
+                centre.1 + (end.1 - centre.1) * scale,
+            ))
+        }
+    }
+}
+
+/// One label row ending at the node `end` and running back along the arm toward `start`,
+/// or `None` when the text cannot fit (unless `full_names`).
+///
+/// The text ends `LABEL_OFFSET_PX` before `end`. `orientation` flips the text on the left half,
+/// so it stays upright.
+fn arm_label_row(
+    label: &str,
+    start: (f64, f64),
+    end: (f64, f64),
+    font_px: f64,
+    orientation: LabelOrientation,
+    full_names: bool,
+) -> Option<Value> {
+    let (dx, dy) = (end.0 - start.0, end.1 - start.1);
+    let room_px = dx.hypot(dy) - 2.0 * LABEL_OFFSET_PX;
+    let text = internal_label_text(label, room_px, font_px, full_names)?;
+    let outward = dy.atan2(dx);
+    let (rotation, align) = label_orientation(outward + PI, orientation);
+    Some(json!({
+        "x": end.0 - LABEL_OFFSET_PX * outward.cos(),
+        "y": end.1 - LABEL_OFFSET_PX * outward.sin(),
+        "label": text,
+        "angle": rotation,
+        "align": align
+    }))
+}
+
 /// Lay out every taxon on the polar grid described by `sweep`, in depth-first order.
 ///
 /// `bands` reserves the label and value bands beyond the leaf ring. Returns an error
@@ -534,12 +641,24 @@ fn polar_node(
         x,
         y,
         is_leaf: kids.is_empty(),
-        arm_path: topo
-            .parent_of
-            .get(taxon_id)
-            .map(|parent| arm_path(taxon_id, parent, polar, connector)),
+        arm_path: match topo.parent_of.get(taxon_id) {
+            Some(parent) => Some(arm_path(taxon_id, parent, polar, connector)),
+            None => root_arm_path(taxon_id, polar, connector),
+        },
         bar_path,
     }
+}
+
+/// Stub from the centre to the root, so a circular root with a centre hole is visible.
+///
+/// Only arc layouts with a non-zero hole need it. Radial layouts put the root on the centre.
+fn root_arm_path(taxon_id: &str, polar: &Polar<'_>, connector: Connector) -> Option<String> {
+    if !matches!(connector, Connector::Arc) || polar.radii[taxon_id] <= 0.0 {
+        return None;
+    }
+    let (x, y) = polar.point(taxon_id);
+    let (centre_x, centre_y) = polar.centre;
+    Some(format!("M{centre_x:.2},{centre_y:.2}L{x:.2},{y:.2}"))
 }
 
 /// Path from the parent toward this taxon.
@@ -825,6 +944,34 @@ mod tests {
     }
 
     #[test]
+    fn root_arm_stubs_from_centre_only_for_circular_layouts_with_a_hole() {
+        let sweep = PolarSweep {
+            total_angle: 360.0,
+            start_angle: -90.0,
+            connector: Connector::Arc,
+            hole_px: 50.0,
+        };
+        let circ = layout_polar(
+            &four_leaves(),
+            WIDTH,
+            HEIGHT,
+            sweep,
+            TipAlignment::None,
+            label_bands(),
+        )
+        .unwrap();
+        let (cx, cy) = centre();
+        let stub = by_id(&circ, "r").arm_path.as_deref().unwrap();
+        assert!(stub.starts_with(&format!("M{cx:.2},{cy:.2}L")));
+
+        let solid = polar(&four_leaves(), 360.0, -90.0, Connector::Arc).unwrap();
+        assert!(by_id(&solid, "r").arm_path.is_none());
+
+        let radial = polar(&four_leaves(), 360.0, -90.0, Connector::Ray).unwrap();
+        assert!(by_id(&radial, "r").arm_path.is_none());
+    }
+
+    #[test]
     fn rejects_invalid_angles() {
         let nodes = four_leaves();
         assert!(polar(&nodes, 0.0, -90.0, Connector::Arc).is_err());
@@ -951,6 +1098,62 @@ mod tests {
             let band = label_band_px(labels.widest_px);
             assert!((metrics.bands.px(BandKind::Label) - band).abs() < BAND_SETTLE_PX);
         }
+    }
+
+    #[test]
+    fn arm_start_sits_on_parent_ring_for_arcs() {
+        let start = arm_start((100.0, 0.0), (0.0, 200.0), (0.0, 0.0), Connector::Arc).unwrap();
+        assert!(start.0.abs() < 1e-9);
+        assert!((start.1 - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn arm_start_is_the_parent_point_for_rays() {
+        let start = arm_start((1.0, 2.0), (3.0, 4.0), (0.0, 0.0), Connector::Ray);
+        assert_eq!(start, Some((1.0, 2.0)));
+    }
+
+    #[test]
+    fn arm_label_row_ends_text_at_the_node() {
+        let row = arm_label_row(
+            "Canidae",
+            (0.0, 0.0),
+            (200.0, 0.0),
+            10.0,
+            LabelOrientation::Flip,
+            false,
+        )
+        .unwrap();
+        assert!((row["x"].as_f64().unwrap() - (200.0 - LABEL_OFFSET_PX)).abs() < 1e-9);
+        assert_eq!(row["label"], "Canidae");
+        assert_eq!(row["angle"], 0.0);
+        assert_eq!(row["align"], "right");
+    }
+
+    #[test]
+    fn arm_label_row_is_none_when_arm_is_too_short() {
+        let row = arm_label_row(
+            "Canidae",
+            (0.0, 0.0),
+            (10.0, 0.0),
+            10.0,
+            LabelOrientation::Flip,
+            false,
+        );
+        assert!(row.is_none());
+    }
+
+    #[test]
+    fn arm_label_row_keeps_full_name_on_a_short_arm() {
+        let row = arm_label_row(
+            "Canidae",
+            (0.0, 0.0),
+            (10.0, 0.0),
+            10.0,
+            LabelOrientation::Flip,
+            true,
+        );
+        assert_eq!(row.unwrap()["label"], "Canidae");
     }
 
     proptest! {

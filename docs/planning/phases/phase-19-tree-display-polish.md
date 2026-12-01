@@ -56,6 +56,8 @@ Status: implemented. `parse_attribute_conjunction` in `genomehubs-query` splits 
 - Add optional internal node labels, truncated to fit their branch.
 - Add a scale flag to `scripts/spec_to_image.py` for PNG output.
 
+Status: implemented. The root branch is drawn on rect and circ (`ROOT_BRANCH_PX`). `line_thickness_px` is parsed from the display spec. Internal labels work on rect, circ, and radial. They are right-aligned to their node and truncated to fit their arm by default. `internal_font_size` sets their size independently, and `internal_full_names` shows untruncated names, which may overhang. The ring layout always names internal nodes. `--scale` (default 2.0) in `scripts/spec_to_image.py` covers PNG output.
+
 ### 5. PhyloPic range indicator
 
 - Draw an arc or line that shows the span of tips covered by a PhyloPic.

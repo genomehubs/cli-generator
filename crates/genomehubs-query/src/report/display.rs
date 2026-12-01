@@ -205,6 +205,14 @@ pub struct TreeOptions {
     pub gridline_width_px: Option<f64>,
     /// Multiplier on every tree font size: labels, tick labels, legend, ring labels, and the credit footer. Applied after `font_size`, `font_scale`, and the fitted default, so one value rescales all text. Default: `1`.
     pub text_scale: Option<f64>,
+    /// Stroke width in pixels of the branch lines (not the dotted tip leaders). Default: `1`. `0` hides the branches.
+    pub line_thickness_px: Option<f64>,
+    /// Draw the scientific name of each internal node along its branch, ending at the node. Works for `"rect"`, `"circ"`, and `"radial"`; `"ring"` always names internal nodes. Default: `false`.
+    pub internal_labels: Option<bool>,
+    /// Font size in pixels for internal node names, times `text_scale`. Default: the tip label size.
+    pub internal_font_size: Option<f64>,
+    /// Draw internal node names whole, even when they overhang their branch. Default: `false`, which truncates them to fit.
+    pub internal_full_names: Option<bool>,
     /// Colour theme: a preset name (`"light"` or `"dark"`) or an object with a `preset` and per-role hex overrides. Default: `"light"`.
     pub theme: Option<serde_json::Value>,
     /// How the category axis is drawn: `"fill"` (ring arcs only, default for `"ring"`), `"dot"` (dot on each node, default elsewhere), `"branch"` (branch coloured by its node's category), or `"box"` (box around each clade sharing a category). `"fill"` is only valid for `"ring"`; the other modes are only valid for the other styles.

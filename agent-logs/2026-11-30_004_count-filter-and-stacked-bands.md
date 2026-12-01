@@ -101,9 +101,10 @@ for example `long_list=DTOL AND assembly_level=chromosome`. `OR` is rejected.
 
 ## Notes / warnings
 
-- Not verified by render. A stacked `count_filter` has not been rendered end to
-  end through `plot_to_spec` and `scripts/spec_to_image.py`. That check needs
-  the API on localhost:3000 and is still open.
+- Rendered end to end. `examples/report/tree-query-leps.json` has stacked fields
+  with `count_filter`. The render through `plot_to_spec` and
+  `scripts/spec_to_image.py` exited 0 and shows the Sequenced and Psyche Target
+  bands in separate colours.
 - The API route in `crates/genomehubs-api/src/routes/report.rs` is not changed
   by this work.
 - Nothing is committed or pushed.

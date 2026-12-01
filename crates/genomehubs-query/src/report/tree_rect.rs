@@ -29,6 +29,8 @@ use super::tree_track::{
 pub(super) const PADDING_PX: f64 = 10.0;
 /// Pixel gap between a leaf and its tip label.
 pub(super) const LABEL_OFFSET_PX: f64 = 4.0;
+/// Pixel length of the root branch, drawn from the left padding to the root.
+pub(super) const ROOT_BRANCH_PX: f64 = 12.0;
 /// Smallest tip label font size in pixels; keeps the spec valid when rows are very tight.
 const MIN_TIP_FONT_PX: f64 = 1.0;
 /// Largest tip label font size in pixels.
@@ -47,7 +49,7 @@ pub struct LayoutNode {
     pub y: f64,
     /// Whether the node has no children.
     pub is_leaf: bool,
-    /// Horizontal arm from the parent's x to this node's x at this node's y; `None` for the root.
+    /// Horizontal arm from the parent's x to this node's x at this node's y; the root's arm runs from the left padding.
     pub arm_path: Option<String>,
     /// Vertical bar at this node's x spanning its first to last child; `None` for tips.
     pub bar_path: Option<String>,
@@ -197,7 +199,21 @@ pub fn rect_tree_vega(
         &labels,
         &options.theme.leader,
     );
-    let mut spec = tree_vega_spec(links, leaders, tips, width, height, title, font_size);
+    let sizes = SpecSizes {
+        font_px: font_size,
+        line_px: options.line_thickness(),
+    };
+    let mut spec = tree_vega_spec(links, leaders, tips, width, height, title, sizes);
+    if options.internal_labels {
+        let internal_px = options.internal_font_px(font_size);
+        let rows = internal_label_rows(
+            tree_nodes,
+            &rect_nodes,
+            internal_px,
+            options.internal_full_names,
+        );
+        insert_internal_labels(&mut spec, rows, internal_px);
+    }
     category_marks(
         tree_nodes,
         &rect_nodes,
@@ -407,10 +423,19 @@ fn rect_tip_marks(
     (tips, leaders)
 }
 
+/// Pixel sizes shared by the marks of a tree spec.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct SpecSizes {
+    /// Tip label font size in pixels.
+    pub(super) font_px: f64,
+    /// Stroke width in pixels of the branch links.
+    pub(super) line_px: f64,
+}
+
 /// Build a Vega v6 spec from link, leader, and tip label data in pixel coordinates.
 ///
 /// Each tip carries its anchor, rotation in degrees, and alignment, so the text
-/// mark only maps fields to channels.
+/// mark only maps fields to channels. Branch links use `sizes.line_px`; leaders stay one pixel.
 pub(super) fn tree_vega_spec(
     links: Vec<Value>,
     leaders: Vec<Value>,
@@ -418,7 +443,7 @@ pub(super) fn tree_vega_spec(
     width: u64,
     height: u64,
     title: Option<&str>,
-    font_size: f64,
+    sizes: SpecSizes,
 ) -> Value {
     let mut spec = json!({
         "$schema": "https://vega.github.io/schema/vega/v6.json",
@@ -436,7 +461,7 @@ pub(super) fn tree_vega_spec(
                 "encode": {"enter": {
                     "path": {"field": "d"},
                     "stroke": {"field": "colour"},
-                    "strokeWidth": {"value": 1}
+                    "strokeWidth": {"value": sizes.line_px}
                 }}
             },
             {
@@ -459,7 +484,7 @@ pub(super) fn tree_vega_spec(
                     "angle": {"field": "angle"},
                     "align": {"field": "align"},
                     "baseline": {"value": "middle"},
-                    "fontSize": {"value": font_size},
+                    "fontSize": {"value": sizes.font_px},
                     "fontStyle": {"value": "italic"}
                 }}
             }
@@ -469,6 +494,84 @@ pub(super) fn tree_vega_spec(
         spec["title"] = json!({"text": text});
     }
     spec
+}
+
+/// Text rows for the names of internal nodes, placed just above each node's arm.
+///
+/// A label ends `LABEL_OFFSET_PX` before its node and runs back along the arm, cut to fit unless `full_names`.
+/// The root has no arm and leaves have no children, so neither gets a label.
+fn internal_label_rows(
+    tree_nodes: &Map<String, Value>,
+    rect_nodes: &[LayoutNode],
+    font_px: f64,
+    full_names: bool,
+) -> Vec<Value> {
+    let parents = parent_by_child(tree_nodes);
+    let x_by_id: HashMap<&str, f64> = rect_nodes
+        .iter()
+        .map(|node| (node.taxon_id.as_str(), node.x))
+        .collect();
+    rect_nodes
+        .iter()
+        .filter(|node| !node.is_leaf)
+        .filter_map(|node| {
+            let parent_id = parents.get(node.taxon_id.as_str()).copied()?;
+            let parent_x = *x_by_id.get(parent_id)?;
+            let room_px = node.x - parent_x - 2.0 * LABEL_OFFSET_PX;
+            let text = internal_label_text(
+                &tip_label(tree_nodes, &node.taxon_id),
+                room_px,
+                font_px,
+                full_names,
+            )?;
+            Some(json!({
+                "x": node.x - LABEL_OFFSET_PX,
+                "y": node.y - LABEL_OFFSET_PX,
+                "label": text,
+                "angle": 0.0,
+                "align": "right"
+            }))
+        })
+        .collect()
+}
+
+/// The label text, cut to `room_px` unless `full_names`; `None` when nothing fits.
+pub(super) fn internal_label_text(
+    label: &str,
+    room_px: f64,
+    font_px: f64,
+    full_names: bool,
+) -> Option<String> {
+    if full_names {
+        return Some(label.to_string());
+    }
+    truncate_label(label, room_px, font_px)
+}
+
+/// Add the internal label rows as a data set and a text mark on `spec`.
+///
+/// Each row carries its `angle` in degrees and `align`, so rectangular rows use zero and `right`
+/// while polar rows turn the text along their arm.
+pub(super) fn insert_internal_labels(spec: &mut Value, rows: Vec<Value>, font_px: f64) {
+    if let Some(data) = spec["data"].as_array_mut() {
+        data.push(json!({"name": "internal_labels", "values": rows}));
+    }
+    if let Some(marks) = spec["marks"].as_array_mut() {
+        marks.push(json!({
+            "type": "text",
+            "from": {"data": "internal_labels"},
+            "encode": {"enter": {
+                "x": {"field": "x"},
+                "y": {"field": "y"},
+                "text": {"field": "label"},
+                "angle": {"field": "angle"},
+                "align": {"field": "align"},
+                "baseline": {"value": "bottom"},
+                "fontSize": {"value": font_px},
+                "fontStyle": {"value": "italic"}
+            }}
+        }));
+    }
 }
 
 /// Parent, child, depth, and depth-first structure shared by every tree layout.
@@ -558,7 +661,8 @@ fn horizontal_positions<'a>(
     bands: &TreeBands,
 ) -> HashMap<&'a str, f64> {
     let max_depth = depths.values().copied().fold(0.0, f64::max);
-    let span = (width - bands.total_px() - 2.0 * PADDING_PX).max(0.0);
+    let start_px = PADDING_PX + ROOT_BRANCH_PX;
+    let span = (width - bands.total_px() - start_px - PADDING_PX).max(0.0);
     nodes
         .iter()
         .map(|node| {
@@ -567,7 +671,7 @@ fn horizontal_positions<'a>(
             } else {
                 0.0
             };
-            (node.taxon_id.as_str(), PADDING_PX + fraction * span)
+            (node.taxon_id.as_str(), start_px + fraction * span)
         })
         .collect()
 }
@@ -603,9 +707,12 @@ fn rect_node(id: &str, geometry: &Geometry) -> LayoutNode {
     let x = geometry.x_by_id[id];
     let y = geometry.y_by_id[id];
     let kids = &geometry.children[id];
-    let arm_path = geometry.parent_of.get(id).map(|parent| {
-        let parent_x = geometry.x_by_id[parent];
-        format!("M{parent_x:.2},{y:.2}H{x:.2}")
+    let arm_path = Some(match geometry.parent_of.get(id) {
+        Some(parent) => {
+            let parent_x = geometry.x_by_id[parent];
+            format!("M{parent_x:.2},{y:.2}H{x:.2}")
+        }
+        None => format!("M{PADDING_PX:.2},{y:.2}H{x:.2}"),
     });
     let bar_path = match (kids.first(), kids.last()) {
         (Some(first), Some(last)) => {
@@ -712,7 +819,11 @@ mod tests {
     #[test]
     fn tree_vega_spec_colours_each_leader_from_its_row() {
         let leaders = vec![json!({"d": "M0,0L10,0", "colour": "#123456"})];
-        let spec = tree_vega_spec(Vec::new(), leaders, Vec::new(), WIDTH, WIDTH, None, 10.0);
+        let sizes = SpecSizes {
+            font_px: 10.0,
+            line_px: 1.0,
+        };
+        let spec = tree_vega_spec(Vec::new(), leaders, Vec::new(), WIDTH, WIDTH, None, sizes);
         let leader_mark = spec["marks"]
             .as_array()
             .unwrap()
@@ -720,6 +831,49 @@ mod tests {
             .find(|mark| mark["from"]["data"] == "leaders")
             .unwrap();
         assert_eq!(leader_mark["encode"]["enter"]["stroke"]["field"], "colour");
+    }
+
+    #[test]
+    fn tree_vega_spec_applies_line_thickness_to_links_only() {
+        let sizes = SpecSizes {
+            font_px: 10.0,
+            line_px: 2.5,
+        };
+        let spec = tree_vega_spec(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            WIDTH,
+            WIDTH,
+            None,
+            sizes,
+        );
+        let marks = spec["marks"].as_array().unwrap();
+        let stroke_of = |data: &str| {
+            marks
+                .iter()
+                .find(|mark| mark["from"]["data"] == data)
+                .unwrap()["encode"]["enter"]["strokeWidth"]["value"]
+                .clone()
+        };
+
+        assert_eq!(stroke_of("links"), json!(2.5));
+        assert_eq!(stroke_of("leaders"), json!(1));
+    }
+
+    #[test]
+    fn insert_internal_labels_adds_data_set_and_text_mark() {
+        let mut spec = json!({"data": [], "marks": []});
+        let rows = vec![json!({"x": 1.0, "y": 2.0, "label": "Alpha"})];
+
+        insert_internal_labels(&mut spec, rows, 10.0);
+
+        assert_eq!(spec["data"][0]["name"], "internal_labels");
+        assert_eq!(spec["data"][0]["values"][0]["label"], "Alpha");
+        let mark = &spec["marks"][0];
+        assert_eq!(mark["type"], "text");
+        assert_eq!(mark["from"]["data"], "internal_labels");
+        assert_eq!(mark["encode"]["enter"]["fontSize"]["value"], 10.0);
     }
     const HEIGHT: u64 = 600;
 
@@ -794,15 +948,81 @@ mod tests {
     }
 
     #[test]
-    fn single_node_sits_at_left_edge_and_middle_height() {
+    fn single_node_sits_after_root_branch_at_middle_height() {
         let rect = layout(&[node("root", None)]);
 
         assert_eq!(rect.len(), 1);
         assert!(rect[0].is_leaf);
-        assert_eq!(rect[0].x, PADDING_PX);
+        assert_eq!(rect[0].x, PADDING_PX + ROOT_BRANCH_PX);
         assert_eq!(rect[0].y, HEIGHT as f64 / 2.0);
-        assert_eq!(rect[0].arm_path, None);
         assert_eq!(rect[0].bar_path, None);
+    }
+
+    #[test]
+    fn root_branch_runs_from_left_padding_to_root() {
+        let nodes = vec![
+            node("root", None),
+            node("a", Some("root")),
+            node("a1", Some("a")),
+        ];
+
+        let rect = layout(&nodes);
+        let root = by_id(&rect, "root");
+        let expected = format!("M{PADDING_PX:.2},{y:.2}H{x:.2}", y = root.y, x = root.x);
+
+        assert_eq!(root.x, PADDING_PX + ROOT_BRANCH_PX);
+        assert_eq!(root.arm_path.as_deref(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn internal_label_rows_name_internal_nodes_that_fit_their_arm() {
+        let tree_nodes = json!({
+            "root": {"scientific_name": "Root", "children": {"a": {}, "b": {}}},
+            "a": {"scientific_name": "Alpha", "children": {"a1": {}}},
+            "a1": {"scientific_name": "Alpha one", "children": {}},
+            "b": {"scientific_name": "Beta", "children": {}}
+        });
+        let map = tree_nodes.as_object().unwrap();
+        let rect = layout(&layout_nodes_from_tree_nodes(map));
+
+        let rows = internal_label_rows(map, &rect, 10.0, false);
+
+        let a_x = by_id(&rect, "a").x;
+        let a_y = by_id(&rect, "a").y;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["label"], "Alpha");
+        assert_eq!(rows[0]["x"].as_f64(), Some(a_x - LABEL_OFFSET_PX));
+        assert_eq!(rows[0]["y"].as_f64(), Some(a_y - LABEL_OFFSET_PX));
+        assert_eq!(rows[0]["align"], "right");
+    }
+
+    #[test]
+    fn internal_label_rows_drop_labels_without_room() {
+        let tree_nodes = json!({
+            "root": {"children": {"a": {}}},
+            "a": {"scientific_name": "Alpha", "children": {"a1": {}}, "branch_length": 0.001},
+            "a1": {"scientific_name": "Alpha one", "children": {}, "branch_length": 1.0}
+        });
+        let map = tree_nodes.as_object().unwrap();
+        let rect = layout(&layout_nodes_from_tree_nodes(map));
+
+        assert!(internal_label_rows(map, &rect, 10.0, false).is_empty());
+    }
+
+    #[test]
+    fn internal_label_rows_keep_full_names_without_room() {
+        let tree_nodes = json!({
+            "root": {"children": {"a": {}}},
+            "a": {"scientific_name": "Alpha", "children": {"a1": {}}, "branch_length": 0.001},
+            "a1": {"scientific_name": "Alpha one", "children": {}, "branch_length": 1.0}
+        });
+        let map = tree_nodes.as_object().unwrap();
+        let rect = layout(&layout_nodes_from_tree_nodes(map));
+
+        let rows = internal_label_rows(map, &rect, 10.0, true);
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["label"], "Alpha");
     }
 
     #[test]
@@ -885,8 +1105,9 @@ mod tests {
         ];
 
         let rect = layout(&nodes);
-        let short_offset = by_id(&rect, "short").x - PADDING_PX;
-        let long_offset = by_id(&rect, "long").x - PADDING_PX;
+        let origin = PADDING_PX + ROOT_BRANCH_PX;
+        let short_offset = by_id(&rect, "short").x - origin;
+        let long_offset = by_id(&rect, "long").x - origin;
 
         assert!((long_offset - 3.0 * short_offset).abs() < 1e-9);
     }
@@ -938,10 +1159,10 @@ mod tests {
         )
         .unwrap();
 
-        // Three arms (a, a1, b) and two bars (root, a).
+        // Four arms (root, a, a1, b) and two bars (root, a).
         let links = spec["data"][0]["values"].as_array().unwrap();
         let tips = spec["data"][1]["values"].as_array().unwrap();
-        assert_eq!(links.len(), 5);
+        assert_eq!(links.len(), 6);
         assert_eq!(tips.len(), 2);
         assert_eq!(tips[0]["label"], "Alpha one");
         assert_eq!(tips[1]["label"], "Beta");

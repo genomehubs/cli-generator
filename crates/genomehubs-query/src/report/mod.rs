@@ -244,6 +244,22 @@ fn tree_render_options(
             tree,
             "text_scale",
         )?)?,
+        line_thickness_px: tree_layout::resolve_line_thickness_px(tree_layout::optional_number(
+            tree,
+            "line_thickness_px",
+        )?)?,
+        internal_labels: tree_layout::parse_bool_option(
+            "internal_labels",
+            tree.get("internal_labels"),
+        )?,
+        internal_full_names: tree_layout::parse_bool_option(
+            "internal_full_names",
+            tree.get("internal_full_names"),
+        )?,
+        internal_font_size: tree_layout::resolve_text_size_px(
+            tree_layout::optional_number(tree, "internal_font_size")?,
+            "internal_font_size",
+        )?,
         ramp: tree_ramp::parse_ramp_colours(tree.get("ramp").and_then(|ramp| ramp.get("colours")))?,
         track_gap_px: tree_layout::resolve_track_gap_px(tree_layout::optional_number(
             tree,
@@ -395,6 +411,8 @@ fn dots_repeat_category_track(
 /// `font_size` sets label size in pixels, and `font_scale` sets it as a share of the shorter canvas side. Set at most one.
 /// `axis_font_size` sets the tick label size in pixels for value and stacked tracks, and `legend_font_size` sets the legend label size in pixels. Both default to `11`.
 /// `gridline_width_px` sets the gridline stroke width in pixels (default `0.5`). `text_scale` multiplies every tree font size (default `1`).
+/// `line_thickness_px` sets the stroke width of the branch lines in pixels (default `1`); tip leaders stay one pixel. The rect root has a short branch from the left padding, and the circular root a stub from the centre hole, so the root node is visible.
+/// `internal_labels: true` draws each internal node's scientific name along its branch, ending at the node. It applies to `"rect"`, `"circ"`, and `"radial"`; `"ring"` always names internal nodes. `internal_font_size` sets its size in pixels, and `internal_full_names: true` keeps names whole even when they overhang their branch.
 /// When neither is set on `display.tree`, the top-level `display.font_size` is used in pixels.
 /// `value_display` is `"bar"` (default), `"arc"` (falls back to `"bar"` on `"rect"`), `"ramp"`, or `"none"`. It draws the spec's `y` axis as bars, arcs, or a colour ramp with a legend.
 /// `tip_label_width` caps tip label width in pixels; `0` hides tip labels. `error_bar_width` sets the length in pixels of the min and max markers on value bar error bars: `0` draws no error bars, `1` draws a bare line, and unset keeps markers as tall as the bar. `hide_error_bars: true` is the same as `error_bar_width: 0`.
@@ -3978,6 +3996,66 @@ mod tests {
         assert_eq!(out["config"]["legend"]["labelFontSize"], 16.0);
         let ticks = find_mark_from(&out, "valueTicks").expect("tick mark in spec");
         assert_eq!(ticks["encode"]["enter"]["fontSize"]["value"], 14.0);
+    }
+
+    #[test]
+    fn line_thickness_and_internal_labels_reach_the_rect_spec() {
+        let out = tree_vega_for(serde_json::json!({
+            "line_thickness_px": 2.5,
+            "internal_labels": true
+        }));
+
+        assert!(out.get("error").is_none(), "{out}");
+        let links = find_mark_from(&out, "links").expect("links mark in spec");
+        assert_eq!(links["encode"]["enter"]["strokeWidth"]["value"], 2.5);
+        let label_set = out["data"]
+            .as_array()
+            .expect("data array")
+            .iter()
+            .find(|set| set["name"] == "internal_labels")
+            .expect("internal label data set");
+        assert_eq!(label_set["values"].as_array().unwrap().len(), 1);
+        assert_eq!(label_set["values"][0]["label"], "a");
+    }
+
+    #[test]
+    fn internal_labels_reach_circular_and_radial_specs() {
+        for style in ["circ", "radial"] {
+            let out = tree_vega_for(serde_json::json!({
+                "tree_style": style,
+                "internal_labels": true
+            }));
+
+            assert!(out.get("error").is_none(), "{style}: {out}");
+            let label_set = out["data"]
+                .as_array()
+                .expect("data array")
+                .iter()
+                .find(|set| set["name"] == "internal_labels")
+                .unwrap_or_else(|| panic!("{style}: internal label data set"));
+            assert_eq!(label_set["values"][0]["label"], "a", "{style}");
+        }
+    }
+
+    #[test]
+    fn internal_font_size_and_full_names_reach_the_rect_spec() {
+        let out = tree_vega_for(serde_json::json!({
+            "font_size": 8,
+            "internal_labels": true,
+            "internal_font_size": 14,
+            "internal_full_names": true
+        }));
+
+        assert!(out.get("error").is_none(), "{out}");
+        let label_mark = find_mark_from(&out, "internal_labels").expect("internal label mark");
+        assert_eq!(label_mark["encode"]["enter"]["fontSize"]["value"], 14.0);
+        let label_set = out["data"]
+            .as_array()
+            .expect("data array")
+            .iter()
+            .find(|set| set["name"] == "internal_labels")
+            .expect("internal label data set");
+        assert_eq!(label_set["values"][0]["label"], "a");
     }
 
     #[test]
