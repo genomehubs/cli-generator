@@ -1560,6 +1560,7 @@ fn parse_tree_y_axes(report_config: &serde_yaml::Value) -> Result<Vec<AxisInput>
 /// Append an input for each tip-track field not already listed in `inputs`.
 ///
 /// Track fields are fetched like metric fields so their values reach the node `fields`.
+/// A value track's `scale` is carried onto its input so its axis is built on that scale.
 fn add_track_inputs(
     mut inputs: Vec<AxisInput>,
     tracks: Option<&Value>,
@@ -1571,11 +1572,27 @@ fn add_track_inputs(
         if inputs.iter().any(|input| input.field == field) {
             continue;
         }
-        let input = serde_json::from_value(json!({"field": field, "position": "y"}))
+        let mut json_input = json!({"field": field, "position": "y"});
+        if let Some(scale) = value_track_scale(tracks, &field) {
+            json_input["scale"] = scale;
+        }
+        let input = serde_json::from_value(json_input)
             .map_err(|e| format!("invalid track field '{field}': {e}"))?;
         inputs.push(input);
     }
     Ok(inputs)
+}
+
+/// The `scale` set on the value track for `field`, when it sets one.
+fn value_track_scale(tracks: &Value, field: &str) -> Option<Value> {
+    tracks
+        .as_array()?
+        .iter()
+        .find(|entry| {
+            entry.get("kind").and_then(Value::as_str) == Some("value")
+                && entry.get("field").and_then(Value::as_str) == Some(field)
+        })
+        .and_then(|entry| entry.get("scale").cloned())
 }
 
 /// Resolve each tree metric entry into a full [`AxisSpec`], inferring its value type from metadata.
@@ -5003,7 +5020,23 @@ mod tests {
         let axes = value_track_axes(Some(&tracks), None, &specs, &tree_nodes).expect("builds axes");
         assert_eq!(axes.len(), 1);
         assert_eq!(axes["genome_size"].field, "genome_size");
-        assert_eq!(axes["genome_size"].domain, [10.0, 20.0]);
+        assert_eq!(axes["genome_size"].domain, [9.0, 20.0]);
+    }
+
+    #[test]
+    fn add_track_inputs_carries_a_value_track_scale_onto_its_axis() {
+        let tracks = json!([
+            {"kind": "value", "field": "samples_available", "count_filter": "sample_acquired=DTOL", "scale": "log10"}
+        ]);
+        let inputs = add_track_inputs(vec![], Some(&tracks)).expect("builds inputs");
+        let specs: Vec<AxisSpec> = inputs
+            .into_iter()
+            .map(|input| input.into_spec(ValueType::Numeric))
+            .collect();
+        assert_eq!(
+            specs[0].opts.scale,
+            genomehubs_query::report::axis::Scale::Log10
+        );
     }
 
     #[test]

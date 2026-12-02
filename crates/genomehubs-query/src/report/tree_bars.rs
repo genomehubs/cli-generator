@@ -42,6 +42,8 @@ const TICK_LINE_HEIGHT_FRACTION: f64 = 1.2;
 /// Share of the leaf spacing that a bar or tile fills.
 const BAR_ROW_FILL: f64 = 0.6;
 const MIN_BAR_PX: f64 = 1.0;
+/// Shortest bar or arc, in pixels, that a value with any positive fraction draws.
+const MIN_VISIBLE_BAR_PX: f64 = 2.0;
 const MAX_BAR_PX: f64 = 10.0;
 /// Largest sweep drawn as one arc; a full turn stops just short so SVG keeps the arc.
 const MAX_ARC_SWEEP: f64 = TAU - 1e-4;
@@ -93,12 +95,9 @@ fn extended_arc(start_angle: f64, sweep: f64, radius: f64, extend_px: f64) -> (f
     )
 }
 
-/// Whether `display` draws gridlines and tick labels; bars, arcs, and dots do.
+/// Whether `display` draws gridlines and tick labels; bars and arcs do. Dots and ramps draw no axis.
 pub(super) fn shows_gridlines(display: ValueDisplay) -> bool {
-    matches!(
-        display,
-        ValueDisplay::Bar | ValueDisplay::Arc | ValueDisplay::Dot
-    )
+    matches!(display, ValueDisplay::Bar | ValueDisplay::Arc)
 }
 
 /// How a value band draws its gridlines.
@@ -848,16 +847,21 @@ pub(super) fn value_marks_styled(
         }
         let colour = colour_of(taxon_id);
         if options.value_display == ValueDisplay::Dot {
-            let radius = radius_px(fraction, max_radius_px(band));
+            let radius = radius_px(fraction, max_radius_px(band, options.dot_overlap()));
             marks
                 .dots
                 .push(dot_row(band_centre(band, *tip), radius, &colour));
             continue;
         }
+        let drawn_fraction = visible_fraction(fraction, band);
         if options.value_display == ValueDisplay::Arc && band.is_radial() {
-            marks.arcs.extend(arc_row(band, *tip, fraction, &colour));
+            marks
+                .arcs
+                .extend(arc_row(band, *tip, drawn_fraction, &colour));
         } else {
-            marks.bars.push(bar_row(band, *tip, fraction, &colour));
+            marks
+                .bars
+                .push(bar_row(band, *tip, drawn_fraction, &colour));
         }
         if options.error_bar_width.draws_whiskers() {
             marks.bars.extend(whisker_row(
@@ -1017,6 +1021,14 @@ fn tick_row(label: TickLabel) -> Value {
         "baseline": baseline,
         "angle": angle,
     })
+}
+
+/// Fraction of full scale that a bar or arc ends at, raised so a positive value is at least [`MIN_VISIBLE_BAR_PX`] long.
+fn visible_fraction(fraction: f64, band: ValueBand) -> f64 {
+    if fraction <= 0.0 {
+        return fraction;
+    }
+    fraction.max((MIN_VISIBLE_BAR_PX / band.length_px()).min(1.0))
 }
 
 /// Bar row from the band start to `fraction` of full scale.
@@ -1992,6 +2004,27 @@ mod tests {
     }
 
     #[test]
+    fn dot_display_draws_no_axis() {
+        let meta = {
+            let mut meta = axis("linear", [0.0, 100.0]);
+            meta.tick_values = vec![0.0, 50.0, 100.0];
+            meta.tick_labels = vec!["0".into(), "50".into(), "100".into()];
+            meta
+        };
+        let nodes = tree(json!({"a": {"fields": {"genome_size": {"display_value": 50.0}}}}));
+        let marks = value_marks(
+            &nodes,
+            &[("a", (100.0, 10.0))],
+            &meta,
+            linear_band(),
+            &options(ValueDisplay::Dot, true),
+            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
+        );
+        assert!(marks.grid.is_empty());
+        assert!(marks.ticks.is_empty());
+    }
+
+    #[test]
     fn ramp_display_has_no_gridlines_or_ticks() {
         let mut meta = axis("linear", [0.0, 100.0]);
         meta.tick_values = vec![0.0, 100.0];
@@ -2014,6 +2047,7 @@ mod tests {
     fn gridlines_follow_bar_and_arc_only() {
         assert!(shows_gridlines(ValueDisplay::Bar));
         assert!(shows_gridlines(ValueDisplay::Arc));
+        assert!(!shows_gridlines(ValueDisplay::Dot));
         assert!(!shows_gridlines(ValueDisplay::Ramp));
         assert!(!shows_gridlines(ValueDisplay::Off));
     }

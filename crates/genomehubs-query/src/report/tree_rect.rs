@@ -485,7 +485,7 @@ pub(super) fn tree_vega_spec(
                     "align": {"field": "align"},
                     "baseline": {"value": "middle"},
                     "fontSize": {"value": sizes.font_px},
-                    "fontStyle": {"value": "italic"}
+                    "fontStyle": {"value": "normal"}
                 }}
             }
         ]
@@ -568,7 +568,7 @@ pub(super) fn insert_internal_labels(spec: &mut Value, rows: Vec<Value>, font_px
                 "align": {"field": "align"},
                 "baseline": {"value": "bottom"},
                 "fontSize": {"value": font_px},
-                "fontStyle": {"value": "italic"}
+                "fontStyle": {"value": "normal"}
             }}
         }));
     }

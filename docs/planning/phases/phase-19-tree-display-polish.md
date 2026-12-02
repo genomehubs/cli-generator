@@ -69,7 +69,7 @@ Status: implemented. The root branch is drawn on rect and circ (`ROOT_BRANCH_PX`
   - `max_total`: the reference is the largest value in the dataset.
   - `total`: the reference is the user-specified number.
 
-Status: implemented. A stacked track takes `display`: `bar` (default), `pie`, `donut`, or `dot`. Pie and donut use `total` or `max_total`, as bars do. Pie, donut, and dot share one radius scale in `tree_dot.rs`. No axis is drawn for these displays, or on radial bands.
+Status: implemented. A stacked track takes `display`: `bar` (default), `pie`, `donut`, or `dot`. Pie and donut use `total` or `max_total`, as bars do. Pie, donut, and dot share one radius scale in `tree_dot.rs`. Pie, donut, and dot draw no axis. A stacked bar draws gridlines and tick labels on a straight or radial band, with the same options as value tracks (see item 10). A radial stacked track takes `scale` (`linear` default, `log10`, `log2`, or `sqrt`), which sets the radius scale. Its floor follows the value axis rule below. Bar segments are shares of a total, so they have no minimum length.
 
 ### 7. Value display: dot
 
@@ -77,6 +77,10 @@ Status: implemented. A stacked track takes `display`: `bar` (default), `pie`, `d
 - Dot radius scales with the value.
 
 Status: implemented. `display: dot` works on value tracks, on stacked tracks (see item 6), and on binary tracks, which default to `cell`. Dot radius is `max_radius * sqrt(fraction)`, so dot area is proportional to the value. Value and stacked dots share this scale with pie and donut.
+
+Small values stay visible. Without `min`, a linear value axis floors 1% of its span below the smallest positive value (rounded up to a whole number for integer data), and stays at zero when there are no positive values. A log10 axis floors one decade below the smallest value. A log2 axis floors one octave below. Bars and arcs are at least 2 px long, and dots are at least 2 px in radius. Stacked bar segments are not padded, because they are shares of a total.
+
+Dot tracks draw no axis: no gridlines and no tick labels. A pie, donut, or dot track with a `total` or `max_total` adds a size legend: three sample totals (the reference, half, and a quarter), drawn at the radius the track gives them, with no axis or gridlines. Per-tip tracks and bar tracks get no size legend. Tick and tip labels use normal weight. When a dot's band is wider than the dot, the dot may spread into each neighbouring bin by `dot_overlap` (default `0.5`), so the largest dot can double in diameter.
 
 ### 8. Category labels (largest item)
 
@@ -113,9 +117,9 @@ Status: implemented. `display: dot` works on value tracks, on stacked tracks (se
 ### 10. Polar stacked gridlines
 
 - Draw gridlines on polar stacked tracks. The end-to-end render shows none.
-- Use the same gridline settings as value tracks: `gridlines`, and the width from item 9a.
+- Stacked bars draw solid gridlines and tick labels, using the width from item 9a. Stacked tracks take no `gridlines` or `ticks` option yet. Pie, donut, and dot tracks are excluded (see item 6).
 
-Status: not started. Picked up after item 9.
+Status: implemented. A stacked bar on a radial band draws gridlines and tick labels through the shared `axis_marks` path, as a value track does.
 
 ### 11. Partial binary track (deferred)
 

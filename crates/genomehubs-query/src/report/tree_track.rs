@@ -402,7 +402,15 @@ pub(super) fn add_tracks(
         let band = band_at(offset, px, track_bar_gap(track, inputs.options));
         match track {
             TreeTrack::Binary(binary) => {
-                add_binary(spec, inputs.tree_nodes, inputs.tips, band, binary, index);
+                add_binary(
+                    spec,
+                    inputs.tree_nodes,
+                    inputs.tips,
+                    band,
+                    binary,
+                    index,
+                    inputs.options.dot_overlap(),
+                );
             }
             TreeTrack::Stacked(stacked) => {
                 add_stacked(
@@ -453,11 +461,12 @@ fn add_binary(
     band: ValueBand,
     track: &BinaryTrack,
     index: usize,
+    overlap: f64,
 ) {
     let data_name = format!("{DATA_TRACK}{index}");
     let rows: Vec<Value> = tips
         .iter()
-        .map(|(taxon_id, tip)| binary_row(tree_nodes, taxon_id, *tip, band, track))
+        .map(|(taxon_id, tip)| binary_row(tree_nodes, taxon_id, *tip, band, track, overlap))
         .collect();
     insert_layer(
         spec,
@@ -476,6 +485,7 @@ fn binary_row(
     tip: (f64, f64),
     band: ValueBand,
     track: &BinaryTrack,
+    overlap: f64,
 ) -> Value {
     let colour = track_colour(tree_nodes, taxon_id, track);
     match track.display {
@@ -484,7 +494,7 @@ fn binary_row(
             "colour": colour,
             "width": band.thickness_px,
         }),
-        BinaryDisplay::Dot => dot_row(band_centre(band, tip), max_radius_px(band), colour),
+        BinaryDisplay::Dot => dot_row(band_centre(band, tip), max_radius_px(band, overlap), colour),
     }
 }
 
@@ -796,8 +806,8 @@ mod tests {
             ..track()
         };
 
-        let present = binary_row(map, "a", (100.0, 10.0), band(), &dot);
-        let absent = binary_row(map, "b", (100.0, 30.0), band(), &dot);
+        let present = binary_row(map, "a", (100.0, 10.0), band(), &dot, 0.0);
+        let absent = binary_row(map, "b", (100.0, 30.0), band(), &dot, 0.0);
 
         assert_eq!(present["x"], 106.0);
         assert_eq!(present["y"], 10.0);
@@ -831,7 +841,7 @@ mod tests {
         );
 
         assert_eq!(spec["marks"][0]["type"], "symbol");
-        assert_eq!(spec["data"][0]["values"][0]["size"], 36.0);
+        assert_eq!(spec["data"][0]["values"][0]["size"], 144.0);
         assert_eq!(spec["legends"][0]["fill"], "binaryTrackScale0");
     }
 

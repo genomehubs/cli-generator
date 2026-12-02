@@ -13,6 +13,7 @@
 
 use serde_json::{json, Map, Value};
 
+use super::axis::ValueType;
 use super::display::TickLabelPlacement;
 use super::plot_spec::AxisMeta;
 use super::tree_bars::{axis_marks, fill_mark, leaf_number, AxisStyle, ValueBand};
@@ -22,13 +23,16 @@ use super::tree_dot::{
     DONUT_HOLE_SHARE,
 };
 use super::tree_layout::{parse_bar_gap_px, TreeRenderOptions};
+use super::tree_ramp::{parse_scale, scale_fraction};
 use super::tree_track::{entry_field, parse_width_px};
-use super::tree_value_axis::format_number;
+use super::tree_value_axis::{default_floor, format_number, DataExtent};
 
 /// Vega data name prefix of the stacked segments; the track's index is appended.
 const DATA_STACKED: &str = "stackedTrack";
 /// Vega scale name prefix of the stacked legend; the track's index is appended.
 const STACKED_SCALE: &str = "stackedTrackScale";
+/// Vega scale name prefix of the size legend; the track's index is appended.
+const STACKED_SIZE_SCALE: &str = "stackedTrackSizeScale";
 
 /// One field of a stacked track, with its legend label and fill colour.
 #[derive(Debug, Clone, PartialEq)]
@@ -77,6 +81,8 @@ pub struct StackedTrack {
     pub(super) total: StackedTotal,
     /// How each tip's segments are drawn.
     pub(super) display: StackedDisplay,
+    /// Scale that pie, donut, and dot radii are measured on; `None` means linear.
+    pub(super) scale: Option<&'static str>,
     /// Gap in pixels between this track's bands; `None` inherits the tree-level `bar_gap_px`.
     pub(super) bar_gap_px: Option<f64>,
 }
@@ -93,11 +99,17 @@ pub(super) fn parse_stacked_track(
     config: &Value,
     palette: &[String],
 ) -> Result<StackedTrack, String> {
+    let display = parse_display(config)?;
+    let scale = parse_radius_scale(config)?;
+    if scale.is_some() && display == StackedDisplay::Bar {
+        return Err("stacked track scale applies only to pie, donut, and dot displays".into());
+    }
     Ok(StackedTrack {
         segments: parse_segments(config, palette)?,
         width_px: parse_width_px(config, "stacked track")?,
         total: parse_total(config)?,
-        display: parse_display(config)?,
+        display,
+        scale,
         bar_gap_px: parse_bar_gap_px(config)?,
     })
 }
@@ -186,6 +198,19 @@ fn parse_display(config: &Value) -> Result<StackedDisplay, String> {
     }
 }
 
+/// Read the optional `scale` of a stacked track as a static scale name; `None` when unset.
+fn parse_radius_scale(config: &Value) -> Result<Option<&'static str>, String> {
+    let Some(scale) = config.get("scale") else {
+        return Ok(None);
+    };
+    Ok(Some(match parse_scale(Some(scale))?.as_str() {
+        "log10" => "log10",
+        "log2" => "log2",
+        "sqrt" => "sqrt",
+        _ => "linear",
+    }))
+}
+
 /// Add the stacked segments for `tips` and their legend to `spec`.
 ///
 /// `tips` pairs each leaf's `taxon_id` with its position, and `band` gives the bar geometry.
@@ -201,11 +226,16 @@ pub(super) fn add_stacked(
 ) {
     let taxon_ids: Vec<&str> = tips.iter().map(|(taxon_id, _)| *taxon_id).collect();
     let largest_total = largest_tip_total(tree_nodes, &taxon_ids, track);
+    let radius = radius_scale(
+        tree_nodes,
+        &taxon_ids,
+        track,
+        largest_total,
+        options.dot_overlap(),
+    );
     let rows: Vec<Value> = tips
         .iter()
-        .flat_map(|(taxon_id, tip)| {
-            stacked_rows(tree_nodes, taxon_id, *tip, band, track, largest_total)
-        })
+        .flat_map(|(taxon_id, tip)| stacked_rows(tree_nodes, taxon_id, *tip, band, track, radius))
         .collect();
     let data_name = format!("{DATA_STACKED}{index}");
     insert_layer(
@@ -217,12 +247,19 @@ pub(super) fn add_stacked(
     );
     add_stacked_axis(spec, band, track, largest_total, options, index);
     add_stacked_legend(spec, track, index);
+    add_size_legend(
+        spec,
+        track,
+        radius,
+        max_radius_px(band, radius.overlap),
+        index,
+    );
 }
 
-/// Gridlines and tick labels for a bar-display stacked track on a straight band.
+/// Gridlines and tick labels for a bar-display stacked track, on a straight or radial band.
 ///
-/// Radial bands and the pie, donut, and dot displays draw no axis, since their tick labels would
-/// crowd the tracks beside them. Nothing is drawn when the denominator is not positive.
+/// The pie, donut, and dot displays draw no axis, since they size shapes rather than read a scale.
+/// Nothing is drawn when the denominator is not positive.
 fn add_stacked_axis(
     spec: &mut Value,
     band: ValueBand,
@@ -231,7 +268,7 @@ fn add_stacked_axis(
     options: &TreeRenderOptions,
     index: usize,
 ) {
-    if band.is_radial() || track.display != StackedDisplay::Bar {
+    if track.display != StackedDisplay::Bar {
         return;
     }
     let Some(axis) = stacked_axis(track.total, largest_total) else {
@@ -286,29 +323,32 @@ fn stacked_rows(
     tip: (f64, f64),
     band: ValueBand,
     track: &StackedTrack,
-    largest_total: f64,
+    radius: RadiusScale,
 ) -> Vec<Value> {
     let values = tip_values(tree_nodes, taxon_id, track);
     let tip_total: f64 = values.iter().sum();
-    let reference = radius_reference(track.total, largest_total);
+    let tip_radius = match track.total {
+        StackedTotal::PerTip => RadiusScale::per_tip(tip_total),
+        StackedTotal::Fixed(_) | StackedTotal::MaxTip => radius,
+    };
     match track.display {
         StackedDisplay::Bar => bar_rows(
             &track.segments,
             &values,
             tip,
             band,
-            bar_denominator(track.total, tip_total, largest_total),
+            bar_denominator(track.total, tip_total, radius.largest_total),
         ),
-        StackedDisplay::Pie => wedge_rows(&track.segments, &values, tip, band, reference, 0.0),
+        StackedDisplay::Pie => wedge_rows(&track.segments, &values, tip, band, tip_radius, 0.0),
         StackedDisplay::Donut => wedge_rows(
             &track.segments,
             &values,
             tip,
             band,
-            reference,
+            tip_radius,
             DONUT_HOLE_SHARE,
         ),
-        StackedDisplay::Dot => ring_rows(&track.segments, &values, tip, band, reference),
+        StackedDisplay::Dot => ring_rows(&track.segments, &values, tip, band, tip_radius),
     }
 }
 
@@ -321,14 +361,88 @@ fn stacked_mark(data_name: &str, band: ValueBand, display: StackedDisplay) -> Va
     }
 }
 
-/// Reference that pie, donut, and dot radii are measured against.
+/// Maps a tip's segment sum to the radius fraction used by pie, donut, and dot displays.
+#[derive(Debug, Clone, Copy)]
+struct RadiusScale {
+    /// Scale name from the track; linear when the track sets none.
+    scale: &'static str,
+    /// Domain floor: 1% below the smallest tip (linear, sqrt), or one decade or octave below it (log).
+    floor: f64,
+    /// Sum that has the full radius.
+    reference: f64,
+    /// Largest tip sum, used as the bar denominator for `MaxTip` tracks.
+    largest_total: f64,
+    /// Share of a band that a dot or wedge may reach into each neighbouring bin.
+    overlap: f64,
+}
+
+impl RadiusScale {
+    /// Scale for one tip under the default per-tip total: its own sum has the full radius, with no overlap.
+    fn per_tip(tip_total: f64) -> Self {
+        RadiusScale {
+            scale: "linear",
+            floor: 0.0,
+            reference: tip_total,
+            largest_total: tip_total,
+            overlap: 0.0,
+        }
+    }
+
+    /// Fraction of the maximum radius for `sum`; zero when the reference is not positive.
+    fn fraction(self, sum: f64) -> f64 {
+        if self.reference <= 0.0 {
+            return 0.0;
+        }
+        scale_fraction(sum, self.scale, [self.floor, self.reference]).unwrap_or(0.0)
+    }
+}
+
+/// Radius scale for a track's tips with a fixed or largest-tip total.
 ///
-/// A fixed `total` is the reference. Otherwise the largest tip sum is, so the largest tip has the full radius.
-fn radius_reference(total: StackedTotal, largest_total: f64) -> f64 {
-    match total {
+/// A fixed `total` is the reference; otherwise the largest tip sum is, so the largest tip has the full
+/// radius. The domain starts at the floor for the track's scale, measured from the smallest positive tip sum.
+fn radius_scale(
+    tree_nodes: &Map<String, Value>,
+    taxon_ids: &[&str],
+    track: &StackedTrack,
+    largest_total: f64,
+    overlap: f64,
+) -> RadiusScale {
+    let reference = match track.total {
         StackedTotal::PerTip | StackedTotal::MaxTip => largest_total,
         StackedTotal::Fixed(fixed) => fixed,
+    };
+    let scale = track.scale.unwrap_or("linear");
+    let floor = default_floor(
+        scale,
+        DataExtent {
+            low: smallest_positive_tip_total(tree_nodes, taxon_ids, track),
+            high: largest_total,
+            whole: false,
+        },
+        ValueType::Numeric,
+    );
+    RadiusScale {
+        scale,
+        floor,
+        reference,
+        largest_total,
+        overlap,
     }
+}
+
+/// Smallest positive tip sum over `taxon_ids`; zero when there is none.
+fn smallest_positive_tip_total(
+    tree_nodes: &Map<String, Value>,
+    taxon_ids: &[&str],
+    track: &StackedTrack,
+) -> f64 {
+    taxon_ids
+        .iter()
+        .map(|taxon_id| tip_values(tree_nodes, taxon_id, track).iter().sum::<f64>())
+        .filter(|total| *total > 0.0)
+        .reduce(f64::min)
+        .unwrap_or(0.0)
 }
 
 /// Denominator that a bar-display tip's segments are divided by.
@@ -381,14 +495,17 @@ fn wedge_rows(
     values: &[f64],
     tip: (f64, f64),
     band: ValueBand,
-    reference: f64,
+    radius: RadiusScale,
     hole_share: f64,
 ) -> Vec<Value> {
     let tip_total: f64 = values.iter().sum();
-    if tip_total <= 0.0 || reference <= 0.0 {
+    if tip_total <= 0.0 || radius.reference <= 0.0 {
         return Vec::new();
     }
-    let outer = radius_px(tip_total / reference, max_radius_px(band));
+    let outer = radius_px(
+        radius.fraction(tip_total),
+        max_radius_px(band, radius.overlap),
+    );
     let inner = outer * hole_share;
     let centre = band_centre(band, tip);
     let mut cumulative = 0.0;
@@ -416,13 +533,13 @@ fn ring_rows(
     values: &[f64],
     tip: (f64, f64),
     band: ValueBand,
-    reference: f64,
+    radius: RadiusScale,
 ) -> Vec<Value> {
-    if reference <= 0.0 {
+    if radius.reference <= 0.0 {
         return Vec::new();
     }
     let centre = band_centre(band, tip);
-    let max_radius = max_radius_px(band);
+    let max_radius = max_radius_px(band, radius.overlap);
     let mut cumulative = 0.0;
     let mut rings: Vec<Value> = segments
         .iter()
@@ -430,8 +547,8 @@ fn ring_rows(
         .filter(|(_, value)| *value > 0.0)
         .map(|(segment, value)| {
             cumulative += value;
-            let radius = radius_px(cumulative / reference, max_radius);
-            dot_row(centre, radius, &segment.colour)
+            let ring_radius = radius_px(radius.fraction(cumulative), max_radius);
+            dot_row(centre, ring_radius, &segment.colour)
         })
         .collect();
     rings.reverse();
@@ -501,6 +618,51 @@ fn add_stacked_legend(spec: &mut Value, track: &StackedTrack, index: usize) {
     );
 }
 
+/// Add a size legend for a pie, donut, or dot track with a fixed or largest-tip total.
+///
+/// Three sample sums are drawn at the radius the track gives them, so the legend shows sizes
+/// without an axis or gridlines. Bar tracks and per-tip tracks, which draw every tip at one size, get none.
+fn add_size_legend(
+    spec: &mut Value,
+    track: &StackedTrack,
+    radius: RadiusScale,
+    max_radius: f64,
+    index: usize,
+) {
+    if track.display == StackedDisplay::Bar
+        || track.total == StackedTotal::PerTip
+        || radius.reference <= 0.0
+    {
+        return;
+    }
+    let samples = [
+        radius.reference,
+        radius.reference / 2.0,
+        radius.reference / 4.0,
+    ];
+    let labels: Vec<String> = samples.iter().map(|sum| format_number(*sum)).collect();
+    let sizes: Vec<f64> = samples
+        .iter()
+        .map(|sum| (2.0 * radius_px(radius.fraction(*sum), max_radius)).powi(2))
+        .collect();
+    let scale_name = format!("{STACKED_SIZE_SCALE}{index}");
+    append_to(
+        spec,
+        "scales",
+        json!({
+            "name": &scale_name,
+            "type": "ordinal",
+            "domain": labels,
+            "range": sizes,
+        }),
+    );
+    append_to(
+        spec,
+        "legends",
+        json!({"size": &scale_name, "orient": "bottom", "title": "Total", "symbolType": "circle"}),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,6 +698,7 @@ mod tests {
             width_px: 12.0,
             total,
             display: StackedDisplay::Bar,
+            scale: None,
             bar_gap_px: None,
         }
     }
@@ -816,7 +979,7 @@ mod tests {
     }
 
     #[test]
-    fn radial_band_adds_no_axis() {
+    fn radial_bar_band_adds_gridlines_and_tick_labels() {
         let radial = ValueBand {
             shape: BandShape::Radial {
                 centre: (0.0, 0.0),
@@ -839,9 +1002,9 @@ mod tests {
             0,
         );
 
-        assert!(!layer_names(&spec)
-            .iter()
-            .any(|name| name.starts_with("valueGrid") || name.starts_with("valueTicks")));
+        let names = layer_names(&spec);
+        assert!(names.contains(&"valueGridStacked0".to_string()));
+        assert!(names.contains(&"valueTicksStacked0".to_string()));
     }
 
     fn with_display(display: StackedDisplay, total: StackedTotal) -> StackedTrack {
@@ -853,6 +1016,14 @@ mod tests {
 
     fn two_field_tree(x: f64, y: f64) -> Value {
         json!({"a": {"fields": {"x": {"display_value": x}, "y": {"display_value": y}}}})
+    }
+
+    /// Tip `a` sums to 4 and tip `b` to 16.
+    fn two_tip_tree() -> Value {
+        json!({
+            "a": {"fields": {"x": {"display_value": 1.0}, "y": {"display_value": 3.0}}},
+            "b": {"fields": {"x": {"display_value": 4.0}, "y": {"display_value": 12.0}}}
+        })
     }
 
     #[test]
@@ -888,6 +1059,42 @@ mod tests {
     }
 
     #[test]
+    fn scale_is_read_for_radial_displays_and_rejected_for_bars() {
+        assert_eq!(
+            parse(json!({"fields": ["x"], "display": "dot", "scale": "log10"}))
+                .unwrap()
+                .scale,
+            Some("log10")
+        );
+        assert!(parse(json!({"fields": ["x"], "scale": "log10"})).is_err());
+    }
+
+    #[test]
+    fn log_scale_floor_keeps_the_smallest_tip_visible() {
+        let tree_nodes = json!({
+            "a": {"fields": {"x": {"display_value": 1.0}, "y": {"display_value": 3.0}}},
+            "b": {"fields": {"x": {"display_value": 99.0}, "y": {"display_value": 1.0}}}
+        });
+        let track = StackedTrack {
+            scale: Some("log10"),
+            display: StackedDisplay::Dot,
+            ..two_field_track(StackedTotal::MaxTip)
+        };
+        let radius = radius_scale(
+            tree_nodes.as_object().unwrap(),
+            &["a", "b"],
+            &track,
+            100.0,
+            0.0,
+        );
+
+        assert!((radius.floor - 0.4).abs() < 1e-12);
+        let expected = 1.0 / 250f64.log10();
+        assert!((radius.fraction(4.0) - expected).abs() < 1e-9);
+        assert!(radius.fraction(4.0) > 4.0 / 100.0);
+    }
+
+    #[test]
     fn pie_slices_split_the_tip_sum_and_the_radius_reflects_it() {
         let spec = add(
             &with_display(StackedDisplay::Pie, StackedTotal::PerTip),
@@ -914,15 +1121,22 @@ mod tests {
     }
 
     #[test]
-    fn pie_radius_is_set_by_the_fixed_total_with_area_scaling() {
+    fn pie_radius_is_set_by_the_fixed_total_with_the_one_percent_floor() {
         let spec = add(
             &with_display(StackedDisplay::Pie, StackedTotal::Fixed(16.0)),
-            &two_field_tree(1.0, 3.0),
-            &[("a", (100.0, 10.0))],
+            &two_tip_tree(),
+            &[("a", (100.0, 10.0)), ("b", (100.0, 30.0))],
         );
 
-        let path = rows(&spec)[0]["path"].as_str().unwrap().to_string();
-        assert!(path.contains("A1.50,1.50 0 0 1 "));
+        let rows = rows(&spec);
+        assert!(rows[0]["path"]
+            .as_str()
+            .unwrap()
+            .contains("A2.00,2.00 0 0 1 "));
+        assert!(rows[2]["path"]
+            .as_str()
+            .unwrap()
+            .contains("A6.00,6.00 0 0 1 "));
     }
 
     #[test]
@@ -950,21 +1164,37 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["size"], 36.0);
         assert_eq!(rows[0]["colour"], "#222222");
-        assert_eq!(rows[1]["size"], 9.0);
-        assert_eq!(rows[1]["colour"], "#111111");
+        assert_eq!(rows[1]["size"], 16.0);
     }
 
     #[test]
-    fn dot_radius_uses_the_fixed_total() {
+    fn per_tip_outer_ring_has_the_same_size_for_every_tip() {
+        let tree = json!({
+            "a": {"fields": {"x": {"display_value": 1.0}, "y": {"display_value": 3.0}}},
+            "b": {"fields": {"x": {"display_value": 10.0}, "y": {"display_value": 30.0}}}
+        });
         let spec = add(
-            &with_display(StackedDisplay::Dot, StackedTotal::Fixed(16.0)),
-            &two_field_tree(1.0, 3.0),
-            &[("a", (100.0, 10.0))],
+            &with_display(StackedDisplay::Dot, StackedTotal::PerTip),
+            &tree,
+            &[("a", (100.0, 10.0)), ("b", (100.0, 30.0))],
         );
 
         let rows = rows(&spec);
-        assert_eq!(rows[0]["size"], 9.0);
-        assert_eq!(rows[1]["size"], 2.25);
+        assert_eq!(rows[0]["size"], 36.0);
+        assert_eq!(rows[2]["size"], 36.0);
+    }
+
+    #[test]
+    fn dot_radius_uses_the_fixed_total_with_the_one_percent_floor() {
+        let spec = add(
+            &with_display(StackedDisplay::Dot, StackedTotal::Fixed(16.0)),
+            &two_tip_tree(),
+            &[("a", (100.0, 10.0)), ("b", (100.0, 30.0))],
+        );
+
+        let rows = rows(&spec);
+        assert_eq!(rows[2]["size"], 144.0);
+        assert_eq!(rows[0]["size"], 16.0);
     }
 
     #[test]
@@ -999,8 +1229,54 @@ mod tests {
             );
             let names = layer_names(&spec);
 
-            assert!(!names.iter().any(|name| name.starts_with("valueGrid")));
+            assert!(!names
+                .iter()
+                .any(|name| name.starts_with("valueGrid") || name.starts_with("valueTicks")));
             assert_eq!(spec["legends"][0]["fill"], "stackedTrackScale0");
         }
+    }
+
+    #[test]
+    fn fixed_total_dot_track_gets_a_size_legend_with_sample_sums() {
+        let spec = add(
+            &with_display(StackedDisplay::Dot, StackedTotal::Fixed(8.0)),
+            &two_field_tree(1.0, 3.0),
+            &[("a", (100.0, 10.0))],
+        );
+        let size_legend = &spec["legends"][1];
+
+        assert_eq!(size_legend["size"], "stackedTrackSizeScale0");
+        assert_eq!(size_legend["symbolType"], "circle");
+        let scale = spec["scales"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|scale| scale["name"] == "stackedTrackSizeScale0")
+            .unwrap();
+        assert_eq!(scale["domain"], json!(["8", "4", "2"]));
+        let sizes: Vec<f64> = scale["range"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|size| size.as_f64().unwrap())
+            .collect();
+        assert!(sizes[0] > sizes[1] && sizes[1] > sizes[2]);
+    }
+
+    #[test]
+    fn per_tip_and_bar_tracks_get_no_size_legend() {
+        let per_tip = add(
+            &with_display(StackedDisplay::Dot, StackedTotal::PerTip),
+            &two_field_tree(1.0, 3.0),
+            &[("a", (100.0, 10.0))],
+        );
+        let bar = add(
+            &with_display(StackedDisplay::Bar, StackedTotal::Fixed(8.0)),
+            &two_field_tree(1.0, 3.0),
+            &[("a", (100.0, 10.0))],
+        );
+
+        assert_eq!(per_tip["legends"].as_array().unwrap().len(), 1);
+        assert_eq!(bar["legends"].as_array().unwrap().len(), 1);
     }
 }

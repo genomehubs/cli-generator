@@ -13,20 +13,34 @@ use super::tree_bars::{polar_point, ValueBand};
 /// Share of the outer radius that a donut's hole takes; the ring is half its outer radius thick.
 pub(super) const DONUT_HOLE_SHARE: f64 = 0.5;
 
+/// Smallest radius in pixels of a dot or wedge that has any value, so small values stay visible.
+pub(super) const MIN_VISIBLE_RADIUS_PX: f64 = 2.0;
+
 /// Radius in pixels for `fraction` of the reference, with area proportional to the fraction.
 ///
-/// Fractions outside 0 to 1 are clamped to that range. A non-finite fraction gives no radius.
+/// Fractions outside 0 to 1 are clamped to that range. A non-finite fraction or a zero fraction
+/// gives no radius. A positive fraction gets at least [`MIN_VISIBLE_RADIUS_PX`], capped at `max_radius_px`.
 pub(super) fn radius_px(fraction: f64, max_radius_px: f64) -> f64 {
-    if fraction.is_finite() {
-        max_radius_px * fraction.clamp(0.0, 1.0).sqrt()
-    } else {
-        0.0
+    if !fraction.is_finite() || fraction <= 0.0 {
+        return 0.0;
     }
+    let radius = max_radius_px * fraction.clamp(0.0, 1.0).sqrt();
+    radius.max(MIN_VISIBLE_RADIUS_PX.min(max_radius_px))
 }
 
-/// Largest radius in pixels that a dot or wedge takes in `band`: half of the smaller of its width and thickness.
-pub(super) fn max_radius_px(band: ValueBand) -> f64 {
-    band.band_px.min(band.thickness_px).max(0.0) / 2.0
+/// Largest radius in pixels that a dot or wedge takes in `band`.
+///
+/// A band no wider than it is thick caps the radius at half its thickness. A wider band lets the
+/// dot reach `overlap` of a band into each neighbouring bin, so the diameter grows to the
+/// thickness plus `2 * overlap` thicknesses, and never beyond the band width.
+pub(super) fn max_radius_px(band: ValueBand, overlap: f64) -> f64 {
+    let thickness = band.thickness_px.max(0.0);
+    let reach = if band.band_px > thickness {
+        thickness * (1.0 + 2.0 * overlap)
+    } else {
+        thickness
+    };
+    band.band_px.min(reach).max(0.0) / 2.0
 }
 
 /// Centre of a dot or wedge at `tip`: the middle of the band's width.
@@ -128,8 +142,22 @@ mod tests {
     }
 
     #[test]
-    fn max_radius_is_half_the_smaller_of_band_width_and_thickness() {
-        assert_eq!(max_radius_px(band()), 3.0);
+    fn max_radius_is_half_the_smaller_of_band_width_and_thickness_without_overlap() {
+        assert_eq!(max_radius_px(band(), 0.0), 3.0);
+    }
+
+    #[test]
+    fn overlap_doubles_the_max_radius_of_a_band_wider_than_it_is_thick() {
+        assert_eq!(max_radius_px(band(), 0.5), 6.0);
+    }
+
+    #[test]
+    fn overlap_does_not_grow_a_band_narrower_than_it_is_thick() {
+        let narrow = ValueBand {
+            band_px: 4.0,
+            ..band()
+        };
+        assert_eq!(max_radius_px(narrow, 0.5), 2.0);
     }
 
     #[test]

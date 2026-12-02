@@ -297,6 +297,8 @@ pub struct TreeRenderOptions {
     pub track_gap_px: Option<f64>,
     /// Diameter in pixels of category dots; `None` keeps `DEFAULT_DOT_DIAMETER_PX`.
     pub dot_size_px: Option<f64>,
+    /// Share of a band a dot may reach into each neighbouring bin; `None` keeps `DEFAULT_DOT_OVERLAP`.
+    pub dot_overlap: Option<f64>,
     /// Whether category dots are hidden, for example when a category track already shows the same field.
     pub hide_tip_dots: bool,
     /// Tick label font size in pixels; `None` keeps `DEFAULT_AXIS_FONT_PX`.
@@ -388,10 +390,18 @@ impl TreeRenderOptions {
             shown: !self.hide_tip_dots,
         }
     }
+
+    /// Share of a band that a dot may reach into each neighbouring bin.
+    pub(super) fn dot_overlap(&self) -> f64 {
+        self.dot_overlap.unwrap_or(DEFAULT_DOT_OVERLAP)
+    }
 }
 
 /// Diameter in pixels of a category dot, when none is configured.
 pub(super) const DEFAULT_DOT_DIAMETER_PX: f64 = 6.0;
+
+/// Default share of a band that a dot may reach into each neighbouring bin when the band is wider than it is thick.
+pub(super) const DEFAULT_DOT_OVERLAP: f64 = 0.5;
 /// Empty space in pixels between adjacent tip tracks, when none is configured.
 pub(super) const DEFAULT_TRACK_GAP_PX: f64 = 10.0;
 
@@ -472,6 +482,15 @@ pub fn parse_bar_gap_px(config: &serde_json::Value) -> Result<Option<f64>, Strin
 /// Resolve `track_gap_px` in pixels; a value must be finite and not negative.
 pub fn resolve_track_gap_px(value: Option<f64>) -> Result<Option<f64>, String> {
     resolve_non_negative_px("track_gap_px", value)
+}
+
+/// Resolve `dot_overlap`; a value must be finite and not negative. Zero keeps dots within their own bin.
+pub fn resolve_dot_overlap(value: Option<f64>) -> Result<Option<f64>, String> {
+    match value {
+        None => Ok(None),
+        Some(share) if share.is_finite() && share >= 0.0 => Ok(Some(share)),
+        Some(share) => Err(format!("dot_overlap must be zero or more, got {share}")),
+    }
 }
 
 /// Resolve `dot_size_px` in pixels; a value must be finite and positive.
@@ -826,6 +845,10 @@ mod tests {
     #[test]
     fn dot_size_defaults_to_six_and_resolves_positive_values() {
         assert_eq!(resolve_dot_size_px(None), Ok(None));
+        assert_eq!(resolve_dot_overlap(Some(0.0)), Ok(Some(0.0)));
+        assert_eq!(resolve_dot_overlap(Some(0.5)), Ok(Some(0.5)));
+        assert!(resolve_dot_overlap(Some(-0.1)).is_err());
+        assert!(resolve_dot_overlap(Some(f64::NAN)).is_err());
         assert_eq!(resolve_dot_size_px(Some(9.0)), Ok(Some(9.0)));
         assert!(resolve_dot_size_px(Some(0.0)).is_err());
         assert!(resolve_dot_size_px(Some(-2.0)).is_err());

@@ -165,9 +165,18 @@ fn domain_for(spec: &AxisSpec, scale: &str, values: &[f64]) -> Result<Option<(f6
         return Ok(None);
     };
     let data_high = usable.iter().copied().fold(data_low, f64::max);
+    let all_whole = usable.iter().all(|value| value.fract() == 0.0);
     let low = match spec.opts.min.as_deref() {
         Some(text) => parse_bound(text, spec, "min")?,
-        None => data_low,
+        None => default_floor(
+            scale,
+            DataExtent {
+                low: data_low,
+                high: data_high,
+                whole: all_whole,
+            },
+            spec.value_type,
+        ),
     };
     let high = match spec.opts.max.as_deref() {
         Some(text) => parse_bound(text, spec, "max")?,
@@ -185,6 +194,46 @@ fn domain_for(spec: &AxisSpec, scale: &str, values: &[f64]) -> Result<Option<(f6
         low + 1.0
     };
     Ok(Some((low, high)))
+}
+
+/// The usable data range on an axis, with whether every value is a whole number.
+pub(super) struct DataExtent {
+    pub low: f64,
+    pub high: f64,
+    pub whole: bool,
+}
+
+/// Lower end of a numeric axis when `min` is not set.
+///
+/// Positive linear and square-root data start 1% of the span below the minimum, rounded up to a whole number
+/// for whole-number data, and never below zero. Non-positive linear data starts at its minimum or
+/// zero, whichever is lower.
+/// Log axes start one order of magnitude below the data (divided by 10 for log10, by 2 for log2),
+/// so the smallest value keeps a visible length. Date axes start at the data minimum.
+pub(super) fn default_floor(scale: &str, extent: DataExtent, value_type: ValueType) -> f64 {
+    if matches!(value_type, ValueType::Date) {
+        return extent.low;
+    }
+    match scale {
+        "linear" | "sqrt" => linear_floor(extent),
+        "log10" => extent.low / 10.0,
+        _ => extent.low / 2.0,
+    }
+}
+
+/// Linear floor: a 1% extension below positive data, otherwise zero or the data minimum if negative.
+fn linear_floor(extent: DataExtent) -> f64 {
+    if extent.low <= 0.0 {
+        return extent.low.min(0.0);
+    }
+    let span = extent.high - extent.low;
+    // A single value has no span, so extend by 1% of the value itself.
+    let base = if span > 0.0 { span } else { extent.low };
+    let mut extension = 0.01 * base;
+    if extent.whole {
+        extension = extension.ceil();
+    }
+    (extent.low - extension).max(0.0)
 }
 
 /// Whether `value` can be placed on `scale`; values that cannot are left out of the domain.
@@ -392,14 +441,39 @@ mod tests {
     }
 
     #[test]
-    fn linear_axis_has_min_midpoint_and_max_ticks() {
+    fn linear_axis_extends_one_percent_below_whole_number_data() {
         let axis = tree_value_axis(&numeric_spec(), &leaves(&[("a", 10.0), ("b", 30.0)]))
             .unwrap()
             .unwrap();
-        assert_eq!(axis.domain, [10.0, 30.0]);
-        assert_eq!(axis.tick_values, vec![10.0, 20.0, 30.0]);
-        assert_eq!(axis.tick_labels, vec!["10", "20", "30"]);
+        // 1% of the span (20) is 0.2, rounded up to a whole number for integer data.
+        assert_eq!(axis.domain, [9.0, 30.0]);
+        assert_eq!(axis.tick_values.last(), Some(&30.0));
         assert_eq!(axis.scale, "linear");
+    }
+
+    #[test]
+    fn linear_axis_extends_one_percent_below_fractional_data() {
+        let axis = tree_value_axis(&numeric_spec(), &leaves(&[("a", 10.5), ("b", 30.5)]))
+            .unwrap()
+            .unwrap();
+        assert!((axis.domain[0] - 10.3).abs() < 1e-9);
+        assert_eq!(axis.domain[1], 30.5);
+    }
+
+    #[test]
+    fn linear_axis_floors_at_zero_for_non_positive_data() {
+        let axis = tree_value_axis(&numeric_spec(), &leaves(&[("a", 0.0), ("b", 8.0)]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(axis.domain, [0.0, 8.0]);
+    }
+
+    #[test]
+    fn linear_axis_extends_a_single_value_by_one_percent_of_itself() {
+        let axis = tree_value_axis(&numeric_spec(), &leaves(&[("a", 500.0)]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(axis.domain, [495.0, 500.0]);
     }
 
     #[test]
@@ -441,7 +515,18 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(axis.scale, "log10");
-        assert!((axis.tick_values[1] - 10.0).abs() < 1e-9);
+        assert!((axis.tick_values[1] - 10f64.sqrt()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn log_scale_floor_is_one_decade_below_the_data() {
+        let mut spec = numeric_spec();
+        spec.opts.scale = Scale::Log10;
+        let axis = tree_value_axis(&spec, &leaves(&[("a", 1.0), ("b", 100.0)]))
+            .unwrap()
+            .unwrap();
+        assert!((axis.domain[0] - 0.1).abs() < 1e-12);
+        assert_eq!(axis.domain[1], 100.0);
     }
 
     #[test]
@@ -451,7 +536,7 @@ mod tests {
         let axis = tree_value_axis(&spec, &leaves(&[("a", 0.0), ("b", 5.0)]))
             .unwrap()
             .unwrap();
-        assert_eq!(axis.domain, [5.0, 5.0 * 10.0]);
+        assert_eq!(axis.domain, [0.5, 5.0]);
     }
 
     #[test]
@@ -526,6 +611,6 @@ mod tests {
         });
         nodes.insert("r".to_string(), internal.as_object().unwrap().clone());
         let axis = tree_value_axis(&numeric_spec(), &nodes).unwrap().unwrap();
-        assert_eq!(axis.domain, [10.0, 11.0]);
+        assert_eq!(axis.domain, [9.0, 10.0]);
     }
 }

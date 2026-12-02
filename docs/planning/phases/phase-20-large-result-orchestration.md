@@ -26,6 +26,10 @@ scope because it changes how the CLI and API split work.
    (`crates/genomehubs-api/src/main.rs`). A version change after startup is not
    detected, so cached misses keyed to the old build persist until the refresh.
    See the "PhyloPic version check" item below.
+5. **Unbounded tree output.** A full taxonomy tree (about 2 000 000 species) has
+   far more tips than a plot can show. Paging fixes transfer time, not
+   readability. The tree needs to collapse clades into summarised nodes so the
+   default output is usable.
 
 ## Existing pieces to reuse
 
@@ -47,6 +51,9 @@ scope because it changes how the CLI and API split work.
 - **Cache key includes build.** Any client-side PhyloPic cache must store the
   build it was fetched under and drop entries when the API reports a different
   build.
+- **Collapsing is computed server-side from aggregations.** Collapsed clades
+  come from ES aggregations at the collapse rank, not from fetching every leaf.
+  The CLI renders what it receives and does not re-collapse.
 
 ## Workstreams
 
@@ -126,13 +133,87 @@ scope because it changes how the CLI and API split work.
 - Test: upright and rotated images both carry the theme fill. Only the markup
   source changes, so a `url`-only record still renders unchanged.
 
+- Depends on the fetch changes in 20.3 and 20.4. Do this with them, not before.
+- Test: upright and rotated images both carry the theme fill. Only the markup
+  source changes, so a `url`-only record still renders unchanged.
+
+### 20.9 Automatic collapsing of large results
+
+Goal: a full-taxonomy tree with value bands returns a usable tree with no
+options. Collapsing is server-side and driven by ES aggregations. Scope covers
+tree and scatter now. Map is deferred to a later phase.
+
+**Collapse model**
+
+- Two inputs. `rank` or `depth` gives the minimum resolution. `leafTarget` is a
+  cap: expand the largest clades first until the leaf count reaches the target.
+- Default on. A tree or scatter request with no collapse options gets the
+  default target below.
+- Polytomies are collapsed per node, not per tree. A target clade (`taxonId`
+  or a named taxon) stays expanded while its siblings collapse. Any remaining
+  budget goes to the top-k children by species count.
+
+**Default leaf target**
+
+- Tree: `leafTarget = round(height_px / 8)`. Polar: `leafTarget = round((canvas_width - tracks_width) × π / 8)`,
+  using arc length in place of height.
+- An explicit `leafTarget` overrides the default. Clamp to a minimum of 1 and a
+  maximum of `treeThreshold`. `treeThreshold` is the URL parameter that the
+  GOAT UI already sends (see `tests/fixtures/parity/v2/tree/tree_01.url`). In
+  Rust the field is `tree_threshold` (snake case), matching `scatter_threshold`.
+  It is not yet parsed in `crates/`, which uses the hard-coded
+  `MAX_TREE_NODES`. Parsing it is part of this workstream.
+
+**Collapsed node contents**
+
+Each collapsed node is a leaf in the response with:
+
+- `collapsed: true`, `rank`, and `taxonId` of the collapse root.
+- `directDescendantCount`: number of direct children collapsed into this node.
+- `speciesCount`: number of species under it.
+- `minDistanceToTip` and `maxDistanceToTip`, for wedge width and depth.
+- One aggregate per requested display (counts, bands, stacked, heatmap). Each
+  is computed from the same field and band definitions as the expanded
+  leaves, so a collapsed node renders with the same legend.
+- Member taxon IDs: not returned, only the count is. A separate query lists
+  members when needed.
+
+**Display**
+
+- Tree: a collapsed tip is drawn as a wedge whose angular or vertical width is
+  scaled by `speciesCount`, or by `directDescendantCount` where that is the
+  intent. Expanded tips keep their current width.
+- Scatter, taxon index: an additional key, applied only when the point count
+  exceeds `scatter_threshold`. It switches the overflow from binning to
+  collapsing. Collapsed clades draw one marker at the summary value, sized by
+  `speciesCount`. The binning path is kept. Other indexes ignore the key and
+  always bin.
+
+**Tests**
+
+- Unit (Rust core): the expansion loop reaches the leaf target without
+  exceeding it, expands targets first, and conserves `speciesCount` between
+  expanded leaves and collapsed nodes.
+- Unit: a polytomy with 5 000 children and one named target keeps the target
+  expanded and collapses the rest.
+- Integration: a full-tree request with default options returns no more leaves
+  than the default target, and every band count sums to the total.
+- Polar default uses arc length, not height.
+
+**Interaction with 20.5 (paging)**
+
+- Collapsing reduces the output a tree needs. Paging still applies to
+  uncollapsed requests and to scatter raw points above the threshold.
+- Paging unit (ES hits) is unchanged.
+
 ## Suggested order
 
 1. 20.1 (measure)
 2. 20.2 (version check, independent, can ship first)
 3. 20.3 and 20.4 (PhyloPic batch and CLI cache)
-4. 20.5 (paged tree and scatter)
-5. 20.6 and 20.7 (wiring and verification)
+4. 20.9 (collapsing; uses the server aggregation path, so it is the main output change)
+5. 20.5 (paged tree and scatter, for uncollapsed and raw requests)
+6. 20.6 and 20.7 (wiring and verification)
 
 ## Decisions
 
@@ -143,3 +224,17 @@ scope because it changes how the CLI and API split work.
 - **Page size.** Configurable for both tree and scatter.
 - **Build reporting.** Every PhyloPic-bearing response includes the build tag,
   so the CLI can detect changes without an extra call.
+- **Collapsing computed server-side.** Aggregations at the collapse rank, not
+  leaf fetch-and-collapse (see 20.9).
+- **Collapse on by default.** A full-tree request with bands returns a usable
+  tree with no options.
+- **Budget and rank both apply.** Rank or depth is the floor, leaf target is the
+  cap.
+- **Default leaf target.** Height in px / 8 for trees; arc length / 8 for polar.
+  Capped at `treeThreshold`.
+- **Collapsed IDs.** Counts only. Member lists are a separate query.
+- **Scatter.** An additional key, applied when points exceed `scatter_threshold`.
+  Collapses on the taxon index. Other indexes always bin.
+- **Leaf cap.** `treeThreshold`, not a server constant.
+- **Map.** Deferred. Not in this phase.
+

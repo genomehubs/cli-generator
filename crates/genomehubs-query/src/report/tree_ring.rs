@@ -24,7 +24,9 @@ use super::tree_layout::{
 };
 use super::tree_polar::{validate_angles, CENTRE_HOLE_PX};
 use super::tree_rect::{layout_nodes_from_tree_nodes, tip_label, topology, PADDING_PX};
-use super::tree_track::{add_tracks, legacy_value_axis, track_widths, TrackInputs, TreeTrack};
+use super::tree_track::{
+    add_tracks, draws_axis, legacy_value_axis, track_widths, TrackInputs, TreeTrack,
+};
 
 /// Label font size in pixels when no `font_size` is set; shared by every sector.
 const DEFAULT_RING_FONT_PX: f64 = 10.0;
@@ -183,7 +185,11 @@ pub(super) fn ring_track_arc_px(
     track_index: usize,
 ) -> Result<f64, String> {
     let half = plot.0.min(plot.1) / 2.0;
-    let value_drawn = legacy_value_axis(value_axis, tracks).is_some();
+    let value_drawn = draws_axis(
+        tracks,
+        options,
+        legacy_value_axis(value_axis, tracks).is_some(),
+    );
     let bands = tree_bands(0.0, half, options, value_drawn, &track_widths(tracks, half));
     check_band_budget(&bands, half - PADDING_PX)?;
     let outer = ring_outer_radius(plot.0, plot.1, bands.clone());

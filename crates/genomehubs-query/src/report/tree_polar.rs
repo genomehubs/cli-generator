@@ -24,7 +24,9 @@ use super::tree_rect::{
     leader_path, leaf_ids, leaf_points, spread_positions, tip_font_for_row, tip_label, topology,
     tree_vega_spec, LayoutNode, SpecSizes, TipLabels, Topology, LABEL_OFFSET_PX, PADDING_PX,
 };
-use super::tree_track::{add_tracks, legacy_value_axis, track_widths, TrackInputs, TreeTrack};
+use super::tree_track::{
+    add_tracks, draws_axis, legacy_value_axis, track_widths, TrackInputs, TreeTrack,
+};
 
 /// Radius of the empty centre in circular and ring layouts, in pixels.
 pub(super) const CENTRE_HOLE_PX: f64 = 12.0;
@@ -124,7 +126,7 @@ fn polar_tree_vega(
     let nodes = layout_nodes_from_tree_nodes(tree_nodes);
     let leaves = leaf_ids(&nodes);
     let legacy_axis = legacy_value_axis(value_axis, tracks);
-    let value_drawn = legacy_axis.is_some();
+    let value_drawn = draws_axis(tracks, &options, legacy_axis.is_some());
     let cap_px = label_cap_px(
         options.tip_label_width,
         plot.0.min(plot.1) / 2.0,
@@ -336,7 +338,11 @@ pub(super) fn polar_track_arc_px(
     let leaves = leaf_ids(&nodes);
     let half = plot.0.min(plot.1) / 2.0;
     let cap_px = label_cap_px(options.tip_label_width, half, POLAR_AUTO_LABEL_SHARE);
-    let value_drawn = legacy_value_axis(value_axis, tracks).is_some();
+    let value_drawn = draws_axis(
+        tracks,
+        options,
+        legacy_value_axis(value_axis, tracks).is_some(),
+    );
     let (metrics, _) = size_polar_layout(
         tree_nodes,
         &leaves,
