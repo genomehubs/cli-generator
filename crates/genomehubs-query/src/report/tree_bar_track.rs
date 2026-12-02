@@ -4,8 +4,8 @@
 //! that field's own bounds, in the track's position within the band order. A category track
 //! draws each tip's colour for its `field` as one cell. Both take `colour`: `"category"` (the
 //! default), `"palette"` for the track's palette colour, or a `#rrggbb` colour for every tip. A
-//! value track's `display` is `"bar"` (the default), `"arc"`, or `"ramp"`; arcs fall back to
-//! bars where the band is linear.
+//! value track's `display` is `"bar"` (the default), `"arc"`, `"ramp"`, or `"dot"`; arcs fall back
+//! to bars where the band is linear, and dots are centred in the band with no error whiskers.
 
 use serde_json::{json, Map, Value};
 
@@ -54,7 +54,7 @@ pub(super) enum TickSpec {
 pub struct ValueTrack {
     /// Field whose tip values the marks show.
     pub(super) field: String,
-    /// Mark drawn for each tip: `Bar`, `Arc`, or `Ramp`.
+    /// Mark drawn for each tip: `Bar`, `Arc`, `Ramp`, or `Dot`.
     pub(super) display: ValueDisplay,
     /// Band width in pixels; `None` takes the default share of the layout extent.
     pub(super) width_px: Option<f64>,
@@ -118,7 +118,9 @@ pub(super) fn parse_value_track(
 ) -> Result<ValueTrack, String> {
     let display = ValueDisplay::parse(optional_str(config, "display")?)?;
     if display == ValueDisplay::Off {
-        return Err("value track display must be \"bar\", \"arc\", or \"ramp\"".to_string());
+        return Err(
+            "value track display must be \"bar\", \"arc\", \"ramp\", or \"dot\"".to_string(),
+        );
     }
     Ok(ValueTrack {
         field: track_field(config, "value track")?,

@@ -10,6 +10,7 @@ use serde_json::{json, Map, Value};
 
 use super::plot_spec::AxisMeta;
 use super::tree_category::{insert_layer, node_colour};
+use super::tree_dot::{band_centre, dot_mark, dot_row, max_radius_px, radius_px};
 use super::tree_layout::{
     Band, BandKind, ErrorBarWidth, TipBandOrder, TreeBands, TreeRenderOptions, ValueDisplay,
 };
@@ -48,6 +49,7 @@ const DATA_GRID: &str = "valueGrid";
 const DATA_SHADE: &str = "valueShade";
 const DATA_BARS: &str = "valueBars";
 const DATA_ARCS: &str = "valueArcs";
+const DATA_DOTS: &str = "valueDots";
 const DATA_TICKS: &str = "valueTicks";
 /// Vega scale name of the legacy value ramp; value tracks append their index.
 pub(super) const RAMP_SCALE: &str = "valueRamp";
@@ -55,7 +57,7 @@ pub(super) const RAMP_SCALE: &str = "valueRamp";
 /// Pixel width of the value band for `display` within a plot extent of `extent_px`.
 pub(super) fn value_band_px(display: ValueDisplay, extent_px: f64) -> f64 {
     let share = match display {
-        ValueDisplay::Bar | ValueDisplay::Arc => BAR_BAND_FRACTION,
+        ValueDisplay::Bar | ValueDisplay::Arc | ValueDisplay::Dot => BAR_BAND_FRACTION,
         ValueDisplay::Ramp => RAMP_BAND_FRACTION,
         ValueDisplay::Off => 0.0,
     };
@@ -91,9 +93,12 @@ fn extended_arc(start_angle: f64, sweep: f64, radius: f64, extend_px: f64) -> (f
     )
 }
 
-/// Whether `display` draws gridlines and tick labels; only bars and arcs do.
+/// Whether `display` draws gridlines and tick labels; bars, arcs, and dots do.
 pub(super) fn shows_gridlines(display: ValueDisplay) -> bool {
-    matches!(display, ValueDisplay::Bar | ValueDisplay::Arc)
+    matches!(
+        display,
+        ValueDisplay::Bar | ValueDisplay::Arc | ValueDisplay::Dot
+    )
 }
 
 /// How a value band draws its gridlines.
@@ -736,6 +741,8 @@ pub(super) struct ValueMarks {
     arcs: Vec<Value>,
     /// One row per bar, tile, or whisker with `path`, `colour`, and `width`.
     bars: Vec<Value>,
+    /// One row per dot with `x`, `y`, `size`, and `colour`, drawn above the bars.
+    dots: Vec<Value>,
     /// One row per tick label with `x`, `y`, `label`, `align`, `baseline`, and `angle`.
     ticks: Vec<Value>,
     /// Font size in pixels of the tick labels.
@@ -757,6 +764,7 @@ impl ValueMarks {
         let grid = format!("{DATA_GRID}{suffix}");
         let arcs = format!("{DATA_ARCS}{suffix}");
         let bars = format!("{DATA_BARS}{suffix}");
+        let dots = format!("{DATA_DOTS}{suffix}");
         let ticks = format!("{DATA_TICKS}{suffix}");
         insert_layer(spec, &grid, self.grid, grid_mark(&grid, self.grid_dash), 0);
         if !self.shade.is_empty() {
@@ -764,6 +772,9 @@ impl ValueMarks {
         }
         insert_layer(spec, &arcs, self.arcs, fill_mark(&arcs), usize::MAX);
         insert_layer(spec, &bars, self.bars, path_mark(&bars), usize::MAX);
+        if !self.dots.is_empty() {
+            insert_layer(spec, &dots, self.dots, dot_mark(&dots), usize::MAX);
+        }
         insert_layer(
             spec,
             &ticks,
@@ -836,6 +847,13 @@ pub(super) fn value_marks_styled(
             continue;
         }
         let colour = colour_of(taxon_id);
+        if options.value_display == ValueDisplay::Dot {
+            let radius = radius_px(fraction, max_radius_px(band));
+            marks
+                .dots
+                .push(dot_row(band_centre(band, *tip), radius, &colour));
+            continue;
+        }
         if options.value_display == ValueDisplay::Arc && band.is_radial() {
             marks.arcs.extend(arc_row(band, *tip, fraction, &colour));
         } else {
@@ -1094,7 +1112,7 @@ fn grid_mark(data_name: &str, dashed: bool) -> Value {
 }
 
 /// Filled path mark for each row's `path` in its `colour`, with no stroke.
-fn fill_mark(data_name: &str) -> Value {
+pub(super) fn fill_mark(data_name: &str) -> Value {
     json!({
         "type": "path",
         "from": {"data": data_name},

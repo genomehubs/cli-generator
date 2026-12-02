@@ -69,10 +69,14 @@ Status: implemented. The root branch is drawn on rect and circ (`ROOT_BRANCH_PX`
   - `max_total`: the reference is the largest value in the dataset.
   - `total`: the reference is the user-specified number.
 
+Status: implemented. A stacked track takes `display`: `bar` (default), `pie`, `donut`, or `dot`. Pie and donut use `total` or `max_total`, as bars do. Pie, donut, and dot share one radius scale in `tree_dot.rs`. No axis is drawn for these displays, or on radial bands.
+
 ### 7. Value display: dot
 
 - Add `dot` alongside `bar` and `ramp`.
 - Dot radius scales with the value.
+
+Status: implemented. `display: dot` works on value tracks, on stacked tracks (see item 6), and on binary tracks, which default to `cell`. Dot radius is `max_radius * sqrt(fraction)`, so dot area is proportional to the value. Value and stacked dots share this scale with pie and donut.
 
 ### 8. Category labels (largest item)
 
@@ -112,6 +116,14 @@ Status: implemented. The root branch is drawn on rect and circ (`ROOT_BRANCH_PX`
 - Use the same gridline settings as value tracks: `gridlines`, and the width from item 9a.
 
 Status: not started. Picked up after item 9.
+
+### 11. Partial binary track (deferred)
+
+- Add a track type, or extend `binary`, where one filter sets the outline and a second filter sets the fill.
+- Example: `has assembly` draws the bar, arc, or dot outline, and `assembly_level >= chromosome` controls the fill.
+- Separate item. Design first; not part of phase 19 scope.
+
+Status: not started. Design note only.
 
 ---
 

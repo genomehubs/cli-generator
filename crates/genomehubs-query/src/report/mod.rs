@@ -18,6 +18,7 @@ pub mod spec_builder;
 pub mod tree_bar_track;
 pub mod tree_bars;
 pub mod tree_category;
+pub mod tree_dot;
 pub mod tree_heatmap;
 pub mod tree_layout;
 pub mod tree_phylopic;

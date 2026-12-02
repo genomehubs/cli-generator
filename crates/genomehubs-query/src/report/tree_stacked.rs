@@ -4,13 +4,23 @@
 //! The denominator is the tip's own sum, a fixed `total`, or the largest tip sum when
 //! `max_total` is set. The track band sits beside the tips, as the binary track does, and
 //! its legend has one entry per field.
+//!
+//! With `display` `"bar"` (the default) that is the segment's length along the band. With
+//! `"pie"` or `"donut"` each tip is a wedge whose slices split the tip's own sum, and whose
+//! radius reflects that sum against the reference (the largest tip sum, or a fixed `total`).
+//! With `"dot"` each field is a ring whose radius reflects the cumulative sum up to that field.
+//! Pie, donut, and dot radii share one scale (see `tree_dot`).
 
 use serde_json::{json, Map, Value};
 
 use super::display::TickLabelPlacement;
 use super::plot_spec::AxisMeta;
-use super::tree_bars::{axis_marks, leaf_number, AxisStyle, ValueBand};
+use super::tree_bars::{axis_marks, fill_mark, leaf_number, AxisStyle, ValueBand};
 use super::tree_category::{append_to, insert_layer};
+use super::tree_dot::{
+    band_centre, dot_mark, dot_row, max_radius_px, radius_px, share_angle, wedge_path,
+    DONUT_HOLE_SHARE,
+};
 use super::tree_layout::{parse_bar_gap_px, TreeRenderOptions};
 use super::tree_track::{entry_field, parse_width_px};
 use super::tree_value_axis::format_number;
@@ -42,6 +52,20 @@ pub(super) enum StackedTotal {
     MaxTip,
 }
 
+/// How a stacked track draws each tip's segments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum StackedDisplay {
+    /// Segments end to end along the band, each spanning its share of the denominator.
+    #[default]
+    Bar,
+    /// A pie per tip. Slices split the tip's own sum; the radius reflects that sum against the reference.
+    Pie,
+    /// A pie with a hole in the middle, sized and split as `Pie`.
+    Donut,
+    /// Concentric rings per tip, one per field in stacking order, sized by the cumulative sum.
+    Dot,
+}
+
 /// A track that stacks one segment per field beside each tip.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StackedTrack {
@@ -51,6 +75,8 @@ pub struct StackedTrack {
     pub(super) width_px: f64,
     /// Denominator that a tip's segments are divided by.
     pub(super) total: StackedTotal,
+    /// How each tip's segments are drawn.
+    pub(super) display: StackedDisplay,
     /// Gap in pixels between this track's bands; `None` inherits the tree-level `bar_gap_px`.
     pub(super) bar_gap_px: Option<f64>,
 }
@@ -71,6 +97,7 @@ pub(super) fn parse_stacked_track(
         segments: parse_segments(config, palette)?,
         width_px: parse_width_px(config, "stacked track")?,
         total: parse_total(config)?,
+        display: parse_display(config)?,
         bar_gap_px: parse_bar_gap_px(config)?,
     })
 }
@@ -137,6 +164,28 @@ fn parse_total(config: &Value) -> Result<StackedTotal, String> {
     }
 }
 
+/// Read `display`: `"bar"` (the default), `"pie"`, `"donut"`, or `"dot"`.
+fn parse_display(config: &Value) -> Result<StackedDisplay, String> {
+    let name = match config.get("display") {
+        None | Some(Value::Null) => "bar",
+        Some(Value::String(name)) => name.as_str(),
+        Some(other) => {
+            return Err(format!(
+                "stacked track display must be a string, got {other}"
+            ))
+        }
+    };
+    match name {
+        "bar" => Ok(StackedDisplay::Bar),
+        "pie" => Ok(StackedDisplay::Pie),
+        "donut" => Ok(StackedDisplay::Donut),
+        "dot" => Ok(StackedDisplay::Dot),
+        other => Err(format!(
+            "stacked track display must be \"bar\", \"pie\", \"donut\", or \"dot\", got \"{other}\""
+        )),
+    }
+}
+
 /// Add the stacked segments for `tips` and their legend to `spec`.
 ///
 /// `tips` pairs each leaf's `taxon_id` with its position, and `band` gives the bar geometry.
@@ -155,7 +204,7 @@ pub(super) fn add_stacked(
     let rows: Vec<Value> = tips
         .iter()
         .flat_map(|(taxon_id, tip)| {
-            tip_rows(tree_nodes, taxon_id, *tip, band, track, largest_total)
+            stacked_rows(tree_nodes, taxon_id, *tip, band, track, largest_total)
         })
         .collect();
     let data_name = format!("{DATA_STACKED}{index}");
@@ -163,17 +212,17 @@ pub(super) fn add_stacked(
         spec,
         &data_name,
         rows,
-        band.region_mark(&data_name),
+        stacked_mark(&data_name, band, track.display),
         usize::MAX,
     );
     add_stacked_axis(spec, band, track, largest_total, options, index);
     add_stacked_legend(spec, track, index);
 }
 
-/// Gridlines and tick labels for a stacked track, drawn on a straight band only.
+/// Gridlines and tick labels for a bar-display stacked track on a straight band.
 ///
-/// Radial bands draw no axis, since their tick labels would crowd the tracks beside them.
-/// Nothing is drawn when the denominator is not positive.
+/// Radial bands and the pie, donut, and dot displays draw no axis, since their tick labels would
+/// crowd the tracks beside them. Nothing is drawn when the denominator is not positive.
 fn add_stacked_axis(
     spec: &mut Value,
     band: ValueBand,
@@ -182,7 +231,7 @@ fn add_stacked_axis(
     options: &TreeRenderOptions,
     index: usize,
 ) {
-    if band.is_radial() {
+    if band.is_radial() || track.display != StackedDisplay::Bar {
         return;
     }
     let Some(axis) = stacked_axis(track.total, largest_total) else {
@@ -230,10 +279,8 @@ pub(super) fn stacked_axis(total: StackedTotal, largest_total: f64) -> Option<Ax
     })
 }
 
-/// Segment rows for one tip, each spanning its share of the denominator.
-///
-/// Returns no rows when the denominator is zero, so a tip with no values draws nothing.
-fn tip_rows(
+/// Marks for one tip, shaped by the track's display.
+fn stacked_rows(
     tree_nodes: &Map<String, Value>,
     taxon_id: &str,
     tip: (f64, f64),
@@ -243,19 +290,73 @@ fn tip_rows(
 ) -> Vec<Value> {
     let values = tip_values(tree_nodes, taxon_id, track);
     let tip_total: f64 = values.iter().sum();
-    let denominator = match track.total {
+    let reference = radius_reference(track.total, largest_total);
+    match track.display {
+        StackedDisplay::Bar => bar_rows(
+            &track.segments,
+            &values,
+            tip,
+            band,
+            bar_denominator(track.total, tip_total, largest_total),
+        ),
+        StackedDisplay::Pie => wedge_rows(&track.segments, &values, tip, band, reference, 0.0),
+        StackedDisplay::Donut => wedge_rows(
+            &track.segments,
+            &values,
+            tip,
+            band,
+            reference,
+            DONUT_HOLE_SHARE,
+        ),
+        StackedDisplay::Dot => ring_rows(&track.segments, &values, tip, band, reference),
+    }
+}
+
+/// Mark that draws the rows of `data_name` for `display`: a path for bars, a fill for pies and donuts, and circles for dots.
+fn stacked_mark(data_name: &str, band: ValueBand, display: StackedDisplay) -> Value {
+    match display {
+        StackedDisplay::Bar => band.region_mark(data_name),
+        StackedDisplay::Pie | StackedDisplay::Donut => fill_mark(data_name),
+        StackedDisplay::Dot => dot_mark(data_name),
+    }
+}
+
+/// Reference that pie, donut, and dot radii are measured against.
+///
+/// A fixed `total` is the reference. Otherwise the largest tip sum is, so the largest tip has the full radius.
+fn radius_reference(total: StackedTotal, largest_total: f64) -> f64 {
+    match total {
+        StackedTotal::PerTip | StackedTotal::MaxTip => largest_total,
+        StackedTotal::Fixed(fixed) => fixed,
+    }
+}
+
+/// Denominator that a bar-display tip's segments are divided by.
+fn bar_denominator(total: StackedTotal, tip_total: f64, largest_total: f64) -> f64 {
+    match total {
         StackedTotal::PerTip => tip_total,
-        StackedTotal::Fixed(total) => total,
+        StackedTotal::Fixed(fixed) => fixed,
         StackedTotal::MaxTip => largest_total,
-    };
+    }
+}
+
+/// Bar segment rows for one tip, each spanning its share of `denominator`.
+///
+/// Returns no rows when the denominator is not positive, so a tip with no values draws nothing.
+fn bar_rows(
+    segments: &[StackedSegment],
+    values: &[f64],
+    tip: (f64, f64),
+    band: ValueBand,
+    denominator: f64,
+) -> Vec<Value> {
     if denominator <= 0.0 {
         return Vec::new();
     }
     let mut cumulative = 0.0;
-    track
-        .segments
+    segments
         .iter()
-        .zip(values)
+        .zip(values.iter().copied())
         .filter_map(|(segment, value)| {
             let from = share(cumulative, denominator);
             cumulative += value;
@@ -269,6 +370,72 @@ fn tip_rows(
             })
         })
         .collect()
+}
+
+/// Pie or donut slice rows for one tip.
+///
+/// The slices split the tip's own sum. The radius reflects that sum against `reference`, and
+/// `hole_share` sets the inner radius as a share of the outer one (zero for a pie).
+fn wedge_rows(
+    segments: &[StackedSegment],
+    values: &[f64],
+    tip: (f64, f64),
+    band: ValueBand,
+    reference: f64,
+    hole_share: f64,
+) -> Vec<Value> {
+    let tip_total: f64 = values.iter().sum();
+    if tip_total <= 0.0 || reference <= 0.0 {
+        return Vec::new();
+    }
+    let outer = radius_px(tip_total / reference, max_radius_px(band));
+    let inner = outer * hole_share;
+    let centre = band_centre(band, tip);
+    let mut cumulative = 0.0;
+    segments
+        .iter()
+        .zip(values.iter().copied())
+        .filter(|(_, value)| *value > 0.0)
+        .map(|(segment, value)| {
+            let from = cumulative / tip_total;
+            cumulative += value;
+            let to = cumulative / tip_total;
+            json!({
+                "path": wedge_path(centre, inner, outer, share_angle(from), share_angle(to)),
+                "colour": segment.colour,
+            })
+        })
+        .collect()
+}
+
+/// Dot rows for one tip: one ring per field in stacking order, sized by the cumulative sum.
+///
+/// Rows run outermost first, so the inner rings draw over the outer ones.
+fn ring_rows(
+    segments: &[StackedSegment],
+    values: &[f64],
+    tip: (f64, f64),
+    band: ValueBand,
+    reference: f64,
+) -> Vec<Value> {
+    if reference <= 0.0 {
+        return Vec::new();
+    }
+    let centre = band_centre(band, tip);
+    let max_radius = max_radius_px(band);
+    let mut cumulative = 0.0;
+    let mut rings: Vec<Value> = segments
+        .iter()
+        .zip(values.iter().copied())
+        .filter(|(_, value)| *value > 0.0)
+        .map(|(segment, value)| {
+            cumulative += value;
+            let radius = radius_px(cumulative / reference, max_radius);
+            dot_row(centre, radius, &segment.colour)
+        })
+        .collect();
+    rings.reverse();
+    rings
 }
 
 /// `part` as a fraction of `denominator`, capped at 1.0 so the stack stays in the band.
@@ -368,6 +535,7 @@ mod tests {
             ],
             width_px: 12.0,
             total,
+            display: StackedDisplay::Bar,
             bar_gap_px: None,
         }
     }
@@ -674,5 +842,165 @@ mod tests {
         assert!(!layer_names(&spec)
             .iter()
             .any(|name| name.starts_with("valueGrid") || name.starts_with("valueTicks")));
+    }
+
+    fn with_display(display: StackedDisplay, total: StackedTotal) -> StackedTrack {
+        StackedTrack {
+            display,
+            ..two_field_track(total)
+        }
+    }
+
+    fn two_field_tree(x: f64, y: f64) -> Value {
+        json!({"a": {"fields": {"x": {"display_value": x}, "y": {"display_value": y}}}})
+    }
+
+    #[test]
+    fn parse_reads_display_and_defaults_to_bar() {
+        assert_eq!(
+            parse(json!({"fields": ["x"]})).unwrap().display,
+            StackedDisplay::Bar
+        );
+        assert_eq!(
+            parse(json!({"fields": ["x"], "display": "pie"}))
+                .unwrap()
+                .display,
+            StackedDisplay::Pie
+        );
+        assert_eq!(
+            parse(json!({"fields": ["x"], "display": "donut"}))
+                .unwrap()
+                .display,
+            StackedDisplay::Donut
+        );
+        assert_eq!(
+            parse(json!({"fields": ["x"], "display": "dot"}))
+                .unwrap()
+                .display,
+            StackedDisplay::Dot
+        );
+    }
+
+    #[test]
+    fn parse_rejects_unknown_or_non_string_display() {
+        assert!(parse(json!({"fields": ["x"], "display": "wedge"})).is_err());
+        assert!(parse(json!({"fields": ["x"], "display": 3})).is_err());
+    }
+
+    #[test]
+    fn pie_slices_split_the_tip_sum_and_the_radius_reflects_it() {
+        let spec = add(
+            &with_display(StackedDisplay::Pie, StackedTotal::PerTip),
+            &two_field_tree(1.0, 3.0),
+            &[("a", (100.0, 10.0))],
+        );
+
+        let rows = rows(&spec);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0]["path"]
+            .as_str()
+            .unwrap()
+            .starts_with("M106.00,7.00A3.00,3.00 0 0 1 "));
+        assert!(rows[1]["path"]
+            .as_str()
+            .unwrap()
+            .starts_with("M109.00,10.00"));
+        assert!(rows[1]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("L106.00,10.00Z"));
+        assert_eq!(rows[1]["colour"], "#222222");
+        assert_eq!(spec["marks"][0]["type"], "path");
+    }
+
+    #[test]
+    fn pie_radius_is_set_by_the_fixed_total_with_area_scaling() {
+        let spec = add(
+            &with_display(StackedDisplay::Pie, StackedTotal::Fixed(16.0)),
+            &two_field_tree(1.0, 3.0),
+            &[("a", (100.0, 10.0))],
+        );
+
+        let path = rows(&spec)[0]["path"].as_str().unwrap().to_string();
+        assert!(path.contains("A1.50,1.50 0 0 1 "));
+    }
+
+    #[test]
+    fn donut_has_an_inner_arc_at_half_the_outer_radius() {
+        let spec = add(
+            &with_display(StackedDisplay::Donut, StackedTotal::PerTip),
+            &two_field_tree(1.0, 3.0),
+            &[("a", (100.0, 10.0))],
+        );
+
+        let path = rows(&spec)[0]["path"].as_str().unwrap().to_string();
+        assert!(path.contains("A1.50,1.50 0 0 0 "));
+    }
+
+    #[test]
+    fn dot_rings_grow_with_the_cumulative_sum_and_draw_outermost_first() {
+        let spec = add(
+            &with_display(StackedDisplay::Dot, StackedTotal::PerTip),
+            &two_field_tree(1.0, 3.0),
+            &[("a", (100.0, 10.0))],
+        );
+
+        let rows = rows(&spec);
+        assert_eq!(spec["marks"][0]["type"], "symbol");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["size"], 36.0);
+        assert_eq!(rows[0]["colour"], "#222222");
+        assert_eq!(rows[1]["size"], 9.0);
+        assert_eq!(rows[1]["colour"], "#111111");
+    }
+
+    #[test]
+    fn dot_radius_uses_the_fixed_total() {
+        let spec = add(
+            &with_display(StackedDisplay::Dot, StackedTotal::Fixed(16.0)),
+            &two_field_tree(1.0, 3.0),
+            &[("a", (100.0, 10.0))],
+        );
+
+        let rows = rows(&spec);
+        assert_eq!(rows[0]["size"], 9.0);
+        assert_eq!(rows[1]["size"], 2.25);
+    }
+
+    #[test]
+    fn pie_and_dot_tips_with_no_values_draw_nothing() {
+        let tree = two_field_tree(0.0, 0.0);
+        let pie = add(
+            &with_display(StackedDisplay::Pie, StackedTotal::PerTip),
+            &tree,
+            &[("a", (100.0, 10.0))],
+        );
+        let dot = add(
+            &with_display(StackedDisplay::Dot, StackedTotal::PerTip),
+            &tree,
+            &[("a", (100.0, 10.0))],
+        );
+
+        assert!(rows(&pie).is_empty());
+        assert!(rows(&dot).is_empty());
+    }
+
+    #[test]
+    fn pie_dot_and_donut_add_no_axis_but_keep_the_legend() {
+        for display in [
+            StackedDisplay::Pie,
+            StackedDisplay::Donut,
+            StackedDisplay::Dot,
+        ] {
+            let spec = add(
+                &with_display(display, StackedTotal::PerTip),
+                &two_field_tree(1.0, 3.0),
+                &[("a", (100.0, 10.0))],
+            );
+            let names = layer_names(&spec);
+
+            assert!(!names.iter().any(|name| name.starts_with("valueGrid")));
+            assert_eq!(spec["legends"][0]["fill"], "stackedTrackScale0");
+        }
     }
 }

@@ -107,6 +107,8 @@ pub enum ValueDisplay {
     Arc,
     /// A tile per tip coloured along a sequential ramp by value.
     Ramp,
+    /// A dot per tip centred in its band, with a radius that scales with the value.
+    Dot,
     /// No value marks.
     Off,
 }
@@ -118,6 +120,7 @@ impl ValueDisplay {
             None | Some("bar") => Ok(Self::Bar),
             Some("arc") => Ok(Self::Arc),
             Some("ramp") => Ok(Self::Ramp),
+            Some("dot") => Ok(Self::Dot),
             Some("none") => Ok(Self::Off),
             Some(other) => Err(format!("unknown value_display: {other}")),
         }

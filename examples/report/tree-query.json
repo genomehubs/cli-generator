@@ -72,7 +72,7 @@
         {
           "kind": "binary",
           "field": "assembly_level",
-          "display": "arc",
+          "display": "cell",
           "colours": ["#000000", "#cccccc"],
           "width_px": 24
         },

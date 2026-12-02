@@ -3,11 +3,13 @@
 //! Each track is an object whose `kind` is `"binary"`, `"stacked"`, `"heatmap"`, `"value"`,
 //! `"category"`, or `"phylopic"`. Tracks draw in list order, outward from the tips, and sit before
 //! the value band, so they follow `band_order`. A binary track draws one two-colour cell per tip:
-//! "present" when the tip has a `display_value` for its field, "absent" otherwise. A stacked track
-//! draws one multi-segment bar per tip (see `tree_stacked`). A heatmap track draws one coloured cell
-//! per tip and field (see `tree_heatmap`). A value track draws the report's y axis per tip (see
-//! `tree_bar_track`), and a category track draws each tip's category colour as one cell. A phylopic
-//! track draws a silhouette on each node of a rank (see `tree_phylopic`).
+//! "present" when the tip has a `display_value` for its field, "absent" otherwise. With `display`
+//! `"dot"` it draws one two-colour dot per tip instead (see `tree_dot`). A stacked track draws
+//! one multi-segment bar per tip, or a pie, donut, or dot per tip (see `tree_stacked`). A heatmap
+//! track draws one coloured cell per tip and field (see `tree_heatmap`). A value track draws the
+//! report's y axis per tip (see `tree_bar_track`), and a category track draws each tip's category
+//! colour as one cell. A phylopic track draws a silhouette on each node of a rank (see
+//! `tree_phylopic`).
 
 use std::collections::BTreeMap;
 
@@ -20,10 +22,11 @@ use super::tree_bar_track::{
 };
 use super::tree_bars::{shows_gridlines, ValueBand};
 use super::tree_category::{append_to, insert_layer};
+use super::tree_dot::{band_centre, dot_mark, dot_row, max_radius_px};
 use super::tree_heatmap::{add_heatmap, parse_heatmap_track, HeatmapTrack};
 use super::tree_layout::{parse_bar_gap_px, TreeRenderOptions};
 use super::tree_phylopic::{add_phylopics, parse_phylopic_track, PhylopicTrack};
-use super::tree_stacked::{add_stacked, parse_stacked_track, StackedTrack};
+use super::tree_stacked::{add_stacked, parse_stacked_track, StackedDisplay, StackedTrack};
 use super::tree_theme::TreeTheme;
 
 /// Band width in pixels, when none is configured.
@@ -35,6 +38,16 @@ const TRACK_SCALE: &str = "binaryTrackScale";
 /// Legend labels for the two states of a binary track.
 const PRESENT_LABEL: &str = "present";
 const ABSENT_LABEL: &str = "absent";
+
+/// How a binary track draws each tip's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum BinaryDisplay {
+    /// A full-width cell per tip across the band.
+    #[default]
+    Cell,
+    /// A dot per tip, centred in the band, at the band's full radius.
+    Dot,
+}
 
 /// One tip track configured for a tree, of either kind.
 #[derive(Debug, Clone, PartialEq)]
@@ -66,6 +79,8 @@ pub struct BinaryTrack {
     pub(super) absent_colour: String,
     /// Gap in pixels between this track's bands; `None` inherits the tree-level `bar_gap_px`.
     pub(super) bar_gap_px: Option<f64>,
+    /// How each tip's state is drawn.
+    pub(super) display: BinaryDisplay,
 }
 
 /// Read the `tracks` tree option: a list of track objects, listed from the tips outward.
@@ -220,7 +235,20 @@ pub(super) fn parse_binary_track(config: &Value, theme: &TreeTheme) -> Result<Bi
         present_colour,
         absent_colour,
         bar_gap_px: parse_bar_gap_px(config)?,
+        display: parse_binary_display(config)?,
     })
+}
+
+/// Read a binary track's `display`: `"cell"` (the default) or `"dot"`.
+fn parse_binary_display(config: &Value) -> Result<BinaryDisplay, String> {
+    match config.get("display") {
+        None | Some(Value::Null) => Ok(BinaryDisplay::Cell),
+        Some(Value::String(name)) if name == "cell" => Ok(BinaryDisplay::Cell),
+        Some(Value::String(name)) if name == "dot" => Ok(BinaryDisplay::Dot),
+        Some(other) => Err(format!(
+            "binary track display must be \"cell\" or \"dot\", got {other}"
+        )),
+    }
 }
 
 /// Read `colours` as a list of exactly two colour strings, defaulting to the theme's present and absent colours.
@@ -309,7 +337,7 @@ pub(super) fn draws_axis(
 /// Whether `track` draws an axis with gridlines on a straight band.
 fn track_draws_axis(track: &TreeTrack) -> bool {
     match track {
-        TreeTrack::Stacked(_) => true,
+        TreeTrack::Stacked(stacked) => stacked.display == StackedDisplay::Bar,
         TreeTrack::Value(value) => {
             value.axis.is_some()
                 && shows_gridlines(value.display)
@@ -414,10 +442,10 @@ fn track_bar_gap(track: &TreeTrack, options: &TreeRenderOptions) -> Option<f64> 
     own.or(options.bar_gap_px)
 }
 
-/// Add the binary track cells for `tips` and their two-entry legend to `spec`.
+/// Add the binary track marks for `tips` and their two-entry legend to `spec`.
 ///
-/// Each tip gets one cell across the full band, coloured by its state. `index` keeps the
-/// Vega names unique when a tree has several tracks.
+/// Each tip gets one cell across the full band, or one dot, coloured by its state. `index` keeps
+/// the Vega names unique when a tree has several tracks.
 fn add_binary(
     spec: &mut Value,
     tree_nodes: &Map<String, Value>,
@@ -429,22 +457,43 @@ fn add_binary(
     let data_name = format!("{DATA_TRACK}{index}");
     let rows: Vec<Value> = tips
         .iter()
-        .map(|(taxon_id, tip)| {
-            json!({
-                "path": band.region_path(*tip, 0.0, band.band_px),
-                "colour": track_colour(tree_nodes, taxon_id, track),
-                "width": band.thickness_px,
-            })
-        })
+        .map(|(taxon_id, tip)| binary_row(tree_nodes, taxon_id, *tip, band, track))
         .collect();
     insert_layer(
         spec,
         &data_name,
         rows,
-        band.region_mark(&data_name),
+        binary_mark(&data_name, band, track.display),
         usize::MAX,
     );
     add_track_legend(spec, track, index);
+}
+
+/// Data row for one tip: a full-width cell, or a dot at the band's full radius, in its state colour.
+fn binary_row(
+    tree_nodes: &Map<String, Value>,
+    taxon_id: &str,
+    tip: (f64, f64),
+    band: ValueBand,
+    track: &BinaryTrack,
+) -> Value {
+    let colour = track_colour(tree_nodes, taxon_id, track);
+    match track.display {
+        BinaryDisplay::Cell => json!({
+            "path": band.region_path(tip, 0.0, band.band_px),
+            "colour": colour,
+            "width": band.thickness_px,
+        }),
+        BinaryDisplay::Dot => dot_row(band_centre(band, tip), max_radius_px(band), colour),
+    }
+}
+
+/// Mark that draws the rows of `data_name` for `display`: paths for cells and circles for dots.
+fn binary_mark(data_name: &str, band: ValueBand, display: BinaryDisplay) -> Value {
+    match display {
+        BinaryDisplay::Cell => band.region_mark(data_name),
+        BinaryDisplay::Dot => dot_mark(data_name),
+    }
 }
 
 /// Fill colour of `taxon_id`: the present colour when it has a value for the track field.
@@ -506,6 +555,7 @@ mod tests {
             present_colour: "#111111".to_string(),
             absent_colour: "#eeeeee".to_string(),
             bar_gap_px: None,
+            display: BinaryDisplay::Cell,
         }
     }
 
@@ -710,6 +760,79 @@ mod tests {
         assert_eq!(track_colour(map, "a", &track), "#111111");
         assert_eq!(track_colour(map, "b", &track), "#eeeeee");
         assert_eq!(track_colour(map, "missing", &track), "#eeeeee");
+    }
+
+    #[test]
+    fn parse_binary_display_defaults_to_cell_and_accepts_dot() {
+        let cell = parse(json!({"tracks": [{"kind": "binary", "field": "a"}]})).unwrap();
+        let dot =
+            parse(json!({"tracks": [{"kind": "binary", "field": "a", "display": "dot"}]})).unwrap();
+
+        assert!(
+            matches!(&cell[0], TreeTrack::Binary(track) if track.display == BinaryDisplay::Cell)
+        );
+        assert!(matches!(&dot[0], TreeTrack::Binary(track) if track.display == BinaryDisplay::Dot));
+    }
+
+    #[test]
+    fn parse_binary_display_rejects_unknown_or_non_string_values() {
+        assert!(
+            parse(json!({"tracks": [{"kind": "binary", "field": "a", "display": "bar"}]})).is_err()
+        );
+        assert!(
+            parse(json!({"tracks": [{"kind": "binary", "field": "a", "display": 1}]})).is_err()
+        );
+    }
+
+    #[test]
+    fn binary_dots_sit_at_full_radius_in_their_state_colour() {
+        let tree_nodes = json!({
+            "a": {"fields": {"assembly_span": {"display_value": 1.0}}},
+            "b": {"fields": {}}
+        });
+        let map = tree_nodes.as_object().unwrap();
+        let dot = BinaryTrack {
+            display: BinaryDisplay::Dot,
+            ..track()
+        };
+
+        let present = binary_row(map, "a", (100.0, 10.0), band(), &dot);
+        let absent = binary_row(map, "b", (100.0, 30.0), band(), &dot);
+
+        assert_eq!(present["x"], 106.0);
+        assert_eq!(present["y"], 10.0);
+        assert_eq!(present["size"], 36.0);
+        assert_eq!(present["colour"], "#111111");
+        assert_eq!(absent["colour"], "#eeeeee");
+    }
+
+    #[test]
+    fn binary_dot_track_adds_a_symbol_mark_and_the_legend() {
+        let tree_nodes = json!({"a": {"fields": {"assembly_span": {"display_value": 1.0}}}});
+        let map = tree_nodes.as_object().unwrap();
+        let mut spec = empty_spec();
+        let tips = [("a", (100.0, 10.0))];
+        let inputs = TrackInputs {
+            tree_nodes: map,
+            tips: &tips,
+            options: &TreeRenderOptions::default(),
+        };
+        let dot = BinaryTrack {
+            display: BinaryDisplay::Dot,
+            ..track()
+        };
+
+        add_tracks(
+            &mut spec,
+            &inputs,
+            &[TreeTrack::Binary(dot)],
+            &[(0.0, 12.0)],
+            |_, _, _| band(),
+        );
+
+        assert_eq!(spec["marks"][0]["type"], "symbol");
+        assert_eq!(spec["data"][0]["values"][0]["size"], 36.0);
+        assert_eq!(spec["legends"][0]["fill"], "binaryTrackScale0");
     }
 
     #[test]

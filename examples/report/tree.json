@@ -2,13 +2,13 @@
   "report": "tree",
   "axes": [
     {
-      "position": "y",
+      "position": "z",
       "field": "genome_size",
       "min": "100000000",
       "max": "3600000000",
       "scale": "linear"
     },
-    { "position": "cat", "field": "assembly_level" }
+    { "position": "x", "field": "assembly_level" }
   ],
   "collapse_monotypic": true,
   "count_rank": "species"

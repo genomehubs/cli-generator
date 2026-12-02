@@ -23,6 +23,8 @@
   // Run clippy (not just cargo check) on save for richer diagnostics.
   "rust-analyzer.check.command": "clippy",
   "rust-analyzer.check.extraArgs": ["--", "-D", "warnings"],
+  // Keeps rust-analyzer builds out of target/, which terminal cargo uses.
+  "rust-analyzer.cargo.targetDir": "target/rust-analyzer",
 
   // ── Python ────────────────────────────────────────────────────────────────
   "[python]": {
