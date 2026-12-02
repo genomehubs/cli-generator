@@ -150,6 +150,7 @@ pub fn report_yaml_from_url_params(url: &str) -> Result<(String, String, String)
         ("hexResolution", "hex_resolution"),
         ("countThreshold", "scatter_threshold"),
         ("mapThreshold", "map_threshold"),
+        ("treeThreshold", "tree_threshold"),
     ] {
         if let Some(val) = params.get(key).and_then(|v| v.first()) {
             if let Ok(n) = val.parse::<i64>() {
@@ -4310,6 +4311,16 @@ mod tests {
             serde_yaml::from_str(&ry).unwrap();
         assert_eq!(r["scatter_threshold"], serde_json::Value::Number(50.into()));
         assert_eq!(r["collapse_monotypic"], serde_json::Value::Bool(true));
+    }
+
+    #[test]
+    fn report_yaml_from_url_tree_threshold() {
+        let url =
+            "https://goat.genomehubs.org/api/v2/report?report=tree&result=taxon&treeThreshold=200";
+        let (_qy, _py, ry) = report_yaml_from_url_params(url).unwrap();
+        let r: std::collections::BTreeMap<String, serde_json::Value> =
+            serde_yaml::from_str(&ry).unwrap();
+        assert_eq!(r["tree_threshold"], serde_json::Value::Number(200.into()));
     }
 
     #[test]

@@ -652,6 +652,11 @@ fn validate_report_impl(report_yaml: &str, field_meta_json: &str) -> Result<Vec<
             errors.push("scatter_threshold must be greater than 0".to_string());
         }
     }
+    if let Some(tree_t) = doc.get("tree_threshold").and_then(|v| v.as_u64()) {
+        if tree_t == 0 {
+            errors.push("tree_threshold must be greater than 0".to_string());
+        }
+    }
 
     Ok(errors)
 }

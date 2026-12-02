@@ -157,8 +157,23 @@ tree and scatter now. Map is deferred to a later phase.
   so the target can open without exceeding the budget.
 - Ties are broken by taxon ID. Hidden children of a clade are merged into one
   group tip (`parent_id`, `direct_descendant_count`, `species_count`).
-- `MAX_TREE_NODES` stays as a server-side hard limit. `tree_threshold` is the
-  user-settable target and is always at or below the hard limit.
+- `tree_threshold` is parsed from the `treeThreshold` URL parameter and
+  validated to be greater than 0 (`crates/genomehubs-query/src/report/mod.rs`,
+  `crates/genomehubs-query/src/validation.rs`). In Rust the field is
+  `tree_threshold` (snake case), matching `scatter_threshold`. It is clamped to
+  `MAX_TREE_NODES` when applied.
+- Collapse is on by default. When `tree_threshold` is unset the server uses a
+  fixed fallback of 400 leaves (`DEFAULT_TREE_LEAF_TARGET`). The height-based
+  default (`round(height_px / 8)`) is deferred until the request carries a height.
+  `tree_threshold` is clamped to `MAX_TREE_NODES` when applied. Renderers do not
+  yet draw collapsed tips, so collapse is limited to trees under the
+  100 000-hit `MAX_TREE_NODES` check until the server-side per-branch
+  aggregations land.
+- Value axes are computed on the full tree before collapsing, so collapsing does
+  not change their range. Depths are computed before collapsing for the same reason.
+- Collapsed output: drawn taxon tips gain `collapsed`, `directDescendantCount` and
+  `speciesCount`. Hidden children are returned in `collapsedGroups` as
+  `{parentId, directDescendantCount, speciesCount}`.
 - `collapse_monotypic` is a display convenience. It is not replaced by collapsing
   and may run before or after it.
 - Hit totals come from `track_total_hits: true`. Without it, ES caps the total at
@@ -172,8 +187,6 @@ tree and scatter now. Map is deferred to a later phase.
   maximum of `treeThreshold`. `treeThreshold` is the URL parameter that the
   GOAT UI already sends (see `tests/fixtures/parity/v2/tree/tree_01.url`). In
   Rust the field is `tree_threshold` (snake case), matching `scatter_threshold`.
-  It is not yet parsed in `crates/`, which uses the hard-coded
-  `MAX_TREE_NODES`. Parsing it is part of this workstream.
 
 **Collapsed node contents**
 

@@ -11,6 +11,7 @@ use genomehubs_query::report::axis::{
 };
 use genomehubs_query::report::cat_alias::{group_aliases, group_for, CatGroup};
 use genomehubs_query::report::cat_select::select_categories;
+use genomehubs_query::report::tree_collapse::{plan_collapse, CollapseNode, CollapsedTip};
 use genomehubs_query::report::BoundsResult;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -1114,17 +1115,22 @@ pub async fn run_tree_report(
     );
     insert_descendant_count_fields(&mut tree_nodes);
 
-    // --- Step 8: Compute tree depths from LCA ---
+    // --- Step 8: Compute tree depths from LCA (full tree, before any collapse) ---
     let (max_depth, min_depth) = compute_tree_depths(&tree_nodes, &lca_id);
 
     // --- Step 9: Build response ---
     // Value axes: one per value-track field plus the y field; taxon indexes only.
+    // Axes are computed on the full tree so collapsing does not change their range.
     let value_axes = if is_taxon_index(index) {
         value_track_axes(tracks, y_field.as_deref(), &tree_field_specs, &tree_nodes)?
     } else {
         std::collections::BTreeMap::new()
     };
     let value_axis = y_field.as_deref().and_then(|field| value_axes.get(field));
+
+    // --- Step 9b: Collapse to the requested leaf target (only when tree_threshold is set) ---
+    let leaf_target = tree_leaf_target(report_config, MAX_TREE_NODES);
+    let collapsed_groups = collapse_tree_nodes(&mut tree_nodes, &lca_id, leaf_target)?;
     let lca = json!({
         "taxon_id": lca_id,
         "scientific_name": lca_name,
@@ -1144,6 +1150,7 @@ pub async fn run_tree_report(
         "lca": lca,
         "treeNodes": tree_nodes_json
     });
+    report_data["collapsedGroups"] = Value::Array(collapsed_groups);
 
     // Include catBounds in the response when a cat axis was resolved.
     // `labels` are colour keys (taxon IDs for ranks); `names` maps each key to its display name.
@@ -2387,6 +2394,94 @@ fn apply_tree_status(
 }
 
 /// Copy each node's descendant counts and count band totals into its `fields` so value tracks can draw them.
+/// Leaf target used when `tree_threshold` is not set.
+const DEFAULT_TREE_LEAF_TARGET: usize = 400;
+
+/// Leaf target for collapsing: `tree_threshold` when set, otherwise the default, capped at the hard node limit.
+fn tree_leaf_target(report_config: &serde_yaml::Value, max_nodes: usize) -> usize {
+    let requested = report_config
+        .get("tree_threshold")
+        .and_then(serde_yaml::Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(DEFAULT_TREE_LEAF_TARGET);
+    requested.min(max_nodes)
+}
+
+/// Keep only the tips and expanded clades chosen by `plan_collapse`, and return the group tips.
+///
+/// Drawn taxon tips gain `collapsed`, `directDescendantCount` and `speciesCount`. Children
+/// that are not drawn are removed from each node's `children` map.
+fn collapse_tree_nodes(
+    tree_nodes: &mut std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
+    lca_id: &str,
+    leaf_target: usize,
+) -> Result<Vec<Value>, String> {
+    let collapse_nodes: std::collections::HashMap<String, CollapseNode> = tree_nodes
+        .iter()
+        .map(|(id, node)| (id.clone(), collapse_node_from_json(node, tree_nodes)))
+        .collect();
+    let plan = plan_collapse(&collapse_nodes, lca_id, &[], leaf_target)?;
+
+    let mut retained: std::collections::HashSet<String> = plan.expanded.iter().cloned().collect();
+    let mut groups = Vec::new();
+    for tip in &plan.tips {
+        match tip {
+            CollapsedTip::Taxon {
+                taxon_id,
+                collapsed,
+                direct_descendant_count,
+                species_count,
+            } => {
+                retained.insert(taxon_id.clone());
+                if let Some(node) = tree_nodes.get_mut(taxon_id) {
+                    node.insert("collapsed".to_string(), json!(collapsed));
+                    node.insert(
+                        "directDescendantCount".to_string(),
+                        json!(direct_descendant_count),
+                    );
+                    node.insert("speciesCount".to_string(), json!(species_count));
+                }
+            }
+            CollapsedTip::Group {
+                parent_id,
+                direct_descendant_count,
+                species_count,
+            } => groups.push(json!({
+                "parentId": parent_id,
+                "directDescendantCount": direct_descendant_count,
+                "speciesCount": species_count,
+            })),
+        }
+    }
+
+    tree_nodes.retain(|id, _| retained.contains(id));
+    for node in tree_nodes.values_mut() {
+        if let Some(Value::Object(children)) = node.get_mut("children") {
+            children.retain(|child_id, _| retained.contains(child_id));
+        }
+    }
+    Ok(groups)
+}
+
+/// Build a planner node from a tree node's `count` and the children that are present in the tree.
+fn collapse_node_from_json(
+    node: &serde_json::Map<String, Value>,
+    tree_nodes: &std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
+) -> CollapseNode {
+    let children = match node.get("children") {
+        Some(Value::Object(children)) => children
+            .keys()
+            .filter(|child_id| tree_nodes.contains_key(*child_id))
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
+    CollapseNode {
+        species_count: node.get("count").and_then(Value::as_u64).unwrap_or(0),
+        children,
+    }
+}
+
 fn insert_descendant_count_fields(
     tree_nodes: &mut std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
 ) {
@@ -5046,5 +5141,51 @@ mod tests {
         let tree_nodes = std::collections::BTreeMap::from([("a".to_string(), leaf(10.0))]);
         let axes = value_track_axes(Some(&tracks), None, &[], &tree_nodes).expect("builds axes");
         assert!(axes.is_empty());
+    }
+
+    fn tree_node_json(count: u64, children: &[&str]) -> serde_json::Map<String, Value> {
+        let children: serde_json::Map<String, Value> = children
+            .iter()
+            .map(|child| (child.to_string(), json!({})))
+            .collect();
+        json!({ "count": count, "children": children })
+            .as_object()
+            .cloned()
+            .expect("object")
+    }
+
+    #[test]
+    fn tree_leaf_target_is_capped_at_hard_limit() {
+        let config: serde_yaml::Value = serde_yaml::from_str("tree_threshold: 5000").unwrap();
+        assert_eq!(tree_leaf_target(&config, 100), 100);
+        assert_eq!(tree_leaf_target(&config, 10_000), 5000);
+        let unset: serde_yaml::Value = serde_yaml::from_str("report: tree").unwrap();
+        assert_eq!(tree_leaf_target(&unset, 10_000), DEFAULT_TREE_LEAF_TARGET);
+    }
+
+    #[test]
+    fn collapse_tree_nodes_keeps_drawn_tips_and_reports_groups() {
+        let mut tree_nodes = std::collections::BTreeMap::from([
+            ("R".to_string(), tree_node_json(100, &["A", "B", "C"])),
+            ("A".to_string(), tree_node_json(60, &[])),
+            ("B".to_string(), tree_node_json(30, &[])),
+            ("C".to_string(), tree_node_json(10, &[])),
+        ]);
+        let groups = collapse_tree_nodes(&mut tree_nodes, "R", 2).unwrap();
+
+        assert_eq!(tree_nodes.keys().collect::<Vec<_>>(), vec!["A", "R"]);
+        assert_eq!(
+            tree_nodes["R"]["children"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            vec!["A"]
+        );
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["parentId"], "R");
+        assert_eq!(groups[0]["directDescendantCount"], 2);
+        assert_eq!(groups[0]["speciesCount"], 40);
+        assert_eq!(tree_nodes["A"]["speciesCount"], 60);
     }
 }
