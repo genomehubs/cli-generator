@@ -1636,6 +1636,7 @@ async fn find_tree_lca(
 ) -> Result<(String, String, String, Option<String>, u64, u64), String> {
     let es_body = json!({
         "size": 1,
+        "track_total_hits": true,
         "query": base_query,
         "_source": ["taxon_id", "scientific_name", "taxon_rank", "lineage"],
         "aggs": {

@@ -145,13 +145,24 @@ tree and scatter now. Map is deferred to a later phase.
 
 **Collapse model**
 
-- Two inputs. `rank` or `depth` gives the minimum resolution. `leafTarget` is a
-  cap: expand the largest clades first until the leaf count reaches the target.
+- Two inputs. `rank` or `depth` gives the minimum resolution. `tree_threshold`
+  is a cap: expand the largest clades first until the leaf count reaches the target.
 - Default on. A tree or scatter request with no collapse options gets the
   default target below.
-- Polytomies are collapsed per node, not per tree. A target clade (`taxonId`
-  or a named taxon) stays expanded while its siblings collapse. Any remaining
-  budget goes to the top-k children by species count.
+- Polytomies are collapsed per node, not per tree. Collapse depth can differ
+  across branches, so low-count groups stay resolved while broad polytomies
+  collapse.
+- Target clades (`taxonId` or a named taxon) are budgeted like any other clade.
+  An ancestor of a target keeps spare slots for the target's direct children,
+  so the target can open without exceeding the budget.
+- Ties are broken by taxon ID. Hidden children of a clade are merged into one
+  group tip (`parent_id`, `direct_descendant_count`, `species_count`).
+- `MAX_TREE_NODES` stays as a server-side hard limit. `tree_threshold` is the
+  user-settable target and is always at or below the hard limit.
+- `collapse_monotypic` is a display convenience. It is not replaced by collapsing
+  and may run before or after it.
+- Hit totals come from `track_total_hits: true`. Without it, ES caps the total at
+  10 000 and the tree size check is wrong.
 
 **Default leaf target**
 
@@ -208,12 +219,15 @@ Each collapsed node is a leaf in the response with:
 
 ## Suggested order
 
-1. 20.1 (measure)
-2. 20.2 (version check, independent, can ship first)
-3. 20.3 and 20.4 (PhyloPic batch and CLI cache)
-4. 20.9 (collapsing; uses the server aggregation path, so it is the main output change)
-5. 20.5 (paged tree and scatter, for uncollapsed and raw requests)
-6. 20.6 and 20.7 (wiring and verification)
+Tree work comes first. PhyloPic work follows once the tree path is stable.
+
+1. 20.9 (collapsing in Rust core, including `tree_threshold` parsing)
+2. 20.5 (tree and scatter fetch path, using the 20.9 aggregations)
+3. Tree display of collapsed wedges (part of 20.9)
+4. 20.7 (verification of the tree path)
+5. 20.1 (stress test): skipped for this phase. Data assumptions are checked against the live API instead.
+6. PhyloPic: 20.2, 20.3, 20.4, 20.8, then 20.6 (wiring for the PhyloPic functions)
+
 
 ## Decisions
 
@@ -230,6 +244,10 @@ Each collapsed node is a leaf in the response with:
   tree with no options.
 - **Budget and rank both apply.** Rank or depth is the floor, leaf target is the
   cap.
+- **Target clades respect the budget.** A target's children are not always
+  drawn. Ancestors reserve room so a target can still open (decided in 20.9).
+- **Per-branch depth.** Collapse depth varies across the tree rather than being
+  fixed globally (decided in 20.9).
 - **Default leaf target.** Height in px / 8 for trees; arc length / 8 for polar.
   Capped at `treeThreshold`.
 - **Collapsed IDs.** Counts only. Member lists are a separate query.
