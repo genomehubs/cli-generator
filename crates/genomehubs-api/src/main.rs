@@ -33,7 +33,12 @@ pub struct AppState {
     pub cache: Option<std::sync::Arc<tokio::sync::RwLock<es_metadata::MetadataCache>>>,
     pub client: reqwest::Client,
     pub phylopic_cache: Arc<tokio::sync::RwLock<phylopic_client::PhylopicCache>>,
+    /// Largest tree result planned from one lean lineage scan; larger results use the batched planner.
+    pub tree_lean_max_hits: u64,
 }
+
+/// Default for `tree_lean_max_hits` when the ES integration config does not set it.
+const DEFAULT_TREE_LEAN_MAX_HITS: u64 = 20_000;
 
 #[derive(OpenApi)]
 #[openapi(
@@ -261,6 +266,8 @@ async fn main() {
         default_version: Option<String>,
         hub_name: Option<String>,
         index_separator: Option<String>,
+        /// Optional largest tree result planned from one lean lineage scan.
+        tree_lean_max_hits: Option<u64>,
         /// Optional path to a swagger customisation YAML file.
         swagger_examples: Option<String>,
     }
@@ -291,6 +298,7 @@ async fn main() {
     let mut hub_name = "goat".to_string();
     let mut index_separator = "--".to_string();
     let mut swagger_examples_path: Option<String> = None;
+    let mut tree_lean_max_hits = DEFAULT_TREE_LEAN_MAX_HITS;
 
     match fs::read_to_string(&cfg_path) {
         Ok(raw) => match toml::from_str::<EsConfig>(&raw) {
@@ -310,6 +318,9 @@ async fn main() {
                 }
                 if let Some(sep) = cfg.index_separator {
                     index_separator = sep;
+                }
+                if let Some(lean_max) = cfg.tree_lean_max_hits {
+                    tree_lean_max_hits = lean_max;
                 }
                 swagger_examples_path = cfg.swagger_examples;
             }
@@ -357,6 +368,7 @@ async fn main() {
         ))),
         client: client.clone(),
         phylopic_cache: phylopic_cache.clone(),
+        tree_lean_max_hits,
     });
 
     // Log effective configuration for debugging
@@ -576,6 +588,7 @@ mod tests {
             phylopic_cache: Arc::new(tokio::sync::RwLock::new(
                 phylopic_client::PhylopicCache::default(),
             )),
+            tree_lean_max_hits: DEFAULT_TREE_LEAN_MAX_HITS,
         });
 
         // status

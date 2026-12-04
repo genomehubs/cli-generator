@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
@@ -26,6 +27,12 @@ const FALLBACK_RESULT_INDEX: &str = "taxon";
 
 /// Base used only to percent-encode query parameters into a query string.
 const ENCODING_BASE: &str = "http://localhost/";
+
+/// Environment variable overriding the API request timeout, in whole seconds.
+const API_TIMEOUT_ENV: &str = "GENOMEHUBS_API_TIMEOUT_SECS";
+
+/// Request timeout used when [`API_TIMEOUT_ENV`] is unset; large tree reports can run for minutes.
+const DEFAULT_API_TIMEOUT_SECS: u64 = 300;
 
 /// Parameters of a v2 `--query` expression, translated to v3 by the canonical URL converter.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -126,10 +133,27 @@ fn api_failure_message(body: &Value) -> Option<String> {
     Some(message.to_string())
 }
 
+/// Build a blocking client whose requests time out after [`API_TIMEOUT_ENV`] seconds.
+fn api_client() -> Result<reqwest::blocking::Client> {
+    let timeout = match std::env::var(API_TIMEOUT_ENV) {
+        Ok(raw) => {
+            let secs = raw.trim().parse::<u64>().with_context(|| {
+                format!("{API_TIMEOUT_ENV} must be a whole number of seconds, got {raw:?}")
+            })?;
+            Duration::from_secs(secs)
+        }
+        Err(_) => Duration::from_secs(DEFAULT_API_TIMEOUT_SECS),
+    };
+    reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .build()
+        .context("building API HTTP client")
+}
+
 /// Send a GET to `{api_base}/v3/{endpoint}` with the given query parameters.
 fn get_json(api_base: &str, endpoint: &str, params: &[(&str, String)]) -> Result<Value> {
     let url = v3_url(api_base, endpoint);
-    let request = reqwest::blocking::Client::new().get(&url).query(params);
+    let request = api_client()?.get(&url).query(params);
     send_json("GET", &url, request)
 }
 
@@ -145,7 +169,7 @@ fn post_v3(api_base: &str, endpoint: &str, documents: &SplitQueryDocument) -> Re
 /// Send a POST with a JSON body to `{api_base}/v3/{endpoint}`.
 fn post_json(api_base: &str, endpoint: &str, body: &Value) -> Result<Value> {
     let url = v3_url(api_base, endpoint);
-    let request = reqwest::blocking::Client::new().post(&url).json(body);
+    let request = api_client()?.post(&url).json(body);
     send_json("POST", &url, request)
 }
 

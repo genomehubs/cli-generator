@@ -834,6 +834,11 @@ pub(super) fn value_marks_styled(
     }
     let mut marks = axis_layers(axis, band, options, axis_style);
     for (taxon_id, tip) in tips {
+        if options.value_display != ValueDisplay::Ramp && is_collapsed(tree_nodes, taxon_id) {
+            let range = collapsed_fractions(tree_nodes, taxon_id, axis);
+            collapsed_range_marks(range, band, *tip, &colour_of(taxon_id), options, &mut marks);
+            continue;
+        }
         let Some(fraction) = leaf_number(tree_nodes, taxon_id, &axis.field, "display_value")
             .and_then(|value| value_fraction(value, axis))
         else {
@@ -876,6 +881,85 @@ pub(super) fn value_marks_styled(
         }
     }
     marks
+}
+
+/// Opacity of a collapsed tip's range bar, about 35%.
+const COLLAPSED_RANGE_ALPHA: u8 = 0x59;
+
+/// Whether the node for `taxon_id` stands for a collapsed clade.
+fn is_collapsed(tree_nodes: &Map<String, Value>, taxon_id: &str) -> bool {
+    tree_nodes
+        .get(taxon_id)
+        .and_then(|node| node.get("collapsed"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Fractions of full scale for a collapsed tip: the `(min, max)` range and the `display_value` midpoint.
+fn collapsed_fractions(
+    tree_nodes: &Map<String, Value>,
+    taxon_id: &str,
+    axis: &AxisMeta,
+) -> CollapsedFractions {
+    let fraction_of = |key: &str| {
+        leaf_number(tree_nodes, taxon_id, &axis.field, key)
+            .and_then(|value| value_fraction(value, axis))
+    };
+    CollapsedFractions {
+        range: fraction_of("min").zip(fraction_of("max")),
+        midpoint: fraction_of("display_value"),
+    }
+}
+
+/// Marks for a collapsed tip: a translucent range bar from its `min` to its `max`, with a dot at the midpoint.
+///
+/// A collapsed tip has no single value, so the range replaces the solid bar and the whisker.
+fn collapsed_range_marks(
+    fractions: CollapsedFractions,
+    band: ValueBand,
+    tip: (f64, f64),
+    colour: &str,
+    options: &TreeRenderOptions,
+    marks: &mut ValueMarks,
+) {
+    if let Some((low, high)) = fractions.range {
+        marks.bars.push(range_row(
+            band,
+            tip,
+            low,
+            high,
+            &with_alpha(colour, COLLAPSED_RANGE_ALPHA),
+        ));
+    }
+    if let Some(midpoint) = fractions.midpoint {
+        let centre = band.point_at(tip, midpoint * band.length_px());
+        let radius = (band.thickness_px / 2.0).min(max_radius_px(band, options.dot_overlap()));
+        marks.dots.push(dot_row(centre, radius, colour));
+    }
+}
+
+/// Collapsed-tip fractions of full scale, see [`collapsed_fractions`].
+struct CollapsedFractions {
+    range: Option<(f64, f64)>,
+    midpoint: Option<f64>,
+}
+
+/// Bar row covering the span from `low` to `high` fractions of full scale.
+fn range_row(band: ValueBand, tip: (f64, f64), low: f64, high: f64, colour: &str) -> Value {
+    json!({
+        "path": band.span_path(tip, low, high),
+        "colour": colour,
+        "width": band.thickness_px,
+    })
+}
+
+/// `colour` as `#rrggbb` with `alpha` appended. Any explicit alpha in `colour` is replaced.
+/// Non-hex colour names are returned unchanged.
+fn with_alpha(colour: &str, alpha: u8) -> String {
+    match colour.strip_prefix('#') {
+        Some(hex) if matches!(hex.len(), 6 | 8) => format!("#{}{alpha:02x}", &hex[..6]),
+        _ => colour.to_string(),
+    }
 }
 
 /// Numeric `key` (for example `display_value`, `min`, or `max`) of `field` on `taxon_id`.
@@ -2022,6 +2106,50 @@ mod tests {
         );
         assert!(marks.grid.is_empty());
         assert!(marks.ticks.is_empty());
+    }
+
+    #[test]
+    fn collapsed_tip_draws_translucent_range_and_midpoint_dot() {
+        let nodes = tree(json!({"a": {
+            "collapsed": true,
+            "fields": {"genome_size": {"min": 10.0, "max": 90.0, "display_value": 50.0}}
+        }}));
+        let marks = value_marks(
+            &nodes,
+            &[("a", (100.0, 10.0))],
+            &axis("linear", [0.0, 100.0]),
+            linear_band(),
+            &options(ValueDisplay::Bar, true),
+            |_| "#336699".to_string(),
+        );
+        assert_eq!(marks.bars.len(), 1);
+        assert_eq!(marks.bars[0]["colour"], "#33669959");
+        assert_eq!(marks.dots.len(), 1);
+    }
+
+    #[test]
+    fn uncollapsed_tip_keeps_solid_bar_and_no_range() {
+        let nodes = tree(json!({"a": {
+            "fields": {"genome_size": {"min": 10.0, "max": 90.0, "display_value": 50.0}}
+        }}));
+        let marks = value_marks(
+            &nodes,
+            &[("a", (100.0, 10.0))],
+            &axis("linear", [0.0, 100.0]),
+            linear_band(),
+            &options(ValueDisplay::Bar, true),
+            |_| "#336699".to_string(),
+        );
+        assert_eq!(marks.bars.len(), 1);
+        assert_eq!(marks.bars[0]["colour"], "#336699");
+        assert!(marks.dots.is_empty());
+    }
+
+    #[test]
+    fn with_alpha_appends_only_to_six_digit_hex() {
+        assert_eq!(with_alpha("#336699", 0x59), "#33669959");
+        assert_eq!(with_alpha("red", 0x59), "red");
+        assert_eq!(with_alpha("#336699cc", 0x59), "#33669959");
     }
 
     #[test]

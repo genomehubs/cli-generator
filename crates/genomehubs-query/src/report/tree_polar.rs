@@ -5,7 +5,7 @@
 //! equal share of the arc, and an internal
 //! node sits at the mid-angle of its first and last child. Coordinates are pixels.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 
 use serde_json::{json, Map, Value};
@@ -20,12 +20,16 @@ use super::tree_layout::{
     TreeBands, TreeLayoutNode, TreeRenderOptions, LABEL_BAND_PAD_PX, POLAR_AUTO_LABEL_SHARE,
 };
 use super::tree_rect::{
-    fit_tip_labels, insert_internal_labels, internal_label_text, layout_nodes_from_tree_nodes,
-    leader_path, leaf_ids, leaf_points, spread_positions, tip_font_for_row, tip_label, topology,
+    collapsed_leaf_ids, fit_tip_labels, insert_internal_labels, internal_label_text,
+    layout_nodes_from_tree_nodes, leader_path, leaf_ids, leaf_parent_points, leaf_points,
+    leaf_tip_states, leaf_weight_vec, spread_positions, tip_font_for_row, tip_label, topology,
     tree_vega_spec, LayoutNode, SpecSizes, TipLabels, Topology, LABEL_OFFSET_PX, PADDING_PX,
 };
 use super::tree_track::{
     add_tracks, draws_axis, legacy_value_axis, track_widths, TrackInputs, TreeTrack,
+};
+use super::tree_wedge::{
+    insert_wedges, leaf_positions, polar_wedge_path, resolve_leaf_weights, wedge_half_heights,
 };
 
 /// Radius of the empty centre in circular and ring layouts, in pixels.
@@ -139,9 +143,21 @@ fn polar_tree_vega(
         sweep,
         &options,
         value_drawn,
+        legacy_axis.is_some(),
         &track_widths(tracks, plot.0.min(plot.1) / 2.0),
         cap_px,
     )?;
+    let outer = outer_radius(plot.0, plot.1, metrics.bands.clone());
+    let total_rad = sweep.total_angle.to_radians();
+    let tip_states = leaf_tip_states(tree_nodes, &leaves);
+    let weights = resolve_leaf_weights(
+        &tip_states,
+        options.wedge_scale,
+        options.wedge_max_multiple,
+        outer * total_rad,
+        metrics.font_px,
+    );
+    let collapsed_ids = collapsed_leaf_ids(&tip_states);
     let polar_nodes = layout_polar(
         &nodes,
         plot.0,
@@ -149,9 +165,9 @@ fn polar_tree_vega(
         sweep,
         options.alignment,
         metrics.bands.clone(),
+        &weights,
     )?;
     let centre = (plot.0 / 2.0, plot.1 / 2.0);
-    let outer = outer_radius(plot.0, plot.1, metrics.bands.clone());
     let label_radius = outer + metrics.bands.offset_px(BandKind::Label) + LABEL_OFFSET_PX;
     let links = link_rows(
         &polar_nodes,
@@ -179,6 +195,16 @@ fn polar_tree_vega(
         );
         insert_internal_labels(&mut spec, rows, internal_px);
     }
+    let wedges = polar_wedge_rows(
+        &polar_nodes,
+        centre,
+        &weights,
+        &collapsed_ids,
+        total_rad,
+        &leaf_parent_points(&polar_nodes, tree_nodes),
+        &options.theme.wedge,
+    );
+    insert_wedges(&mut spec, wedges);
     category_marks(
         tree_nodes,
         &polar_nodes,
@@ -276,6 +302,7 @@ fn size_polar_layout(
     sweep: PolarSweep,
     options: &TreeRenderOptions,
     value_drawn: bool,
+    legacy_value_band: bool,
     track_px: &[f64],
     cap_px: f64,
 ) -> Result<(PolarMetrics, TipLabels), String> {
@@ -285,7 +312,7 @@ fn size_polar_layout(
         sweep,
         leaves.len(),
         options,
-        value_drawn,
+        (value_drawn, legacy_value_band),
         track_px,
         label_px,
     );
@@ -301,7 +328,7 @@ fn size_polar_layout(
             sweep,
             leaves.len(),
             options,
-            value_drawn,
+            (value_drawn, legacy_value_band),
             track_px,
             label_px,
         );
@@ -338,11 +365,8 @@ pub(super) fn polar_track_arc_px(
     let leaves = leaf_ids(&nodes);
     let half = plot.0.min(plot.1) / 2.0;
     let cap_px = label_cap_px(options.tip_label_width, half, POLAR_AUTO_LABEL_SHARE);
-    let value_drawn = draws_axis(
-        tracks,
-        options,
-        legacy_value_axis(value_axis, tracks).is_some(),
-    );
+    let legacy = legacy_value_axis(value_axis, tracks);
+    let value_drawn = draws_axis(tracks, options, legacy.is_some());
     let (metrics, _) = size_polar_layout(
         tree_nodes,
         &leaves,
@@ -350,6 +374,7 @@ pub(super) fn polar_track_arc_px(
         sweep,
         options,
         value_drawn,
+        legacy.is_some(),
         &track_widths(tracks, half),
         cap_px,
     )?;
@@ -372,12 +397,17 @@ fn polar_metrics(
     sweep: PolarSweep,
     leaf_count: usize,
     options: &TreeRenderOptions,
-    value_drawn: bool,
+    (value_drawn, legacy_value_band): (bool, bool),
     track_px: &[f64],
     label_px: f64,
 ) -> PolarMetrics {
     let half = plot.0.min(plot.1) / 2.0;
     let bands = tree_bands(label_px, half, options, value_drawn, track_px);
+    let bands = if legacy_value_band {
+        bands
+    } else {
+        bands.without_value_band()
+    };
     let outer = outer_radius(plot.0, plot.1, bands.clone());
     let arc_px = outer * sweep.total_angle.to_radians() / leaf_count.max(1) as f64;
     let font_px = options.tip_font_px(|| tip_font_for_row(arc_px));
@@ -386,6 +416,41 @@ fn polar_metrics(
         arc_px,
         font_px,
     }
+}
+
+/// Tapered wedges for the collapsed leaves of a polar layout, each apexing at its parent's radius.
+///
+/// Each wedge spans the leaf's share of the total angle `total_rad`, so the wedges tile the ring.
+fn polar_wedge_rows(
+    polar_nodes: &[LayoutNode],
+    centre: (f64, f64),
+    weights: &HashMap<String, f64>,
+    collapsed_ids: &HashSet<String>,
+    total_rad: f64,
+    parent_points: &HashMap<String, (f64, f64)>,
+    colour: &str,
+) -> Vec<Value> {
+    if collapsed_ids.is_empty() {
+        return Vec::new();
+    }
+    let leaves: Vec<&LayoutNode> = polar_nodes.iter().filter(|node| node.is_leaf).collect();
+    let leaf_weights: Vec<f64> = leaves
+        .iter()
+        .map(|node| weights.get(&node.taxon_id).copied().unwrap_or(1.0))
+        .collect();
+    let halves = wedge_half_heights(&leaf_weights, total_rad);
+    leaves
+        .iter()
+        .zip(halves)
+        .filter(|(node, _)| collapsed_ids.contains(&node.taxon_id))
+        .filter_map(|(node, half)| {
+            let &(parent_x, parent_y) = parent_points.get(&node.taxon_id)?;
+            let apex_radius = (parent_x - centre.0).hypot(parent_y - centre.1);
+            let (dx, dy) = (node.x - centre.0, node.y - centre.1);
+            let path = polar_wedge_path(centre, apex_radius, dx.hypot(dy), dy.atan2(dx), half);
+            Some(json!({ "d": path, "colour": colour }))
+        })
+        .collect()
 }
 
 /// Tip label anchors and dotted leaders for the leaves of a polar layout.
@@ -408,18 +473,19 @@ fn polar_tip_marks(
             let text = labels.text.get(&node.taxon_id)?;
             let angle = (node.y - centre.1).atan2(node.x - centre.0);
             let (rotation, align) = label_orientation(angle, options.label_orientation);
+            let tip = (node.x, node.y);
             let (x, y) = if options.labels_in_column() {
                 let anchor = (
                     centre.0 + label_radius * angle.cos(),
                     centre.1 + label_radius * angle.sin(),
                 );
-                let leader = leader_path((node.x, node.y), anchor);
+                let leader = leader_path(tip, anchor);
                 leaders.push(json!({ "d": leader, "colour": options.theme.leader }));
                 anchor
             } else {
                 (
-                    node.x + LABEL_OFFSET_PX * angle.cos(),
-                    node.y + LABEL_OFFSET_PX * angle.sin(),
+                    tip.0 + LABEL_OFFSET_PX * angle.cos(),
+                    tip.1 + LABEL_OFFSET_PX * angle.sin(),
                 )
             };
             Some(json!({
@@ -536,6 +602,7 @@ fn layout_polar(
     sweep: PolarSweep,
     alignment: TipAlignment,
     bands: TreeBands,
+    leaf_weights: &HashMap<String, f64>,
 ) -> Result<Vec<LayoutNode>, String> {
     validate_angles(sweep.total_angle, sweep.start_angle)?;
     if nodes.is_empty() {
@@ -544,8 +611,15 @@ fn layout_polar(
     let topo = topology(nodes, alignment)?;
     let total = sweep.total_angle.to_radians();
     let start = sweep.start_angle.to_radians();
-    let angles = spread_positions(&topo.order, &topo.children, |row, leaf_count| {
-        start + total * (row as f64 + 0.5) / leaf_count as f64
+    let leaf_order: Vec<&str> = topo
+        .order
+        .iter()
+        .copied()
+        .filter(|id| topo.children[id].is_empty())
+        .collect();
+    let positions = leaf_positions(&leaf_weight_vec(&leaf_order, leaf_weights));
+    let angles = spread_positions(&topo.order, &topo.children, |row, _| {
+        start + total * positions.fractions[row]
     });
     let polar = Polar {
         centre: (width / 2.0, height / 2.0),
@@ -790,6 +864,7 @@ mod tests {
             sweep,
             TipAlignment::None,
             label_bands(),
+            &HashMap::new(),
         )
     }
 
@@ -813,6 +888,33 @@ mod tests {
     }
 
     #[test]
+    fn heavier_leaf_spaces_its_neighbours_proportionally() {
+        let weights = HashMap::from([("a".to_string(), 3.0)]);
+        let sweep = PolarSweep {
+            total_angle: 360.0,
+            start_angle: -90.0,
+            connector: Connector::Arc,
+            hole_px: 0.0,
+        };
+        let laid_out = layout_polar(
+            &four_leaves(),
+            WIDTH,
+            HEIGHT,
+            sweep,
+            TipAlignment::None,
+            label_bands(),
+            &weights,
+        )
+        .unwrap();
+        let full_turn = 2.0 * PI;
+        let to_a = angle_of(by_id(&laid_out, "a"));
+        let to_b = angle_of(by_id(&laid_out, "b"));
+        let to_c = angle_of(by_id(&laid_out, "c"));
+        assert!((to_b - to_a - full_turn * 2.0 / 6.0).abs() < 1e-9);
+        assert!((to_c - to_b - full_turn / 6.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn centre_hole_keeps_root_off_the_centre() {
         let sweep = PolarSweep {
             total_angle: 360.0,
@@ -827,6 +929,7 @@ mod tests {
             sweep,
             TipAlignment::None,
             label_bands(),
+            &HashMap::new(),
         )
         .unwrap();
         assert!((radius_of(by_id(&laid_out, "r")) - CENTRE_HOLE_PX).abs() < 1e-9);
@@ -964,6 +1067,7 @@ mod tests {
             sweep,
             TipAlignment::None,
             label_bands(),
+            &HashMap::new(),
         )
         .unwrap();
         let (cx, cy) = centre();
@@ -1000,6 +1104,7 @@ mod tests {
             sweep,
             TipAlignment::Tips,
             label_bands(),
+            &HashMap::new(),
         )
         .unwrap();
         let outer = outer_radius(WIDTH, HEIGHT, label_bands());
@@ -1095,6 +1200,7 @@ mod tests {
                 (WIDTH, HEIGHT),
                 sweep,
                 &TreeRenderOptions::default(),
+                true,
                 true,
                 &[],
                 cap_px,

@@ -3,7 +3,14 @@
 //! Each handler issues ES queries, applies bounds/aggregation/pipeline logic,
 //! and returns structured report data.
 
+use crate::report::tree_fetch::{
+    fetch_collapse_plan, fetch_lean_tree, leaf_rank_of, FetchedTree, PlanScope,
+};
 use chrono::Datelike;
+use std::collections::HashSet;
+
+/// Maximum number of tree nodes drawn in a single tree report (server-side hard limit).
+const MAX_TREE_NODES: usize = 100_000;
 use genomehubs_query::query::parse_attribute_conjunction;
 use genomehubs_query::query::{QueryParams, SearchQuery};
 use genomehubs_query::report::axis::{
@@ -11,7 +18,9 @@ use genomehubs_query::report::axis::{
 };
 use genomehubs_query::report::cat_alias::{group_aliases, group_for, CatGroup};
 use genomehubs_query::report::cat_select::select_categories;
-use genomehubs_query::report::tree_collapse::{plan_collapse, CollapseNode, CollapsedTip};
+use genomehubs_query::report::tree_collapse::{
+    plan_collapse, CollapseNode, CollapsePlan, CollapsedTip,
+};
 use genomehubs_query::report::BoundsResult;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -24,9 +33,15 @@ use crate::report::agg::{
     X_OTHER_BUCKET_KEY,
 };
 use crate::report::bounds::compute_bounds;
-use crate::report::field::{is_attribute, is_rank, resolve_field_storage, FieldStorage};
+use crate::report::field::{
+    get_attribute_enum, get_attribute_type, is_attribute, is_rank, resolve_field_storage,
+    FieldStorage,
+};
 use crate::report::filter_expr::{attribute_conjunction_to_es_query, CacheRef};
 use crate::report::pipeline::{Pipeline, ReportContext, ScaleStep};
+use crate::report::tree_collapsed::{
+    self, fetch_child_summaries, CategoryMode, CategorySummary, ChildField, ChildSummary,
+};
 use crate::AppState;
 use genomehubs_query::report::plot_spec::AxisMeta;
 use genomehubs_query::report::tree_track;
@@ -807,7 +822,6 @@ pub async fn run_tree_report(
 ) -> Result<(u64, u64, Value), String> {
     use std::collections::{BTreeMap, HashSet};
 
-    const MAX_TREE_NODES: usize = 100_000;
     const PAGE_SIZE: usize = 500;
 
     if report_config.get("rank").is_some() {
@@ -910,6 +924,10 @@ pub async fn run_tree_report(
         ranks
     };
 
+    let leaf_target = tree_leaf_target(report_config, MAX_TREE_NODES);
+    let category_mode = collapsed_category_mode(report_config)?;
+    let include_ancestral = show_ancestral_values(report_config);
+
     // --- Step 1: Find LCA ---
     let (lca_id, lca_name, lca_rank, lca_parent, total_hits, lca_took) =
         find_tree_lca(state, index, base_query).await?;
@@ -918,65 +936,104 @@ pub async fn run_tree_report(
         return Ok((0, lca_took, json!({ "lca": null, "treeNodes": {} })));
     }
 
-    if total_hits > MAX_TREE_NODES as u64 {
+    // Monotypic collapse and the status filter need every hit, so they keep the full-fetch path.
+    // Otherwise the tree is planned: from one lean lineage scan when the result is small, and
+    // from batched top-down fetches when it is large.
+    let can_plan = !collapse_monotypic && status_filter_str.is_none();
+    let use_lean = can_plan && total_hits <= state.tree_lean_max_hits;
+
+    if !can_plan && total_hits > MAX_TREE_NODES as u64 {
         return Err(format!(
             "Tree limited to {MAX_TREE_NODES} nodes; query returns {total_hits} taxa. \
              Add filters to reduce the result set."
         ));
     }
 
-    // --- Step 2: Paginate all results, build tree ---
+    // --- Step 2: Build the tree, from a planned fetch or from every hit ---
     let mut tree_nodes: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
     let mut direct_results: HashSet<String> = HashSet::new();
     let mut search_after: Option<Value> = None;
     let mut took_total = lca_took;
     let mut fetched = 0usize;
 
-    loop {
-        let mut es_body = json!({
-            "size": PAGE_SIZE,
-            "query": base_query,
-            "_source": ["taxon_id", "scientific_name", "taxon_rank", "parent", "lineage", "attributes"],
-            "sort": [{ "taxon_id": "asc" }]
-        });
-        if let Some(ref cursor) = search_after {
-            es_body["search_after"] = cursor.clone();
-        }
+    let planned: Option<CollapsePlan> = if can_plan {
+        let leaf_rank = leaf_rank_of(base_query);
+        let scope = PlanScope {
+            base_query,
+            root_id: &lca_id,
+            root_rank: &lca_rank,
+            leaf_rank: &leaf_rank,
+        };
+        let plan_source = if use_lean {
+            fetch_lean_tree(&state.client, &state.es_base, index, &scope, leaf_target).await?
+        } else {
+            fetch_collapse_plan(&state.client, &state.es_base, index, &scope, leaf_target).await?
+        };
+        let (planned_nodes, plan, took) = fetch_planned_tree(
+            state,
+            index,
+            &lca_id,
+            plan_source,
+            &tree_field_specs,
+            &cats,
+            include_ancestral,
+        )
+        .await?;
+        took_total += took;
+        tree_nodes = planned_nodes;
+        Some(plan)
+    } else {
+        None
+    };
 
-        let resp =
-            es_client::execute_search(&state.client, &state.es_base, index, &es_body).await?;
-        took_total += resp.get("took").and_then(|t| t.as_u64()).unwrap_or(0);
+    if planned.is_none() {
+        loop {
+            let mut es_body = json!({
+                "size": PAGE_SIZE,
+                "query": base_query,
+                "_source": ["taxon_id", "scientific_name", "taxon_rank", "parent", "lineage", "attributes"],
+                "sort": [{ "taxon_id": "asc" }]
+            });
+            if let Some(ref cursor) = search_after {
+                es_body["search_after"] = cursor.clone();
+            }
 
-        let hits = resp
-            .pointer("/hits/hits")
-            .and_then(|h| h.as_array())
-            .cloned()
-            .unwrap_or_default();
+            let resp =
+                es_client::execute_search(&state.client, &state.es_base, index, &es_body).await?;
+            took_total += resp.get("took").and_then(|t| t.as_u64()).unwrap_or(0);
 
-        if hits.is_empty() {
-            break;
-        }
+            let hits = resp
+                .pointer("/hits/hits")
+                .and_then(|h| h.as_array())
+                .cloned()
+                .unwrap_or_default();
 
-        for hit in &hits {
-            if let Some(src) = hit.get("_source") {
-                process_tree_hit(
-                    src,
-                    &lca_id,
-                    &tree_field_specs,
-                    &cats,
-                    &mut tree_nodes,
-                    &mut direct_results,
-                );
-                fetched += 1;
-                if fetched >= MAX_TREE_NODES {
-                    break;
+            if hits.is_empty() {
+                break;
+            }
+
+            for hit in &hits {
+                if let Some(src) = hit.get("_source") {
+                    process_tree_hit(
+                        src,
+                        &lca_id,
+                        &tree_field_specs,
+                        &cats,
+                        include_ancestral,
+                        &mut tree_nodes,
+                        &mut direct_results,
+                    );
+                    fetched += 1;
+                    if fetched >= MAX_TREE_NODES {
+                        break;
+                    }
                 }
             }
-        }
 
-        search_after = hits.last().and_then(|h| h.get("sort")).cloned();
-        if hits.len() < PAGE_SIZE || fetched >= MAX_TREE_NODES {
-            break;
+            search_after = hits.last().and_then(|h| h.get("sort")).cloned();
+            if hits.len() < PAGE_SIZE || fetched >= MAX_TREE_NODES {
+                break;
+            }
         }
     }
 
@@ -1027,7 +1084,10 @@ pub async fn run_tree_report(
     };
 
     // --- Step 3b: Subtree tip counts, read by rank-track binning ---
-    compute_subtree_counts(&mut tree_nodes, &lca_id, &direct_results);
+    // A planned fetch already carries every node's species count, so it is not recomputed.
+    if planned.is_none() {
+        compute_subtree_counts(&mut tree_nodes, &lca_id, &direct_results);
+    }
 
     // --- Step 4: Key rank categories by taxon ID, then propagate cat labels up to cat_rank ancestors ---
     let rank_cat: Option<(String, RankCats)> =
@@ -1085,7 +1145,10 @@ pub async fn run_tree_report(
             &state.es_base,
             index,
             &lca_id,
-            rank,
+            &CountScope {
+                rank,
+                base_query: None,
+            },
             candidate_slice,
             &count_bands,
         )
@@ -1129,8 +1192,22 @@ pub async fn run_tree_report(
     let value_axis = y_field.as_deref().and_then(|field| value_axes.get(field));
 
     // --- Step 9b: Collapse to the requested leaf target (only when tree_threshold is set) ---
-    let leaf_target = tree_leaf_target(report_config, MAX_TREE_NODES);
-    let collapsed_groups = collapse_tree_nodes(&mut tree_nodes, &lca_id, leaf_target)?;
+    let plan = match planned {
+        Some(plan) => plan,
+        None => plan_tree_collapse(&tree_nodes, &lca_id, leaf_target)?,
+    };
+    let attribute_specs = attribute_field_specs(&tree_field_specs, &count_bands);
+    took_total += apply_collapsed_summaries(
+        state,
+        index,
+        &mut tree_nodes,
+        &plan,
+        &attribute_specs,
+        &cats,
+        category_mode,
+    )
+    .await?;
+    let collapsed_groups = apply_collapse_plan(&mut tree_nodes, &plan);
     let lca = json!({
         "taxon_id": lca_id,
         "scientific_name": lca_name,
@@ -1539,6 +1616,7 @@ async fn resolve_axis_spec(
         summary: AxisSummary::default(),
         value_type,
         opts: opts_str.parse().unwrap_or_default(),
+        show_ancestral_values: None,
     })
 }
 
@@ -1583,6 +1661,9 @@ fn add_track_inputs(
         if let Some(scale) = value_track_scale(tracks, &field) {
             json_input["scale"] = scale;
         }
+        if let Some(flag) = value_track_ancestral(tracks, &field) {
+            json_input["show_ancestral_values"] = flag;
+        }
         let input = serde_json::from_value(json_input)
             .map_err(|e| format!("invalid track field '{field}': {e}"))?;
         inputs.push(input);
@@ -1590,16 +1671,24 @@ fn add_track_inputs(
     Ok(inputs)
 }
 
+/// The `show_ancestral_values` set on the value track for `field`, when it sets one.
+fn value_track_ancestral(tracks: &Value, field: &str) -> Option<Value> {
+    value_track_entry(tracks, field)?
+        .get("show_ancestral_values")
+        .cloned()
+}
+
 /// The `scale` set on the value track for `field`, when it sets one.
 fn value_track_scale(tracks: &Value, field: &str) -> Option<Value> {
-    tracks
-        .as_array()?
-        .iter()
-        .find(|entry| {
-            entry.get("kind").and_then(Value::as_str) == Some("value")
-                && entry.get("field").and_then(Value::as_str) == Some(field)
-        })
-        .and_then(|entry| entry.get("scale").cloned())
+    value_track_entry(tracks, field)?.get("scale").cloned()
+}
+
+/// The `kind: value` track entry for `field`.
+fn value_track_entry<'a>(tracks: &'a Value, field: &str) -> Option<&'a Value> {
+    tracks.as_array()?.iter().find(|entry| {
+        entry.get("kind").and_then(Value::as_str) == Some("value")
+            && entry.get("field").and_then(Value::as_str) == Some(field)
+    })
 }
 
 /// Resolve each tree metric entry into a full [`AxisSpec`], inferring its value type from metadata.
@@ -2011,6 +2100,7 @@ fn process_tree_hit(
     lca_id: &str,
     tree_field_specs: &[AxisSpec],
     cats: &CatBindings,
+    include_ancestral: bool,
     tree_nodes: &mut std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
     direct_results: &mut std::collections::HashSet<String>,
 ) {
@@ -2034,7 +2124,7 @@ fn process_tree_hit(
     // Collect all requested field data
     let mut merged_fields = serde_json::Map::new();
     for spec in tree_field_specs {
-        merged_fields.extend(extract_tree_field(src, spec));
+        merged_fields.extend(extract_tree_field(src, spec, include_ancestral));
     }
 
     // Determine cat label from the report cat axis and each category track's field
@@ -2132,12 +2222,27 @@ fn process_tree_hit(
     }
 }
 
+/// Read `show_ancestral_values` from the report config; defaults to `false`.
+///
+/// When `false`, tree fields whose `aggregation_source` is `ancestor` are ignored.
+fn show_ancestral_values(report_config: &serde_yaml::Value) -> bool {
+    report_config
+        .get("show_ancestral_values")
+        .and_then(serde_yaml::Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// Extract field metadata for `field_name` from a document's `attributes` array.
 ///
 /// Returns a map `{field_name: {source, value, min, max, display_value}}` or empty
 /// if the field is not present.  `display_value` is the sub-field selected by
 /// `summary`; `value`, `min`, and `max` are always included when available.
-fn extract_tree_field(src: &Value, spec: &AxisSpec) -> serde_json::Map<String, Value> {
+/// Ancestrally filled attributes are skipped unless `include_ancestral` is set.
+fn extract_tree_field(
+    src: &Value,
+    spec: &AxisSpec,
+    include_ancestral: bool,
+) -> serde_json::Map<String, Value> {
     let field_name = spec.field.as_str();
     let summary = spec.summary;
     let mut fields_map = serde_json::Map::new();
@@ -2150,9 +2255,14 @@ fn extract_tree_field(src: &Value, spec: &AxisSpec) -> serde_json::Map<String, V
         if attr.get("key").and_then(|k| k.as_str()) != Some(field_name) {
             continue;
         }
+        let source = attr.get("aggregation_source");
+        let include = spec.show_ancestral_values.unwrap_or(include_ancestral);
+        if !include && source.and_then(Value::as_str) == Some("ancestor") {
+            continue;
+        }
         let mut field_data = serde_json::Map::new();
 
-        if let Some(source) = attr.get("aggregation_source") {
+        if let Some(source) = source {
             field_data.insert("source".to_string(), source.clone());
         }
         let raw_value = raw_attr_value(attr, spec.value_type);
@@ -2234,11 +2344,11 @@ const COUNT_FILTER_KEY: &str = "count_filter";
 const COUNT_BANDS_KEY: &str = "count_bands";
 
 /// A value track's count band: descendants at `count_rank` that match one filter.
-struct CountBand {
+pub(crate) struct CountBand {
     /// Track field the band is drawn from; also the node field name.
-    field: String,
+    pub(crate) field: String,
     /// Root-level ES clause for the band filter.
-    clause: Value,
+    pub(crate) clause: Value,
 }
 
 /// Compile each `count_filter` in `tracks` into a count band, in track order.
@@ -2407,21 +2517,262 @@ fn tree_leaf_target(report_config: &serde_yaml::Value, max_nodes: usize) -> usiz
     requested.min(max_nodes)
 }
 
-/// Keep only the tips and expanded clades chosen by `plan_collapse`, and return the group tips.
-///
-/// Drawn taxon tips gain `collapsed`, `directDescendantCount` and `speciesCount`. Children
-/// that are not drawn are removed from each node's `children` map.
-fn collapse_tree_nodes(
-    tree_nodes: &mut std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
+/// Read `collapsed_category_mode` from the report config; defaults to `dominant`.
+fn collapsed_category_mode(report_config: &serde_yaml::Value) -> Result<CategoryMode, String> {
+    match report_config
+        .get("collapsed_category_mode")
+        .and_then(serde_yaml::Value::as_str)
+    {
+        Some(value) => CategoryMode::parse(value),
+        None => Ok(CategoryMode::Dominant),
+    }
+}
+
+/// Plan which tips to draw and which to collapse, without changing the tree.
+fn plan_tree_collapse(
+    tree_nodes: &std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
     lca_id: &str,
     leaf_target: usize,
-) -> Result<Vec<Value>, String> {
+) -> Result<CollapsePlan, String> {
     let collapse_nodes: std::collections::HashMap<String, CollapseNode> = tree_nodes
         .iter()
         .map(|(id, node)| (id.clone(), collapse_node_from_json(node, tree_nodes)))
         .collect();
-    let plan = plan_collapse(&collapse_nodes, lca_id, &[], leaf_target)?;
+    plan_collapse(&collapse_nodes, lca_id, &[], leaf_target)
+}
 
+/// The ids of the taxon tips that the plan collapses.
+fn collapsed_tip_ids(plan: &CollapsePlan) -> Vec<String> {
+    plan.tips
+        .iter()
+        .filter_map(|tip| match tip {
+            CollapsedTip::Taxon {
+                taxon_id,
+                collapsed: true,
+                ..
+            } => Some(taxon_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The attributes that collapsed tips summarise: category axis and tracks first, then numeric value fields.
+///
+/// Categorical fields are keyword attributes; numeric fields are those with a `<type>_value`.
+fn child_summary_fields(
+    cats: &CatBindings,
+    tree_field_specs: &[AxisSpec],
+    cache: &CacheRef,
+) -> Vec<ChildField> {
+    let mut fields: std::collections::BTreeMap<String, ChildField> =
+        std::collections::BTreeMap::new();
+    for binning in cats.axis.iter().chain(cats.tracks.iter()) {
+        if get_attribute_type(&binning.field, cache).as_deref() != Some("keyword") {
+            continue;
+        }
+        let entry = fields
+            .entry(binning.field.clone())
+            .or_insert_with(|| ChildField::new(&binning.field));
+        entry.categorical = true;
+        entry.enum_order = get_attribute_enum(&binning.field, cache).ok().flatten();
+    }
+    for spec in tree_field_specs {
+        let Some(numeric_path) = get_attribute_type(&spec.field, cache)
+            .as_deref()
+            .and_then(tree_collapsed::numeric_value_path)
+        else {
+            continue;
+        };
+        let entry = fields
+            .entry(spec.field.clone())
+            .or_insert_with(|| ChildField::new(&spec.field));
+        entry.numeric_path = Some(numeric_path);
+    }
+    fields.into_values().collect()
+}
+
+/// Fetch the child summaries of every collapsed tip and apply them. Returns the ES time in ms.
+async fn apply_collapsed_summaries(
+    state: &AppState,
+    index: &str,
+    tree_nodes: &mut std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
+    plan: &CollapsePlan,
+    tree_field_specs: &[AxisSpec],
+    cats: &CatBindings,
+    mode: CategoryMode,
+) -> Result<u64, String> {
+    let collapsed_ids = collapsed_tip_ids(plan);
+    let fields = child_summary_fields(cats, tree_field_specs, &state.cache);
+    let (summaries, took) =
+        fetch_child_summaries(state, index, &collapsed_ids, &fields, mode).await?;
+    for tip_id in &collapsed_ids {
+        let Some(tip) = tree_nodes.get_mut(tip_id) else {
+            continue;
+        };
+        let tip_summaries = summaries.get(tip_id).cloned().unwrap_or_default();
+        set_collapsed_summary(tip, &tip_summaries, cats, tree_field_specs);
+    }
+    Ok(took)
+}
+
+/// Replace a collapsed tip's own category and values with those summarised from its children.
+///
+/// Its own `cat`, `catLabels` and value fields describe one species, not the clade, so they are
+/// dropped. Count band fields are kept. Numeric attributes become `{min, max, display_value}`, where
+/// `display_value` is the range midpoint, and categorical attributes that are mixed among children
+/// get the label `mixed`.
+fn set_collapsed_summary(
+    tip: &mut serde_json::Map<String, Value>,
+    summaries: &std::collections::HashMap<String, ChildSummary>,
+    cats: &CatBindings,
+    tree_field_specs: &[AxisSpec],
+) {
+    tip.remove("cat");
+    tip.remove("catLabels");
+    let child_doc = json!({
+        "attributes": summaries
+            .iter()
+            .filter_map(|(field, summary)| match &summary.category {
+                Some(CategorySummary::Value(value)) => Some(json!({ "key": field, "keyword_value": value })),
+                _ => None,
+            })
+            .collect::<Vec<Value>>()
+    });
+    if let Some(label) = cats
+        .axis
+        .as_ref()
+        .and_then(|axis| summary_cat_label(&child_doc, axis, summaries))
+    {
+        tip.insert("cat".to_string(), json!(label));
+    }
+    let labels: serde_json::Map<String, Value> = cats
+        .tracks
+        .iter()
+        .filter_map(|binning| {
+            let label = summary_cat_label(&child_doc, binning, summaries)?;
+            Some((binning.field.clone(), json!(label)))
+        })
+        .collect();
+    if !labels.is_empty() {
+        tip.insert("catLabels".to_string(), Value::Object(labels));
+    }
+
+    let fields = tip.entry("fields").or_insert_with(|| json!({}));
+    if let Value::Object(fields) = fields {
+        for spec in tree_field_specs {
+            fields.remove(&spec.field);
+        }
+        for (field, summary) in summaries {
+            if let Some((min, max)) = summary.range {
+                let midpoint = (min + max) / 2.0;
+                fields.insert(
+                    field.clone(),
+                    json!({ "min": min, "max": max, "display_value": midpoint }),
+                );
+            }
+        }
+    }
+}
+
+/// The label a collapsed tip takes for one binning, from its children's summary.
+fn summary_cat_label(
+    child_doc: &Value,
+    binning: &CatBinning,
+    summaries: &std::collections::HashMap<String, ChildSummary>,
+) -> Option<String> {
+    match summaries.get(&binning.field)?.category.as_ref()? {
+        CategorySummary::Mixed => Some(MIXED_LABEL.to_string()),
+        CategorySummary::Value(_) => resolve_binned_cat_label(child_doc, binning),
+    }
+}
+
+/// Label for a collapsed clade whose direct children disagree on a category.
+const MIXED_LABEL: &str = "mixed";
+
+/// Fetch only the taxa the planner needs, then the drawn tips as full documents.
+///
+/// Takes a tree already planned from `fetched` (lean or batched), reads the drawn tips as full
+/// documents, and returns the drawn tree, the plan, and the summed ES time in ms. Species counts
+/// are stored as `count` on every fetched taxon.
+async fn fetch_planned_tree(
+    state: &AppState,
+    index: &str,
+    root_id: &str,
+    fetched: FetchedTree,
+    tree_field_specs: &[AxisSpec],
+    cats: &CatBindings,
+    include_ancestral: bool,
+) -> Result<
+    (
+        std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
+        CollapsePlan,
+        u64,
+    ),
+    String,
+> {
+    const TIP_CHUNK: usize = 1_000;
+    let tip_ids: Vec<String> = fetched
+        .plan
+        .tips
+        .iter()
+        .filter_map(|tip| match tip {
+            CollapsedTip::Taxon { taxon_id, .. } => Some(taxon_id.clone()),
+            CollapsedTip::Group { .. } => None,
+        })
+        .collect();
+
+    let mut tree_nodes = std::collections::BTreeMap::new();
+    let mut direct_results = HashSet::new();
+    let mut took = fetched.took_ms;
+    for chunk in tip_ids.chunks(TIP_CHUNK) {
+        let body = json!({
+            "size": chunk.len(),
+            "query": { "terms": { "taxon_id": chunk } },
+            "_source": ["taxon_id", "scientific_name", "taxon_rank", "parent", "lineage", "attributes"],
+        });
+        let resp = es_client::execute_search(&state.client, &state.es_base, index, &body).await?;
+        took += resp.get("took").and_then(Value::as_u64).unwrap_or(0);
+        let hits = resp
+            .pointer("/hits/hits")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for src in hits.iter().filter_map(|hit| hit.get("_source")) {
+            process_tree_hit(
+                src,
+                root_id,
+                tree_field_specs,
+                cats,
+                include_ancestral,
+                &mut tree_nodes,
+                &mut direct_results,
+            );
+        }
+    }
+
+    for (taxon_id, node) in tree_nodes.iter_mut() {
+        if let Some(fetched_node) = fetched.nodes.get(taxon_id) {
+            node.insert("count".to_string(), json!(fetched_node.match_count));
+        }
+    }
+    if tree_nodes.len() > MAX_TREE_NODES {
+        return Err(format!(
+            "Tree drawing limited to {MAX_TREE_NODES} nodes; the plan draws {} nodes. \
+             Lower tree_threshold.",
+            tree_nodes.len()
+        ));
+    }
+    Ok((tree_nodes, fetched.plan, took))
+}
+
+/// Apply a finished plan: keep only the drawn tips and expanded clades, and return the group tips.
+///
+/// Drawn taxon tips gain `collapsed`, `directDescendantCount` and `matchCount`. Children
+/// that are not drawn are removed from each node's `children` map.
+fn apply_collapse_plan(
+    tree_nodes: &mut std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
+    plan: &CollapsePlan,
+) -> Vec<Value> {
     let mut retained: std::collections::HashSet<String> = plan.expanded.iter().cloned().collect();
     let mut groups = Vec::new();
     for tip in &plan.tips {
@@ -2430,7 +2781,7 @@ fn collapse_tree_nodes(
                 taxon_id,
                 collapsed,
                 direct_descendant_count,
-                species_count,
+                match_count,
             } => {
                 retained.insert(taxon_id.clone());
                 if let Some(node) = tree_nodes.get_mut(taxon_id) {
@@ -2439,17 +2790,17 @@ fn collapse_tree_nodes(
                         "directDescendantCount".to_string(),
                         json!(direct_descendant_count),
                     );
-                    node.insert("speciesCount".to_string(), json!(species_count));
+                    node.insert("matchCount".to_string(), json!(match_count));
                 }
             }
             CollapsedTip::Group {
                 parent_id,
                 direct_descendant_count,
-                species_count,
+                match_count,
             } => groups.push(json!({
                 "parentId": parent_id,
                 "directDescendantCount": direct_descendant_count,
-                "speciesCount": species_count,
+                "matchCount": match_count,
             })),
         }
     }
@@ -2460,7 +2811,7 @@ fn collapse_tree_nodes(
             children.retain(|child_id, _| retained.contains(child_id));
         }
     }
-    Ok(groups)
+    groups
 }
 
 /// Build a planner node from a tree node's `count` and the children that are present in the tree.
@@ -2477,9 +2828,23 @@ fn collapse_node_from_json(
         _ => Vec::new(),
     };
     CollapseNode {
-        species_count: node.get("count").and_then(Value::as_u64).unwrap_or(0),
+        match_count: node.get("count").and_then(Value::as_u64).unwrap_or(0),
         children,
     }
+}
+
+/// The tree field specs that name node attributes, excluding descendant and count band fields.
+///
+/// Count fields come from descendant counts, not attributes, so collapsing must keep them.
+fn attribute_field_specs(specs: &[AxisSpec], count_bands: &[CountBand]) -> Vec<AxisSpec> {
+    specs
+        .iter()
+        .filter(|spec| {
+            spec.field != DESCENDANT_COUNT_FIELD
+                && !count_bands.iter().any(|band| band.field == spec.field)
+        })
+        .cloned()
+        .collect()
 }
 
 fn insert_descendant_count_fields(
@@ -2509,13 +2874,108 @@ fn insert_descendant_count_fields(
 }
 
 /// Result of `fetch_descendant_counts`.
-struct DescendantCounts {
+pub(crate) struct DescendantCounts {
     /// Per-node counts: taxon_id → number of descendants at the requested rank.
-    counts: std::collections::HashMap<String, u64>,
+    pub(crate) counts: std::collections::HashMap<String, u64>,
     /// Per-node band totals: taxon_id → one count per band, in `count_bands` order.
     band_counts: std::collections::HashMap<String, Vec<u64>>,
     /// ES `took` value for the query, in ms.
-    took: u64,
+    pub(crate) took: u64,
+}
+
+/// What `fetch_descendant_counts` counts: the rank of the counted taxa, and optionally the
+/// base query whose matches are counted instead.
+pub(crate) struct CountScope<'a> {
+    /// Rank of the counted taxa, used when no base query is given.
+    pub(crate) rank: &'a str,
+    /// Base query whose matches are counted; takes precedence over `rank`.
+    pub(crate) base_query: Option<&'a Value>,
+}
+
+/// Build the ES search that counts, for each candidate in `ids`, the matching taxa beneath it.
+///
+/// A base query counts the matches of the report's query; otherwise every taxon at
+/// `count_scope.rank` is counted. Pass the result to [`parse_candidate_counts`].
+pub(crate) fn candidate_count_body(
+    lca_id: &str,
+    count_scope: &CountScope<'_>,
+    ids: &[String],
+    bands: &[CountBand],
+) -> Value {
+    let rank_clause = match count_scope.base_query {
+        Some(query) => query.clone(),
+        None => json!({ "term": { "taxon_rank": count_scope.rank } }),
+    };
+    json!({
+        "size": 0,
+        "query": {
+            "bool": {
+                "must": [
+                    rank_clause,
+                    {
+                        "nested": {
+                            "path": "lineage",
+                            "query": { "term": { "lineage.taxon_id": lca_id } }
+                        }
+                    }
+                ]
+            }
+        },
+        "aggs": {
+            "by_ancestor": {
+                "nested": { "path": "lineage" },
+                "aggs": {
+                    "filtered": {
+                        "filter": { "terms": { "lineage.taxon_id": ids } },
+                        "aggs": {
+                            "ancestors": {
+                                "terms": { "field": "lineage.taxon_id", "size": 10000 },
+                                "aggs": { "node_count": ancestor_count_aggs(bands) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Read the per-candidate counts from a response to [`candidate_count_body`].
+pub(crate) fn parse_candidate_counts(
+    resp: &Value,
+    ids: &[String],
+    bands: &[CountBand],
+) -> DescendantCounts {
+    let took = resp.get("took").and_then(|t| t.as_u64()).unwrap_or(0);
+    let buckets = resp
+        .pointer("/aggregations/by_ancestor/filtered/ancestors/buckets")
+        .and_then(|b| b.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut counts = std::collections::HashMap::with_capacity(buckets.len());
+    let mut band_counts = std::collections::HashMap::with_capacity(buckets.len());
+    // `lineage.taxon_id` is normalised to lowercase, so bucket keys can differ in case from the requested IDs (e.g. `anc_` placeholder genera).
+    let requested_by_lower: std::collections::HashMap<String, &String> =
+        ids.iter().map(|id| (id.to_lowercase(), id)).collect();
+    for bucket in &buckets {
+        let Some(key) = bucket.get("key").and_then(|k| k.as_str()) else {
+            continue;
+        };
+        let taxon_id = requested_by_lower
+            .get(&key.to_lowercase())
+            .map_or_else(|| key.to_string(), |id| (*id).clone());
+        let count = bucket
+            .pointer("/node_count/doc_count")
+            .and_then(|c| c.as_u64())
+            .unwrap_or(0);
+        counts.insert(taxon_id.clone(), count);
+        band_counts.insert(taxon_id, band_counts_from_bucket(bucket, bands.len()));
+    }
+    DescendantCounts {
+        counts,
+        band_counts,
+        took,
+    }
 }
 
 /// Count, for every ancestor node that is in scope under `lca_id`, how many taxa
@@ -2530,15 +2990,16 @@ struct DescendantCounts {
 ///
 /// Each band adds a filter sub-aggregation under the same `node_count`, so all bands
 /// come back from the same request.
-async fn fetch_descendant_counts(
+pub(crate) async fn fetch_descendant_counts(
     client: &reqwest::Client,
     es_base: &str,
     index: &str,
     lca_id: &str,
-    count_rank: &str,
+    count_scope: &CountScope<'_>,
     candidate_ids: Option<&[String]>,
     bands: &[CountBand],
 ) -> Result<DescendantCounts, String> {
+    let count_rank = count_scope.rank;
     // If caller provides a candidate ID set, restrict to those IDs using a
     // nested `filter` + `terms` agg. This avoids paging and is much faster
     // when the ID set is small relative to the full space.
@@ -2550,66 +3011,9 @@ async fn fetch_descendant_counts(
                 took: 0,
             });
         }
-        // Build a nested -> filter(terms(ids)) -> terms agg over lineage.taxon_id
-        let body = json!({
-            "size": 0,
-            "query": {
-                "bool": {
-                    "must": [
-                        { "term": { "taxon_rank": count_rank } },
-                        {
-                            "nested": {
-                                "path": "lineage",
-                                "query": { "term": { "lineage.taxon_id": lca_id } }
-                            }
-                        }
-                    ]
-                }
-            },
-            "aggs": {
-                "by_ancestor": {
-                    "nested": { "path": "lineage" },
-                    "aggs": {
-                        "filtered": {
-                            "filter": { "terms": { "lineage.taxon_id": ids } },
-                            "aggs": {
-                                "ancestors": {
-                                    "terms": { "field": "lineage.taxon_id", "size": 10000 },
-                                    "aggs": { "node_count": ancestor_count_aggs(bands) }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
+        let body = candidate_count_body(lca_id, count_scope, ids, bands);
         let resp = crate::es_client::execute_search(client, es_base, index, &body).await?;
-        let took = resp.get("took").and_then(|t| t.as_u64()).unwrap_or(0);
-        let buckets = resp
-            .pointer("/aggregations/by_ancestor/filtered/ancestors/buckets")
-            .and_then(|b| b.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let mut counts = std::collections::HashMap::with_capacity(buckets.len());
-        let mut band_counts = std::collections::HashMap::with_capacity(buckets.len());
-        for bucket in &buckets {
-            let taxon_id = match bucket.get("key").and_then(|k| k.as_str()) {
-                Some(id) => id.to_string(),
-                None => continue,
-            };
-            let count = bucket
-                .pointer("/node_count/doc_count")
-                .and_then(|c| c.as_u64())
-                .unwrap_or(0);
-            counts.insert(taxon_id.clone(), count);
-            band_counts.insert(taxon_id, band_counts_from_bucket(bucket, bands.len()));
-        }
-        return Ok(DescendantCounts {
-            counts,
-            band_counts,
-            took,
-        });
+        return Ok(parse_candidate_counts(&resp, ids, bands));
     }
 
     // Use a composite aggregation inside the nested `lineage` agg so we can
@@ -4434,6 +4838,40 @@ mod tests {
     }
 
     #[test]
+    fn show_ancestral_values_defaults_to_false() {
+        assert!(!show_ancestral_values(&config("{}")));
+        assert!(show_ancestral_values(&config(
+            "show_ancestral_values: true"
+        )));
+    }
+
+    #[test]
+    fn extract_tree_field_skips_ancestor_values_unless_requested() {
+        let spec = AxisSpec::new("genome_size", AxisRole::X, ValueType::Numeric);
+        let src = json!({"attributes": [{
+            "key": "genome_size",
+            "aggregation_source": "ancestor",
+            "long_value": 5
+        }]});
+        assert!(extract_tree_field(&src, &spec, false).is_empty());
+        assert!(!extract_tree_field(&src, &spec, true).is_empty());
+    }
+
+    #[test]
+    fn extract_tree_field_track_override_beats_report_default() {
+        let mut spec = AxisSpec::new("genome_size", AxisRole::X, ValueType::Numeric);
+        let src = json!({"attributes": [{
+            "key": "genome_size",
+            "aggregation_source": "ancestor",
+            "long_value": 5
+        }]});
+        spec.show_ancestral_values = Some(true);
+        assert!(!extract_tree_field(&src, &spec, false).is_empty());
+        spec.show_ancestral_values = Some(false);
+        assert!(extract_tree_field(&src, &spec, true).is_empty());
+    }
+
+    #[test]
     fn insert_descendant_count_fields_copies_count_into_fields() {
         let mut tree_nodes = std::collections::BTreeMap::new();
         tree_nodes.insert(
@@ -5171,7 +5609,8 @@ mod tests {
             ("B".to_string(), tree_node_json(30, &[])),
             ("C".to_string(), tree_node_json(10, &[])),
         ]);
-        let groups = collapse_tree_nodes(&mut tree_nodes, "R", 2).unwrap();
+        let plan = plan_tree_collapse(&tree_nodes, "R", 2).unwrap();
+        let groups = apply_collapse_plan(&mut tree_nodes, &plan);
 
         assert_eq!(tree_nodes.keys().collect::<Vec<_>>(), vec!["A", "R"]);
         assert_eq!(
@@ -5185,7 +5624,40 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0]["parentId"], "R");
         assert_eq!(groups[0]["directDescendantCount"], 2);
-        assert_eq!(groups[0]["speciesCount"], 40);
-        assert_eq!(tree_nodes["A"]["speciesCount"], 60);
+        assert_eq!(groups[0]["matchCount"], 40);
+        assert_eq!(tree_nodes["A"]["matchCount"], 60);
+    }
+
+    #[test]
+    fn set_collapsed_summary_replaces_own_category_with_children_values() {
+        let cats = CatBindings {
+            axis: Some(CatBinning {
+                field: "assembly_level".to_string(),
+                labels: vec!["scaffold".to_string()],
+                groups: vec![],
+                show_other: false,
+            }),
+            tracks: vec![],
+        };
+        let specs = vec![];
+        let mut tip = tree_node_json(10, &[]);
+        tip.insert("cat".to_string(), json!("own species"));
+        tip.insert(
+            "fields".to_string(),
+            json!({ "genome_size": { "value": 9.0 }, "count_band": 3 }),
+        );
+        let summaries = std::collections::HashMap::from([(
+            "assembly_level".to_string(),
+            ChildSummary {
+                category: Some(CategorySummary::Value("scaffold".to_string())),
+                range: None,
+            },
+        )]);
+
+        set_collapsed_summary(&mut tip, &summaries, &cats, &specs);
+
+        assert_eq!(tip["cat"], "scaffold");
+        assert!(tip.get("catLabels").is_none());
+        assert_eq!(tip["fields"]["count_band"], 3);
     }
 }

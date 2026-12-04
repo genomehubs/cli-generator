@@ -332,6 +332,28 @@ pub fn get_attribute_enum(
     Err(format!("field '{}' not found in metadata", field))
 }
 
+/// Return the declared ES type (e.g. `keyword`, `float`) of an attribute, from the cached metadata.
+///
+/// Returns `None` when the attribute is not cached or declares no type.
+pub fn get_attribute_type(
+    field: &str,
+    cache: &Option<std::sync::Arc<tokio::sync::RwLock<MetadataCache>>>,
+) -> Option<String> {
+    let guard = cache.as_ref()?.try_read().ok()?;
+    let Value::Object(groups) = &guard.attr_types else {
+        return None;
+    };
+    groups.values().find_map(|group| {
+        let Value::Object(fields) = group else {
+            return None;
+        };
+        let Value::Object(meta) = fields.get(field)? else {
+            return None;
+        };
+        meta.get("type")?.as_str().map(str::to_string)
+    })
+}
+
 /// Read the non-empty string list at `constraint.enum` from one attribute's metadata.
 fn enum_from_metadata(meta: &serde_json::Map<String, Value>) -> Option<Vec<String>> {
     let items = meta.get("constraint")?.get("enum")?.as_array()?;

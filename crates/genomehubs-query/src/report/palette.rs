@@ -45,9 +45,9 @@ fn hex_palette(colours: &[Value]) -> Result<Vec<String>, String> {
         .collect()
 }
 
-/// Whether `text` is a `#` followed by six hexadecimal digits.
+/// Whether `text` is a `#` followed by six (`#rrggbb`) or eight (`#rrggbbaa`) hexadecimal digits.
 pub(super) fn is_hex_colour(text: &str) -> bool {
-    text.len() == 7
+    matches!(text.len(), 7 | 9)
         && text.starts_with('#')
         && text[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
 }

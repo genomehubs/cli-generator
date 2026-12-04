@@ -17,4 +17,6 @@ pub mod pipeline;
 pub mod positional;
 pub mod report_types;
 pub mod spec_builder;
+pub mod tree_collapsed;
+pub mod tree_fetch;
 pub mod tree_phylopic;

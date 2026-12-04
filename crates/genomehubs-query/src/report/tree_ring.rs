@@ -23,15 +23,23 @@ use super::tree_layout::{
     TreeLayoutNode, TreeRenderOptions, GLYPH_WIDTH_EM,
 };
 use super::tree_polar::{validate_angles, CENTRE_HOLE_PX};
-use super::tree_rect::{layout_nodes_from_tree_nodes, tip_label, topology, PADDING_PX};
+use super::tree_rect::{
+    collapsed_leaf_ids, layout_nodes_from_tree_nodes, leaf_ids, leaf_tip_states, tip_label,
+    topology, PADDING_PX,
+};
 use super::tree_track::{
     add_tracks, draws_axis, legacy_value_axis, track_widths, TrackInputs, TreeTrack,
 };
+use super::tree_wedge::resolve_leaf_weights;
 
 /// Label font size in pixels when no `font_size` is set; shared by every sector.
 const DEFAULT_RING_FONT_PX: f64 = 10.0;
 /// Stroke width of the sector borders in pixels.
 const RING_BORDER_PX: f64 = 0.5;
+
+/// Spacing along the outer edge between the hatch lines drawn over a collapsed sector.
+const HATCH_SPACING_PX: f64 = 4.0;
+const HATCH_WIDTH_PX: f64 = 0.75;
 /// Share of the arc length that a label's font height may fill.
 const RING_FONT_ARC_FILL: f64 = 0.8;
 /// Pixel gap kept between a label and the sector edges along the radius.
@@ -88,13 +96,18 @@ pub fn ring_tree_vega(
         &track_widths(tracks, half),
     );
     check_band_budget(&bands, half - PADDING_PX)?;
+    let nodes = layout_nodes_from_tree_nodes(tree_nodes);
+    let font_px = options.tip_font_px(|| DEFAULT_RING_FONT_PX);
+    let outer = ring_outer_radius(plot_width, plot_height, bands.clone());
+    let weights = ring_leaf_weights(tree_nodes, &nodes, &options, outer, total_angle, font_px);
     let arcs = layout_ring(
-        &layout_nodes_from_tree_nodes(tree_nodes),
+        &nodes,
         plot_width,
         plot_height,
         total_angle,
         start_angle,
         bands.clone(),
+        &weights,
     )?;
     let centre = (plot_width / 2.0, plot_height / 2.0);
     let paths: Vec<Value> = arcs
@@ -105,7 +118,6 @@ pub fn ring_tree_vega(
             json!({ "d": arc_path(arc, centre), "colour": colour })
         })
         .collect();
-    let font_px = options.tip_font_px(|| DEFAULT_RING_FONT_PX);
     let labels = ring_labels(
         tree_nodes,
         &arcs,
@@ -114,15 +126,21 @@ pub fn ring_tree_vega(
         options.label_orientation,
         options.tip_label_width,
     );
+    let collapsed = collapsed_leaf_ids(&leaf_tip_states(tree_nodes, &leaf_ids(&nodes)));
+    let hatches: Vec<Value> = arcs
+        .iter()
+        .filter(|arc| arc.is_leaf && collapsed.contains(&arc.taxon_id))
+        .map(|arc| json!({ "d": hatch_path(arc, centre) }))
+        .collect();
     let mut spec = ring_vega_spec(
         paths,
+        hatches,
         labels,
         width,
         height,
         title,
         &options.theme.ring_light,
     );
-    let outer = ring_outer_radius(plot_width, plot_height, bands.clone());
     let leaves = ring_leaf_tips(&arcs, centre);
     let arc_px = outer * total_angle.to_radians() / leaves.len().max(1) as f64;
     let thickness_px = bar_thickness_px(arc_px, options.bar_gap_px);
@@ -238,8 +256,9 @@ fn ring_leaf_tips(arcs: &[RingArc], centre: (f64, f64)) -> Vec<(&str, (f64, f64)
 /// Lay out one annular sector per non-root taxon, in depth-first order.
 ///
 /// Leaves share `total_angle` degrees starting at `start_angle`. `bands` reserves the
-/// value band outside the leaves. Returns an error when an angle is invalid or the
-/// tree is invalid.
+/// value band outside the leaves. A leaf's share of the sweep is its entry in `weights`
+/// (default `1`), so a collapsed clade can take a wider arc. Returns an error when an angle
+/// is invalid or the tree is invalid.
 fn layout_ring(
     nodes: &[TreeLayoutNode],
     width: f64,
@@ -247,6 +266,7 @@ fn layout_ring(
     total_angle: f64,
     start_angle: f64,
     bands: TreeBands,
+    weights: &HashMap<String, f64>,
 ) -> Result<Vec<RingArc>, String> {
     validate_angles(total_angle, start_angle)?;
     if nodes.is_empty() {
@@ -254,12 +274,12 @@ fn layout_ring(
     }
     let topo = topology(nodes, TipAlignment::None)?;
     let levels = hop_levels(&topo.order, &topo.parent_of);
-    let spans = leaf_spans(&topo.order, &topo.children);
+    let spans = leaf_spans(&topo.order, &topo.children, weights);
     let max_level = levels.values().copied().max().unwrap_or(0).max(1);
     let outer = ring_outer_radius(width, height, bands);
     let hole = CENTRE_HOLE_PX.min(outer);
     let band = (outer - hole) / max_level as f64;
-    let leaf_total = spans[topo.order[0]].1 as f64;
+    let leaf_total = spans[topo.order[0]].1;
     let slot = total_angle.to_radians() / leaf_total;
     let start = start_angle.to_radians();
     Ok(topo
@@ -278,8 +298,8 @@ fn layout_ring(
                 } else {
                     hole + level as f64 * band
                 },
-                start_angle: start + first as f64 * slot,
-                end_angle: start + end as f64 * slot,
+                start_angle: start + first * slot,
+                end_angle: start + end * slot,
                 is_leaf,
             }
         })
@@ -304,19 +324,22 @@ fn ring_outer_radius(width: f64, height: f64, bands: TreeBands) -> f64 {
     (width.min(height) / 2.0 - PADDING_PX - bands.total_px()).max(0.0)
 }
 
-/// Half-open range of leaf slots `[first, end)` covered by each taxon.
+/// Half-open range of weighted slots `[first, end)` covered by each taxon.
 ///
-/// Leaves are numbered in depth-first order, so each taxon's leaves are contiguous.
+/// Leaves are numbered in depth-first order, so each taxon's leaves are contiguous. A leaf
+/// spans its weight in slots, `1` when it has no entry in `weights`.
 fn leaf_spans<'a>(
     order: &[&'a str],
     children: &HashMap<&'a str, Vec<&'a str>>,
-) -> HashMap<&'a str, (usize, usize)> {
+    weights: &HashMap<String, f64>,
+) -> HashMap<&'a str, (f64, f64)> {
     let mut spans = HashMap::with_capacity(order.len());
-    let mut leaf_count = 0;
+    let mut leaf_total = 0.0;
     for &id in order {
         if children[id].is_empty() {
-            spans.insert(id, (leaf_count, leaf_count + 1));
-            leaf_count += 1;
+            let weight = weights.get(id).copied().unwrap_or(1.0);
+            spans.insert(id, (leaf_total, leaf_total + weight));
+            leaf_total += weight;
         }
     }
     // Pre-order puts every child after its parent, so reverse order sees children first.
@@ -326,6 +349,45 @@ fn leaf_spans<'a>(
         }
     }
     spans
+}
+
+/// Leaf weights for the ring sweep, where `outer` and `total_angle` give the arc length a leaf
+/// shares and `font_px` sets how many tip-sized slots that arc holds.
+fn ring_leaf_weights(
+    tree_nodes: &Map<String, Value>,
+    nodes: &[TreeLayoutNode],
+    options: &TreeRenderOptions,
+    outer: f64,
+    total_angle: f64,
+    font_px: f64,
+) -> HashMap<String, f64> {
+    let tips = leaf_tip_states(tree_nodes, &leaf_ids(nodes));
+    let span_px = outer * total_angle.to_radians();
+    resolve_leaf_weights(
+        &tips,
+        options.wedge_scale,
+        options.wedge_max_multiple,
+        span_px,
+        font_px,
+    )
+}
+
+/// Radial lines across a collapsed sector, about `HATCH_SPACING_PX` apart on its outer edge.
+///
+/// The lines are drawn over the sector's fill, so the sector keeps its width.
+fn hatch_path(arc: &RingArc, centre: (f64, f64)) -> String {
+    let sweep = arc.end_angle - arc.start_angle;
+    let outer_arc_px = arc.outer_radius * sweep;
+    let line_count = ((outer_arc_px / HATCH_SPACING_PX).floor() as usize).max(1);
+    (0..line_count)
+        .map(|index| {
+            let fraction = (index as f64 + 0.5) / line_count as f64;
+            let angle = arc.start_angle + sweep * fraction;
+            let (inner_x, inner_y) = polar_point(centre, arc.inner_radius, angle);
+            let (outer_x, outer_y) = polar_point(centre, arc.outer_radius, angle);
+            format!("M{inner_x:.2},{inner_y:.2}L{outer_x:.2},{outer_y:.2}")
+        })
+        .collect()
 }
 
 /// SVG path of one annular sector around `centre`, drawn clockwise from its start angle.
@@ -515,6 +577,7 @@ fn reading_direction(mid_angle: f64, orientation: LabelOrientation) -> f64 {
 /// Build the Vega v6 spec from sector paths and label rows in pixel coordinates.
 fn ring_vega_spec(
     arcs: Vec<Value>,
+    hatches: Vec<Value>,
     labels: Vec<Value>,
     width: u64,
     height: u64,
@@ -527,7 +590,8 @@ fn ring_vega_spec(
         "height": height,
         "data": [
             {"name": "arcs", "values": arcs},
-            {"name": "labels", "values": labels}
+            {"name": "labels", "values": labels},
+            {"name": "hatches", "values": hatches}
         ],
         "marks": [
             {
@@ -538,6 +602,16 @@ fn ring_vega_spec(
                     "fill": {"field": "colour"},
                     "stroke": {"value": ring_light},
                     "strokeWidth": {"value": RING_BORDER_PX}
+                }}
+            },
+            {
+                "type": "path",
+                "from": {"data": "hatches"},
+                "encode": {"enter": {
+                    "path": {"field": "d"},
+                    "fill": {"value": null},
+                    "stroke": {"value": ring_light},
+                    "strokeWidth": {"value": HATCH_WIDTH_PX}
                 }}
             },
             {
@@ -598,6 +672,20 @@ mod tests {
             360.0,
             start_angle,
             TreeBands::default(),
+            &HashMap::new(),
+        )
+        .unwrap()
+    }
+
+    fn layout_weighted(nodes: &[TreeLayoutNode], weights: &HashMap<String, f64>) -> Vec<RingArc> {
+        layout_ring(
+            nodes,
+            WIDTH as f64,
+            HEIGHT as f64,
+            360.0,
+            0.0,
+            TreeBands::default(),
+            weights,
         )
         .unwrap()
     }
@@ -682,6 +770,7 @@ mod tests {
             360.0,
             f64::NAN,
             TreeBands::default(),
+            &HashMap::new(),
         )
         .unwrap_err();
 
@@ -735,6 +824,7 @@ mod tests {
             180.0,
             0.0,
             TreeBands::default(),
+            &HashMap::new(),
         )
         .unwrap();
 
@@ -750,9 +840,25 @@ mod tests {
             HEIGHT as f64,
             0.0,
             0.0,
-            TreeBands::default()
+            TreeBands::default(),
+            &HashMap::new(),
         )
         .is_err());
+    }
+
+    #[test]
+    fn heavier_leaf_takes_a_proportionally_wider_arc() {
+        let weights = HashMap::from([("a1".to_string(), 3.0)]);
+        let arcs = layout_weighted(&nested(), &weights);
+
+        let wide = by_id(&arcs, "a1");
+        let narrow = by_id(&arcs, "a2");
+        assert_close(
+            wide.end_angle - wide.start_angle,
+            3.0 * (narrow.end_angle - narrow.start_angle),
+        );
+        assert_close(by_id(&arcs, "b").end_angle, 2.0 * PI);
+        assert_close(narrow.start_angle, wide.end_angle);
     }
 
     #[test]
@@ -972,8 +1078,47 @@ mod tests {
     }
 
     #[test]
+    fn ring_tree_vega_hatches_only_collapsed_leaves() {
+        let tree_nodes = json!({
+            "r": {"scientific_name": "Root", "children": {"a": true, "b": true}},
+            "a": {"scientific_name": "Alpha", "children": {"a1": true}},
+            "a1": {"scientific_name": "Alpha one", "children": {}, "collapsed": true, "matchCount": 50},
+            "b": {"scientific_name": "Beta", "children": {}}
+        });
+        let map = tree_nodes.as_object().unwrap();
+
+        let spec = ring_tree_vega(
+            map,
+            WIDTH,
+            HEIGHT,
+            None,
+            360.0,
+            -90.0,
+            None,
+            &[],
+            TreeRenderOptions::default(),
+        )
+        .unwrap();
+
+        let hatches = spec["data"][2]["values"].as_array().unwrap();
+        assert_eq!(spec["data"][2]["name"], "hatches");
+        assert!(!hatches.is_empty());
+        assert!(hatches
+            .iter()
+            .all(|hatch| hatch["d"].as_str().unwrap().starts_with('M')));
+    }
+
+    #[test]
     fn ring_vega_spec_draws_separators_in_the_given_light_colour() {
-        let spec = ring_vega_spec(Vec::new(), Vec::new(), 100, 100, None, "#123456");
+        let spec = ring_vega_spec(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            100,
+            100,
+            None,
+            "#123456",
+        );
         assert!(spec.to_string().contains("#123456"));
     }
 

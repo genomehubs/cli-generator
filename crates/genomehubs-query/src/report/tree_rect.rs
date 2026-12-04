@@ -24,6 +24,9 @@ use super::tree_stacked::{largest_tip_total, stacked_axis};
 use super::tree_track::{
     add_tracks, draws_axis, legacy_value_axis, track_widths, TrackInputs, TreeTrack,
 };
+use super::tree_wedge::{
+    insert_wedges, leaf_positions, resolve_leaf_weights, wedge_half_heights, wedge_row, LeafTip,
+};
 
 /// Pixel margin between the plot edge and the outermost root, tips, and label band.
 pub(super) const PADDING_PX: f64 = 10.0;
@@ -66,7 +69,9 @@ struct Geometry<'a> {
 /// Lay out a rectangular cladogram for a plot of `width` by `height` pixels.
 ///
 /// `bands` reserves the label column and value band on the right, so the tree
-/// spans the width that remains. Returns nodes in depth-first order with children
+/// spans the width that remains. `leaf_weights` sets each leaf's share of the height,
+/// keyed by taxon ID; leaves missing from it weigh `1`, which gives even spacing.
+/// Returns nodes in depth-first order with children
 /// sorted by `taxon_id`. Empty input gives an empty layout. Returns an error when
 /// the tree has no single root or a branch length is invalid.
 pub fn layout_rectangular(
@@ -75,18 +80,22 @@ pub fn layout_rectangular(
     height: f64,
     alignment: TipAlignment,
     bands: TreeBands,
+    leaf_weights: &HashMap<String, f64>,
 ) -> Result<Vec<LayoutNode>, String> {
     if nodes.is_empty() {
         return Ok(Vec::new());
     }
     let topo = topology(nodes, alignment)?;
     let y_span = (height - 2.0 * PADDING_PX).max(0.0);
-    let y_by_id = spread_positions(&topo.order, &topo.children, |row, leaf_count| {
-        if leaf_count > 1 {
-            PADDING_PX + row as f64 / (leaf_count - 1) as f64 * y_span
-        } else {
-            height / 2.0
-        }
+    let leaf_order: Vec<&str> = topo
+        .order
+        .iter()
+        .copied()
+        .filter(|id| topo.children[id].is_empty())
+        .collect();
+    let positions = leaf_positions(&leaf_weight_vec(&leaf_order, leaf_weights));
+    let y_by_id = spread_positions(&topo.order, &topo.children, |row, _| {
+        PADDING_PX + positions.fractions[row] * y_span
     });
     let geometry = Geometry {
         x_by_id: horizontal_positions(nodes, &topo.depths, width, &bands),
@@ -163,6 +172,16 @@ pub fn rect_tree_vega(
         tick_label_px,
     );
     let font_size = options.tip_font_px(|| tip_font_size(tree_height, leaf_count));
+    let tip_states = leaf_tip_states(tree_nodes, &leaves);
+    let span_px = (tree_height - 2.0 * PADDING_PX).max(0.0);
+    let weights = resolve_leaf_weights(
+        &tip_states,
+        options.wedge_scale,
+        options.wedge_max_multiple,
+        span_px,
+        font_size,
+    );
+    let collapsed_ids = collapsed_leaf_ids(&tip_states);
     let cap_px = label_cap_px(options.tip_label_width, plot_width, AUTO_LABEL_SHARE);
     let labels = fit_tip_labels(tree_nodes, &leaves, font_size, cap_px);
     // Ticks sit below the lowest tip, so the tree reserves their space instead of the band.
@@ -184,6 +203,7 @@ pub fn rect_tree_vega(
         tree_height,
         options.alignment,
         bands.clone(),
+        &weights,
     )?;
     let links = link_rows(
         &rect_nodes,
@@ -213,6 +233,17 @@ pub fn rect_tree_vega(
             options.internal_full_names,
         );
         insert_internal_labels(&mut spec, rows, internal_px);
+    }
+    let wedges = rect_wedge_rows(
+        &rect_nodes,
+        &weights,
+        &collapsed_ids,
+        span_px,
+        &leaf_parent_points(&rect_nodes, tree_nodes),
+        &options.theme.wedge,
+    );
+    if !wedges.is_empty() {
+        insert_wedges(&mut spec, wedges);
     }
     category_marks(
         tree_nodes,
@@ -404,12 +435,13 @@ fn rect_tip_marks(
         .filter(|node| node.is_leaf)
         .filter_map(|node| {
             let text = labels.text.get(&node.taxon_id)?;
+            let tip_x = node.x;
             let x = if in_column {
-                let leader = leader_path((node.x, node.y), (label_x, node.y));
+                let leader = leader_path((tip_x, node.y), (label_x, node.y));
                 leaders.push(json!({ "d": leader, "colour": leader_colour }));
                 label_x
             } else {
-                node.x + LABEL_OFFSET_PX
+                tip_x + LABEL_OFFSET_PX
             };
             Some(json!({
                 "x": x,
@@ -779,6 +811,101 @@ pub(super) fn leaf_ids(nodes: &[TreeLayoutNode]) -> Vec<&str> {
         .collect()
 }
 
+/// Tip state of each leaf, read from its `treeNodes` entry.
+pub(super) fn leaf_tip_states<'a>(
+    tree_nodes: &Map<String, Value>,
+    leaves: &[&'a str],
+) -> Vec<(&'a str, LeafTip)> {
+    leaves
+        .iter()
+        .map(|taxon_id| {
+            let node = tree_nodes.get(*taxon_id);
+            let collapsed = node
+                .and_then(|value| value["collapsed"].as_bool())
+                .unwrap_or(false);
+            let match_count = node
+                .and_then(|value| value["matchCount"].as_f64())
+                .unwrap_or(0.0);
+            (
+                *taxon_id,
+                LeafTip {
+                    collapsed,
+                    match_count,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Taxon IDs of the leaves that stand for collapsed clades.
+pub(super) fn collapsed_leaf_ids(tips: &[(&str, LeafTip)]) -> HashSet<String> {
+    tips.iter()
+        .filter(|(_, tip)| tip.collapsed)
+        .map(|(taxon_id, _)| (*taxon_id).to_string())
+        .collect()
+}
+
+/// Leaf weights in `leaf_order`, with `1` for any leaf missing from `weights`.
+pub(super) fn leaf_weight_vec(leaf_order: &[&str], weights: &HashMap<String, f64>) -> Vec<f64> {
+    leaf_order
+        .iter()
+        .map(|taxon_id| weights.get(*taxon_id).copied().unwrap_or(1.0))
+        .collect()
+}
+
+/// Wedge rows for the collapsed leaves of a rectangular layout.
+///
+/// Each wedge spans the leaf's share of `span_px`, apexes at its parent's x and reaches the leaf's tip.
+pub(super) fn rect_wedge_rows(
+    rect_nodes: &[LayoutNode],
+    weights: &HashMap<String, f64>,
+    collapsed_ids: &HashSet<String>,
+    span_px: f64,
+    parent_points: &HashMap<String, (f64, f64)>,
+    colour: &str,
+) -> Vec<Value> {
+    if collapsed_ids.is_empty() {
+        return Vec::new();
+    }
+    let leaves: Vec<&LayoutNode> = rect_nodes.iter().filter(|node| node.is_leaf).collect();
+    let leaf_weights: Vec<f64> = leaves
+        .iter()
+        .map(|node| weights.get(&node.taxon_id).copied().unwrap_or(1.0))
+        .collect();
+    let halves = wedge_half_heights(&leaf_weights, span_px);
+    leaves
+        .iter()
+        .zip(halves)
+        .filter(|(node, _)| collapsed_ids.contains(&node.taxon_id))
+        .filter_map(|(node, half)| {
+            let (apex_x, _) = *parent_points.get(&node.taxon_id)?;
+            Some(wedge_row(apex_x, node.y, half, node.x - apex_x, colour))
+        })
+        .collect()
+}
+
+/// The position of each leaf's parent, keyed by leaf taxon id.
+///
+/// Leaves whose parent has no layout node are left out.
+pub(super) fn leaf_parent_points(
+    rect_nodes: &[LayoutNode],
+    tree_nodes: &Map<String, Value>,
+) -> HashMap<String, (f64, f64)> {
+    let parents = parent_by_child(tree_nodes);
+    let point_by_id: HashMap<&str, (f64, f64)> = rect_nodes
+        .iter()
+        .map(|node| (node.taxon_id.as_str(), (node.x, node.y)))
+        .collect();
+    rect_nodes
+        .iter()
+        .filter(|node| node.is_leaf)
+        .filter_map(|node| {
+            let parent_id = *parents.get(node.taxon_id.as_str())?;
+            Some((node.taxon_id.clone(), *point_by_id.get(parent_id)?))
+        })
+        .collect()
+}
+
 /// Tip labels that fit the label band, keyed by taxon id.
 pub(super) struct TipLabels {
     /// Truncated label text for each leaf that has room for a label.
@@ -902,6 +1029,7 @@ mod tests {
             HEIGHT as f64,
             TipAlignment::None,
             label_bands(),
+            &HashMap::new(),
         )
         .unwrap()
     }
@@ -1122,6 +1250,7 @@ mod tests {
             HEIGHT as f64,
             TipAlignment::None,
             label_bands(),
+            &HashMap::new(),
         )
         .unwrap_err();
 
@@ -1203,6 +1332,7 @@ mod tests {
             HEIGHT as f64,
             TipAlignment::Tips,
             label_bands(),
+            &HashMap::new(),
         )
         .unwrap();
 
@@ -1236,6 +1366,7 @@ mod tests {
             HEIGHT as f64,
             TipAlignment::Ultrametric,
             label_bands(),
+            &HashMap::new(),
         )
         .unwrap();
         let tips = layout_rectangular(
@@ -1244,6 +1375,7 @@ mod tests {
             HEIGHT as f64,
             TipAlignment::Tips,
             label_bands(),
+            &HashMap::new(),
         )
         .unwrap();
 
@@ -1355,6 +1487,55 @@ mod tests {
 
         let tips = spec["data"][1]["values"].as_array().unwrap();
         assert!(tips.is_empty());
+    }
+
+    #[test]
+    fn collapsed_tip_gets_wedge_and_label_clears_it() {
+        let tree_nodes = json!({
+            "root": {"scientific_name": "Root", "children": {"a": true, "b": true}},
+            "a": {"scientific_name": "Alpha", "children": {}, "branch_length": 1.0, "matchCount": 10},
+            "b": {"scientific_name": "Beta", "children": {}, "branch_length": 1.0, "collapsed": true, "matchCount": 500}
+        });
+        let map = tree_nodes.as_object().unwrap();
+
+        let spec = rect_tree_vega(
+            map,
+            WIDTH,
+            HEIGHT,
+            None,
+            None,
+            &[],
+            TreeRenderOptions::default(),
+        )
+        .unwrap();
+
+        let data = spec["data"].as_array().unwrap();
+        let wedges = data
+            .iter()
+            .find(|set| set["name"] == "wedges")
+            .expect("wedges data set")["values"]
+            .as_array()
+            .unwrap();
+        assert_eq!(wedges.len(), 1);
+        let tips = data[1]["values"].as_array().unwrap();
+        let label_x = |text: &str| {
+            tips.iter()
+                .find(|tip| tip["label"] == text)
+                .and_then(|tip| tip["x"].as_f64())
+                .unwrap()
+        };
+        assert_eq!(label_x("Beta"), label_x("Alpha"));
+
+        let apex_x: f64 = wedges[0]["d"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches('M')
+            .split(',')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(apex_x < label_x("Beta"));
     }
 
     #[test]

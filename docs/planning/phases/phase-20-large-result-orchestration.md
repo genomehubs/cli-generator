@@ -156,7 +156,7 @@ tree and scatter now. Map is deferred to a later phase.
   An ancestor of a target keeps spare slots for the target's direct children,
   so the target can open without exceeding the budget.
 - Ties are broken by taxon ID. Hidden children of a clade are merged into one
-  group tip (`parent_id`, `direct_descendant_count`, `species_count`).
+  group tip (`parent_id`, `direct_descendant_count`, `match_count`).
 - `tree_threshold` is parsed from the `treeThreshold` URL parameter and
   validated to be greater than 0 (`crates/genomehubs-query/src/report/mod.rs`,
   `crates/genomehubs-query/src/validation.rs`). In Rust the field is
@@ -172,8 +172,8 @@ tree and scatter now. Map is deferred to a later phase.
 - Value axes are computed on the full tree before collapsing, so collapsing does
   not change their range. Depths are computed before collapsing for the same reason.
 - Collapsed output: drawn taxon tips gain `collapsed`, `directDescendantCount` and
-  `speciesCount`. Hidden children are returned in `collapsedGroups` as
-  `{parentId, directDescendantCount, speciesCount}`.
+  `matchCount`. Hidden children are returned in `collapsedGroups` as
+  `{parentId, directDescendantCount, matchCount}`.
 - `collapse_monotypic` is a display convenience. It is not replaced by collapsing
   and may run before or after it.
 - Hit totals come from `track_total_hits: true`. Without it, ES caps the total at
@@ -194,29 +194,126 @@ Each collapsed node is a leaf in the response with:
 
 - `collapsed: true`, `rank`, and `taxonId` of the collapse root.
 - `directDescendantCount`: number of direct children collapsed into this node.
-- `speciesCount`: number of species under it.
+- `matchCount`: number of matching taxa under it. On the taxon index these are the
+  base query's rank-filtered taxa, which are species at species rank.
 - `minDistanceToTip` and `maxDistanceToTip`, for wedge width and depth.
 - One aggregate per requested display (counts, bands, stacked, heatmap). Each
   is computed from the same field and band definitions as the expanded
   leaves, so a collapsed node renders with the same legend.
+- Known gap (accepted, deferred): band totals count every species in a node's
+  lineage, including species with no genus-rank ancestor (for
+  example `Pezizomycotina sp. ARF18`, whose lineage has a "no rank" node that is
+  not in the tree). Those species are never under a presented genus, so a
+  collapsed node's bands can exceed the sum over its presented genera by a few
+  species. On Eukaryota → genus this affected 9 expanded parents, each by a few
+  species. Band totals for presented genera match Elasticsearch exactly. Fixing it
+  needs a genus-ancestor restriction on collapsed nodes only, applied after
+  collapse. The change is deferred; the docs explain the behaviour.
 - Member taxon IDs: not returned, only the count is. A separate query lists
   members when needed.
 
 **Display**
 
 - Tree: a collapsed tip is drawn as a wedge whose angular or vertical width is
-  scaled by `speciesCount`, or by `directDescendantCount` where that is the
+  scaled by `matchCount`, or by `directDescendantCount` where that is the
   intent. Expanded tips keep their current width.
+- Wedge sizing (decided):
+  - `wedge_scale`: `linear`, `sqrt` or `log10`, applied to the ratio of a
+    collapsed tip's `matchCount` to the median positive `matchCount` across
+    tips (`reference_count`). Collapsed weights are clamped to `[1, max]`. The
+    median is used because a mean over expanded tips gives a ratio of 1 when
+    every tip is collapsed. Default `sqrt`.
+  - `wedge_max_multiple`: the largest wedge, as a multiple of an expanded tip's
+    width. User settable. When unset, the dynamic maximum below applies.
+  - Dynamic maximum: when `wedge_max_multiple` is not set, derive it from the
+    collapsed and uncollapsed tip counts and the available space (plot height or
+    arc length divided by font size). The result is floored at
+    `DYNAMIC_MAX_FLOOR` (4.0) so collapsed wedges stay visible on crowded trees.
+    Expanded tips must keep a legible minimum width.
+  - Options are parsed in the Rust core (`tree_wedge.rs`, `tree_layout.rs`), not
+    in templates.
+- Leaf inset layout: leaves are spaced by their weights, so each leaf occupies a
+  slot whose width is its weight. Uniform trees therefore place leaves at
+  `(i + 0.5) / n` of the span, which moves the end leaves half a row inward from
+  the previous `i / (n - 1)` spacing. This is a visible change to rect output.
+- Collapsed clades draw a deep wedge: the final tip branch, from the parent node
+  out to the tip. Rect uses a wedge whose apex is at the parent x. Polar uses a
+  tapered wedge from the parent radius to the tip radius. Labels stay at the tip
+  and reserve no space for wedges. Ring has no inset: its arcs fill the sweep,
+  so the arc itself is the wedge.
+- API timeout: requests use `GENOMEHUBS_API_TIMEOUT_SECS` (default 300 s, was
+  30 s) so larger trees can be tested against a remote index.
+- Polar layouts fill the canvas. The Value and Axis bands are reserved only when
+  the legacy value axis is drawn (`TreeBands::without_value_band`).
+- Ring marks collapsed leaves with radial hatching, about 4 px apart
+  (`HATCH_SPACING_PX`). Density is unvalidated.
+- Collapsed tips take their values from their direct children, not their
+  ancestor. This is done in `tree_collapsed.rs` with one batched `parent` terms
+  query per chunk of 100 tips:
+  - Enum attributes (e.g. `assembly_level`): the earliest enum value present
+    wins, whatever the mode.
+  - Numeric attributes (e.g. `assembly_span`, `genome_size`): the tip gets a
+    `{min, max}` range and no error bars. Medians are not recomputed.
+  - Non-enum categories: `collapsed_category_mode` in the report YAML selects
+    `dominant` (default, most children, ties to the smaller value) or `mixed`
+    (a `mixed` label when more than one value is present).
+  - Limitation: only direct children are read. A tip whose children are
+    intermediate ranks without the attribute gets no value.
+  - Collapsed value tips draw a translucent range bar (alpha `0x59`) with a dot
+    at the midpoint. Collapsed count bars use the clade-wide counts and are drawn
+    like uncollapsed ones. Colours may be 8-digit `#rrggbbaa`. Collapsed bars
+    truncate to six digits before adding their own alpha.
+  - `show_ancestral_values` controls `source: ancestor` attributes on uncollapsed
+    tips. It is set at report level and can be overridden per value track. A
+    track setting wins over the report default. `descendant` values are always kept.
+  - Not done: `mixed` has no grey box, and numeric categories are deferred.
+- Ring and polar layouts use the same rule, with arc length in place of height.
+
+**Collapsed display rules (round 3, design)**
+
+Wedge bars should match ordinary bars. The current dot replacement is wrong.
+
+- Count bands (`count_filter`): same code path as uncollapsed tips. Presented
+  as bar, arc, dot, or ramp, as for non-wedge data.
+- Field values as bar or arc: follow the non-wedge path, with error bars from
+  `min` to `max`.
+  - Bar height is the smallest `<summary>_value`.
+  - A range is shown as the existing translucent alpha bar, extending to the
+    possible maximum.
+  - For arc, the translucent range bar is replaced by an arc.
+- Field values as dot: the core dot shows the smaller value. If there is a
+  range, a larger dot with alpha is drawn behind it, or as a ring, to show the
+  larger value.
+- Field values as ramp or heatmap: a collapsed tip shows one value. Option
+  `collapsed_values: mean | min | max | range`. Default `mean` for ramp and
+  heatmap. `range` is an error on these displays.
+- Field values, other displays: default `range`.
+- Categories: `collapsed_values: mode | range`. `range` (default) is an open
+  grey box, which is ambiguous. `mode` takes the most common category. For
+  numeric categories, `mode` falls back to max.
+- Ambiguous collapsed categories need an outline box, arc, or dot.
+- Categories support `display: dot`.
+- Dot overlap scaling respects `bar_gap_px`. At zero overlap there is spacing
+  between dots whenever `bar_gap_px > 0`.
+- Radial trees: wedges must radiate from the parent node's position on the
+  circle. The current alignment is wrong.
+- Tree branches use rounded line caps, so joins are not jagged.
+- Colours may be 8-digit hex (done).
+
+Decisions (round 3, confirmed by user):
+- `collapsed_values` is set per track, with the defaults above.
+- Dot overlap with `bar_gap_px > 0`: dots shrink to fit the slot minus the gap.
+- `display: dot` on categories: constant size, with colour giving the category.
 - Scatter, taxon index: an additional key, applied only when the point count
   exceeds `scatter_threshold`. It switches the overflow from binning to
   collapsing. Collapsed clades draw one marker at the summary value, sized by
-  `speciesCount`. The binning path is kept. Other indexes ignore the key and
+  `matchCount`. The binning path is kept. Other indexes ignore the key and
   always bin.
 
 **Tests**
 
 - Unit (Rust core): the expansion loop reaches the leaf target without
-  exceeding it, expands targets first, and conserves `speciesCount` between
+  exceeding it, expands targets first, and conserves `matchCount` between
   expanded leaves and collapsed nodes.
 - Unit: a polytomy with 5 000 children and one named target keeps the target
   expanded and collapses the rest.
@@ -229,6 +326,18 @@ Each collapsed node is a leaf in the response with:
 - Collapsing reduces the output a tree needs. Paging still applies to
   uncollapsed requests and to scatter raw points above the threshold.
 - Paging unit (ES hits) is unchanged.
+
+**Fetch strategy (implemented)**
+
+- Hybrid, chosen by total hit count. At or below `tree_lean_max_hits` (ES config,
+  default 20 000) the API pages the matching taxa once and builds the tree in
+  memory (`fetch_lean_tree`). Above it, the batched top-down planner runs
+  (`fetch_planned_tree`). Set `tree_lean_max_hits = 0` to force the planner.
+- Measured on Eukaryota → family (10 385 families): lean about 9 s, planner about
+  22–44 s, and both produce identical output. Lean at genus (139 042) takes about
+  303 s, which is why the cut-off exists.
+- The cut-off is configurable because production balance may change with
+  optimised code and less index lag.
 
 ## Suggested order
 

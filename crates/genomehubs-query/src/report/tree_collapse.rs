@@ -11,8 +11,8 @@ use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 /// A taxon with the fields needed to plan its collapse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollapseNode {
-    /// Species under this taxon. A species counts as 1.
-    pub species_count: u64,
+    /// Matching taxa under this taxon. A matching taxon counts as 1.
+    pub match_count: u64,
     /// Direct child taxon IDs.
     pub children: Vec<String>,
 }
@@ -25,13 +25,13 @@ pub enum CollapsedTip {
         taxon_id: String,
         collapsed: bool,
         direct_descendant_count: usize,
-        species_count: u64,
+        match_count: u64,
     },
     /// The undrawn direct children of `parent_id`, merged into one tip.
     Group {
         parent_id: String,
         direct_descendant_count: usize,
-        species_count: u64,
+        match_count: u64,
     },
 }
 
@@ -42,6 +42,15 @@ pub struct CollapsePlan {
     pub expanded: BTreeSet<String>,
     /// Drawn tips, sorted by taxon ID (group tips use their parent ID).
     pub tips: Vec<CollapsedTip>,
+}
+
+/// Outcome of one planning step over a partly fetched tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanStep {
+    /// Taxa whose direct children must be fetched before planning can finish.
+    NeedChildren(Vec<String>),
+    /// The finished plan.
+    Done(CollapsePlan),
 }
 
 type Priority = (bool, u64, Reverse<String>);
@@ -61,21 +70,57 @@ pub fn plan_collapse(
     target_ids: &[String],
     leaf_target: usize,
 ) -> Result<CollapsePlan, String> {
-    let root = lookup(nodes, root_id)?;
+    let fetched: HashSet<String> = nodes.keys().cloned().collect();
+    match plan_collapse_step(nodes, &fetched, root_id, target_ids, leaf_target)? {
+        PlanStep::Done(plan) => Ok(plan),
+        PlanStep::NeedChildren(ids) => Err(format!(
+            "children of {} taxa are not in the tree",
+            ids.len()
+        )),
+    }
+}
+
+/// Run one planning step over a tree whose children are fetched on demand.
+///
+/// `nodes` holds every taxon seen so far. `fetched` holds the taxa whose `children` are
+/// complete. Unfetched taxa carry only their species count. Returns `NeedChildren` as soon
+/// as a decision depends on an unfetched taxon, and the same plan as `plan_collapse` on the
+/// full tree once every needed taxon is fetched. Targets and their ancestors must already be
+/// fetched so that their path to the root is known.
+pub fn plan_collapse_step(
+    nodes: &HashMap<String, CollapseNode>,
+    fetched: &HashSet<String>,
+    root_id: &str,
+    target_ids: &[String],
+    leaf_target: usize,
+) -> Result<PlanStep, String> {
+    lookup(nodes, root_id)?;
+    if !fetched.contains(root_id) {
+        return Ok(PlanStep::NeedChildren(vec![root_id.to_string()]));
+    }
     let focus = focus_for(nodes, target_ids)?;
     let budget = leaf_target.max(1);
     let mut plan = CollapsePlan::default();
     let mut open = BinaryHeap::new();
-    offer(nodes, root_id, &focus, &mut open, &mut plan)?;
+    offer(nodes, root_id, &focus, fetched, &mut open, &mut plan)?;
     let mut tip_count = 1usize;
-    if root.children.is_empty() {
-        return finish(nodes, plan, open);
-    }
 
     while let Some(top) = open.pop() {
         let id = priority_id(&top).to_string();
+        if !fetched.contains(&id) {
+            return Ok(need_step(vec![id], &open, fetched));
+        }
         let node = lookup(nodes, &id)?;
         let ranked = ranked_children(nodes, node, &focus)?;
+        let unfetched_on_path: Vec<String> = ranked
+            .iter()
+            .map(priority_id)
+            .filter(|child| focus.on_path.contains(*child) && !fetched.contains(*child))
+            .map(str::to_string)
+            .collect();
+        if !unfetched_on_path.is_empty() {
+            return Ok(need_step(unfetched_on_path, &open, fetched));
+        }
         let available = (budget + 1).saturating_sub(tip_count);
         let path_children = ranked
             .iter()
@@ -96,14 +141,37 @@ pub fn plan_collapse(
         let (drawn, hidden) = ranked.split_at(shown);
         plan.expanded.insert(id.clone());
         for child in drawn {
-            offer(nodes, priority_id(child), &focus, &mut open, &mut plan)?;
+            offer(
+                nodes,
+                priority_id(child),
+                &focus,
+                fetched,
+                &mut open,
+                &mut plan,
+            )?;
         }
         if !hidden.is_empty() {
             plan.tips.push(group_tip(&id, hidden));
         }
         tip_count = tip_count - 1 + shown + usize::from(!hidden.is_empty());
     }
-    finish(nodes, plan, open)
+    finish(nodes, fetched, plan, open)
+}
+
+/// Ask for the children of `ids` plus every unfetched taxon still in the open queue.
+fn need_step(
+    mut ids: Vec<String>,
+    open: &BinaryHeap<Priority>,
+    fetched: &HashSet<String>,
+) -> PlanStep {
+    ids.extend(
+        open.iter()
+            .map(|entry| priority_id(entry).to_string())
+            .filter(|id| !fetched.contains(id)),
+    );
+    ids.sort();
+    ids.dedup();
+    PlanStep::NeedChildren(ids)
 }
 
 fn lookup<'a>(
@@ -148,7 +216,7 @@ fn focus_for(
 fn priority(id: &str, node: &CollapseNode, focus: &Focus) -> Priority {
     (
         focus.on_path.contains(id),
-        node.species_count,
+        node.match_count,
         Reverse(id.to_string()),
     )
 }
@@ -215,11 +283,12 @@ fn offer(
     nodes: &HashMap<String, CollapseNode>,
     id: &str,
     focus: &Focus,
+    fetched: &HashSet<String>,
     open: &mut BinaryHeap<Priority>,
     plan: &mut CollapsePlan,
 ) -> Result<(), String> {
     let node = lookup(nodes, id)?;
-    if node.children.is_empty() {
+    if fetched.contains(id) && node.children.is_empty() {
         plan.tips.push(taxon_tip(id, node));
     } else {
         open.push(priority(id, node, focus));
@@ -232,7 +301,7 @@ fn taxon_tip(id: &str, node: &CollapseNode) -> CollapsedTip {
         taxon_id: id.to_string(),
         collapsed: !node.children.is_empty(),
         direct_descendant_count: node.children.len(),
-        species_count: node.species_count,
+        match_count: node.match_count,
     }
 }
 
@@ -240,22 +309,29 @@ fn group_tip(parent_id: &str, hidden: &[Priority]) -> CollapsedTip {
     CollapsedTip::Group {
         parent_id: parent_id.to_string(),
         direct_descendant_count: hidden.len(),
-        species_count: hidden.iter().map(|child| child.1).sum(),
+        match_count: hidden.iter().map(|child| child.1).sum(),
     }
 }
 
 /// Draw the still-open clades as collapsed tips and sort the tips.
 fn finish(
     nodes: &HashMap<String, CollapseNode>,
+    fetched: &HashSet<String>,
     mut plan: CollapsePlan,
     open: BinaryHeap<Priority>,
-) -> Result<CollapsePlan, String> {
+) -> Result<PlanStep, String> {
+    if open
+        .iter()
+        .any(|entry| !fetched.contains(priority_id(entry)))
+    {
+        return Ok(need_step(Vec::new(), &open, fetched));
+    }
     for entry in open {
         let id = priority_id(&entry);
         plan.tips.push(taxon_tip(id, lookup(nodes, id)?));
     }
     plan.tips.sort_by(|a, b| tip_key(a).cmp(tip_key(b)));
-    Ok(plan)
+    Ok(PlanStep::Done(plan))
 }
 
 fn tip_key(tip: &CollapsedTip) -> &str {
@@ -269,9 +345,9 @@ fn tip_key(tip: &CollapsedTip) -> &str {
 mod tests {
     use super::*;
 
-    fn node(species_count: u64, children: &[&str]) -> CollapseNode {
+    fn node(match_count: u64, children: &[&str]) -> CollapseNode {
         CollapseNode {
-            species_count,
+            match_count,
             children: children.iter().map(|child| child.to_string()).collect(),
         }
     }
@@ -287,8 +363,8 @@ mod tests {
         plan.tips
             .iter()
             .map(|tip| match tip {
-                CollapsedTip::Taxon { species_count, .. }
-                | CollapsedTip::Group { species_count, .. } => *species_count,
+                CollapsedTip::Taxon { match_count, .. }
+                | CollapsedTip::Group { match_count, .. } => *match_count,
             })
             .sum()
     }
@@ -362,9 +438,133 @@ mod tests {
         assert_eq!(collapsed_taxon(&plan, "T"), None);
         assert!(plan.tips.iter().any(|tip| matches!(
             tip,
-            CollapsedTip::Group { parent_id, direct_descendant_count: 4995, species_count: 4995 }
+            CollapsedTip::Group { parent_id, direct_descendant_count: 4995, match_count: 4995 }
                 if parent_id == "R"
         )));
         assert_eq!(species_total(&plan), 5030);
+    }
+
+    /// Deterministic random tree: node `n{i}` has a parent with a smaller index.
+    fn random_tree(seed: u64, size: usize) -> HashMap<String, CollapseNode> {
+        let mut state = seed;
+        let mut next = move |modulus: usize| -> usize {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as usize) % modulus
+        };
+        let mut children: Vec<Vec<String>> = vec![Vec::new(); size];
+        for index in 1..size {
+            let parent = next(index);
+            children[parent].push(format!("n{index}"));
+        }
+        let mut species = vec![1u64; size];
+        for index in (0..size).rev() {
+            species[index] = children[index]
+                .iter()
+                .map(|child| species[child[1..].parse::<usize>().unwrap()])
+                .sum::<u64>()
+                .max(1);
+        }
+        (0..size)
+            .map(|index| {
+                let node = CollapseNode {
+                    match_count: species[index],
+                    children: children[index].clone(),
+                };
+                (format!("n{index}"), node)
+            })
+            .collect()
+    }
+
+    /// Insert a taxon's full record into the partial tree and mark its children as known.
+    fn fetch_into(
+        full: &HashMap<String, CollapseNode>,
+        partial: &mut HashMap<String, CollapseNode>,
+        fetched: &mut HashSet<String>,
+        id: &str,
+    ) {
+        assert!(fetched.insert(id.to_string()), "re-requested {id}");
+        let full_node = full[id].clone();
+        for child in &full_node.children {
+            partial
+                .entry(child.clone())
+                .or_insert_with(|| CollapseNode {
+                    match_count: full[child].match_count,
+                    children: Vec::new(),
+                });
+        }
+        partial.insert(id.to_string(), full_node);
+    }
+
+    /// Plan by fetching children whenever the planner asks, as the API driver will.
+    fn plan_by_fetching(
+        full: &HashMap<String, CollapseNode>,
+        targets: &[String],
+        leaf_target: usize,
+    ) -> CollapsePlan {
+        let parents: HashMap<&str, &str> = full
+            .iter()
+            .flat_map(|(parent, node)| {
+                node.children
+                    .iter()
+                    .map(move |child| (child.as_str(), parent.as_str()))
+            })
+            .collect();
+        let mut partial: HashMap<String, CollapseNode> = HashMap::new();
+        let mut fetched: HashSet<String> = HashSet::new();
+        for target in targets {
+            let mut ancestors = Vec::new();
+            let mut current = parents.get(target.as_str()).copied();
+            while let Some(id) = current {
+                ancestors.push(id.to_string());
+                current = parents.get(id).copied();
+            }
+            for id in ancestors.iter().rev() {
+                if !fetched.contains(id) {
+                    fetch_into(full, &mut partial, &mut fetched, id);
+                }
+            }
+            partial
+                .entry(target.clone())
+                .or_insert_with(|| CollapseNode {
+                    match_count: full[target].match_count,
+                    children: Vec::new(),
+                });
+        }
+        partial
+            .entry("n0".to_string())
+            .or_insert_with(|| CollapseNode {
+                match_count: full["n0"].match_count,
+                children: Vec::new(),
+            });
+        loop {
+            match plan_collapse_step(&partial, &fetched, "n0", targets, leaf_target).unwrap() {
+                PlanStep::Done(plan) => return plan,
+                PlanStep::NeedChildren(ids) => {
+                    assert!(!ids.is_empty());
+                    for id in ids {
+                        fetch_into(full, &mut partial, &mut fetched, &id);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_planning_matches_full_tree_plan() {
+        for seed in 0..40u64 {
+            let full = random_tree(seed, 60);
+            let targets = vec![format!("n{}", seed % 60)];
+            for leaf_target in [1usize, 3, 8, 20] {
+                let expected = plan_collapse(&full, "n0", &targets, leaf_target).unwrap();
+                let lazy = plan_by_fetching(&full, &targets, leaf_target);
+                assert_eq!(
+                    lazy, expected,
+                    "seed {seed}, target {}, budget {leaf_target}",
+                    targets[0]
+                );
+            }
+        }
     }
 }

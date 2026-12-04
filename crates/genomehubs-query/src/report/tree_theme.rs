@@ -49,6 +49,8 @@ pub struct TreeTheme {
     pub leader: String,
     /// Fill of rotated PhyloPic silhouettes.
     pub silhouette: String,
+    /// Fill of wedges that stand for collapsed clades.
+    pub wedge: String,
 }
 
 impl Default for TreeTheme {
@@ -78,6 +80,7 @@ impl TreeTheme {
             tree_lines: "#555555".into(),
             leader: "#999999".into(),
             silhouette: "#000000".into(),
+            wedge: "#9b9ca1".into(),
         }
     }
 
@@ -100,6 +103,7 @@ impl TreeTheme {
             tree_lines: "#bbbbbb".into(),
             leader: "#888888".into(),
             silhouette: "#ffffff".into(),
+            wedge: "#6b6d72".into(),
         }
     }
 
@@ -133,6 +137,7 @@ impl TreeTheme {
             "tree_lines" => &mut self.tree_lines,
             "leader" => &mut self.leader,
             "silhouette" => &mut self.silhouette,
+            "wedge" => &mut self.wedge,
             _ => return None,
         };
         Some(colour)
@@ -226,6 +231,7 @@ mod tests {
             &theme.tree_lines,
             &theme.leader,
             &theme.silhouette,
+            &theme.wedge,
         ]
         .into_iter()
         .map(String::as_str)

@@ -7,6 +7,7 @@
 
 use super::tree_ramp::RampColours;
 use super::tree_theme::TreeTheme;
+use super::tree_wedge::WedgeScale;
 use std::collections::{HashMap, HashSet};
 
 /// How tip positions are chosen for a tree report.
@@ -199,6 +200,18 @@ impl TreeBands {
             .fold(0.0, |total, band| total + band.px)
     }
 
+    /// Clear the width of every value band, for layouts that draw no value band.
+    pub fn without_value_band(mut self) -> Self {
+        for band in self
+            .bands
+            .iter_mut()
+            .filter(|band| band.kind == BandKind::Value)
+        {
+            band.px = 0.0;
+        }
+        self
+    }
+
     /// Total pixels of every band, from the tips to the outermost edge.
     pub fn total_px(&self) -> f64 {
         self.bands.iter().fold(0.0, |total, band| total + band.px)
@@ -317,6 +330,10 @@ pub struct TreeRenderOptions {
     pub internal_full_names: bool,
     /// Internal name font size in pixels; `None` keeps the tip label size.
     pub internal_font_size: Option<f64>,
+    /// How a collapsed tip's match count sizes its wedge.
+    pub wedge_scale: WedgeScale,
+    /// Largest wedge as a multiple of an expanded tip; `None` derives it from the space available.
+    pub wedge_max_multiple: Option<f64>,
     /// Colours for every tree mark that a track does not colour itself.
     pub theme: TreeTheme,
 }

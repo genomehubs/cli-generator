@@ -31,6 +31,7 @@ pub mod tree_stacked;
 pub mod tree_theme;
 pub mod tree_track;
 pub mod tree_value_axis;
+pub mod tree_wedge;
 
 pub use axis::{
     AxisOpts, AxisRole, AxisSpec, AxisSummary, DateInterval, Scale, SortMode, ValueType,
@@ -277,6 +278,13 @@ fn tree_render_options(
             "dot_overlap",
         )?)?,
         hide_tip_dots: false,
+        wedge_scale: tree_wedge::resolve_wedge_scale(
+            tree.get("wedge_scale").and_then(serde_json::Value::as_str),
+        )?,
+        wedge_max_multiple: tree_wedge::resolve_wedge_max_multiple(tree_layout::optional_number(
+            tree,
+            "wedge_max_multiple",
+        )?)?,
         theme: tree_theme::resolve(tree.get("theme"), theme_style)?,
     })
 }
@@ -415,6 +423,8 @@ fn dots_repeat_category_track(
 /// `tip_alignment` is `"none"` (default), `"tips"`, `"ultrametric"`, or `"labels"`. It applies to `"rect"`, `"circ"`, and `"radial"`.
 /// `band_order` is `["label", "value"]` (default) or `["value", "label"]`, the tip-side bands listed from the tips outward. It applies to `"rect"`, `"circ"`, and `"radial"`; `"ring"` has no tip labels.
 /// `label_orientation` is `"flip"` (default) or `"continuous"`. It applies to `"circ"`, `"radial"`, and `"ring"`.
+/// `wedge_scale` is `"sqrt"` (default), `"linear"`, or `"log10"`. It sizes a collapsed tip's wedge from the ratio of its `matchCount` to the mean expanded tip's `matchCount`.
+/// `wedge_max_multiple` caps a wedge at this multiple of an expanded tip's width. When unset, the cap is derived from the tip counts and the space available.
 /// `font_size` sets label size in pixels, and `font_scale` sets it as a share of the shorter canvas side. Set at most one.
 /// `axis_font_size` sets the tick label size in pixels for value and stacked tracks, and `legend_font_size` sets the legend label size in pixels. Both default to `11`.
 /// `gridline_width_px` sets the gridline stroke width in pixels (default `0.5`). `text_scale` multiplies every tree font size (default `1`).
@@ -3734,7 +3744,7 @@ mod tests {
             .iter()
             .map(|data| data["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["arcs", "labels"]);
+        assert_eq!(names, ["arcs", "labels", "hatches"]);
     }
 
     #[test]

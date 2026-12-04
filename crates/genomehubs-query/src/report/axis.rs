@@ -374,6 +374,9 @@ pub struct AxisSpec {
     pub summary: AxisSummary,
     pub value_type: ValueType,
     pub opts: AxisOpts,
+    /// Per-track override of the report-level `show_ancestral_values` flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_ancestral_values: Option<bool>,
 }
 
 impl AxisSpec {
@@ -393,6 +396,7 @@ impl AxisSpec {
                 scale: default_scale,
                 ..Default::default()
             },
+            show_ancestral_values: None,
         }
     }
 
@@ -484,6 +488,8 @@ pub struct AxisInput {
     pub values: Option<Vec<AxisValueInput>>,
     /// Interior gridlines across a numeric value axis (default: `1`, one midpoint gridline).
     pub gridlines: Option<usize>,
+    /// Show ancestrally filled values for this field, overriding the report-level flag.
+    pub show_ancestral_values: Option<bool>,
 }
 
 impl AxisInput {
@@ -528,6 +534,7 @@ impl AxisInput {
                 labels: None,
                 gridlines: self.gridlines,
             },
+            show_ancestral_values: self.show_ancestral_values,
         }
     }
 }
