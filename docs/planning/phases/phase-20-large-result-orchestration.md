@@ -254,9 +254,10 @@ Each collapsed node is a leaf in the response with:
     wins, whatever the mode.
   - Numeric attributes (e.g. `assembly_span`, `genome_size`): the tip gets a
     `{min, max}` range and no error bars. Medians are not recomputed.
-  - Non-enum categories: `collapsed_category_mode` in the report YAML selects
-    `dominant` (default, most children, ties to the smaller value) or `mixed`
-    (a `mixed` label when more than one value is present).
+  - Non-enum categories: the API writes the dominant child label (most children,
+    ties to the smaller value) into `cat`, and sets `catMixed: {field: true}` when
+    more than one value is present. The choice between colours is made by the
+    renderer through the track's `collapsed_values` (see round 3).
   - Limitation: only direct children are read. A tip whose children are
     intermediate ranks without the attribute gets no value.
   - Collapsed value tips draw a translucent range bar (alpha `0x59`) with a dot
@@ -266,7 +267,7 @@ Each collapsed node is a leaf in the response with:
   - `show_ancestral_values` controls `source: ancestor` attributes on uncollapsed
     tips. It is set at report level and can be overridden per value track. A
     track setting wins over the report default. `descendant` values are always kept.
-  - Not done: `mixed` has no grey box, and numeric categories are deferred.
+  - Numeric categories are deferred (covered by heatmap and ramp tracks).
 - Ring and polar layouts use the same rule, with arc length in place of height.
 
 **Collapsed display rules (round 3, design)**
@@ -285,14 +286,21 @@ Wedge bars should match ordinary bars. The current dot replacement is wrong.
   range, a larger dot with alpha is drawn behind it, or as a ring, to show the
   larger value.
 - Field values as ramp or heatmap: a collapsed tip shows one value. Option
-  `collapsed_values: mean | min | max | range`. Default `mean` for ramp and
-  heatmap. `range` is an error on these displays.
+  `collapsed_values: midpoint | min | max | range`. Default `midpoint` for ramp and
+  heatmap. `range` is an error on these displays. Implemented per value track
+  (`tree_bar_track.rs`, `parse_collapsed_values`); `midpoint` replaces the
+  earlier `mean` name.
 - Field values, other displays: default `range`.
-- Categories: `collapsed_values: mode | range`. `range` (default) is an open
-  grey box, which is ambiguous. `mode` takes the most common category. For
-  numeric categories, `mode` falls back to max.
-- Ambiguous collapsed categories need an outline box, arc, or dot.
-- Categories support `display: dot`.
+- Categories: `collapsed_values: range | mode`, per category track. Default
+  `range`. A mixed collapsed tip (`catMixed`) under `range` is drawn as an open
+  grey outline (bar or arc) or a grey ring (dot). Under `mode`, the dominant
+  colour is drawn with no outline. Categories support `display: bar | dot`
+  (`arc` is an alias for `bar`).
+- Implemented in `tree_bar_track.rs` (`CategoryCollapsed`, `category_cell`,
+  `add_category_track`) and `tree_dot.rs` (`ring_mark`). Outline geometry is
+  `ValueBand::outline_path` in `tree_bars.rs`.
+- Open: the mixed outline is drawn on tree tip tracks only. The axis `cat`
+  path does not draw it.
 - Dot overlap scaling respects `bar_gap_px`. At zero overlap there is spacing
   between dots whenever `bar_gap_px > 0`.
 - Radial trees: wedges must radiate from the parent node's position on the

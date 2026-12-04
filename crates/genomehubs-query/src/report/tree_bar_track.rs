@@ -12,18 +12,28 @@ use serde_json::{json, Map, Value};
 use super::palette::is_hex_colour;
 use super::plot_spec::AxisMeta;
 use super::tree_bars::{
-    add_ramp_legend, value_band_px, value_marks_styled, AxisStyle, GridlineStyle, ValueBand,
-    RAMP_SCALE,
+    add_ramp_legend, path_mark, slot_band, value_band_px, value_marks_styled, AxisStyle,
+    GridlineStyle, ValueBand, RAMP_SCALE,
 };
 use super::tree_category::{field_colour, insert_layer, node_colour};
+use super::tree_dot::{band_centre, dot_mark, dot_row, max_radius_px, ring_mark};
 use super::tree_layout::{
-    parse_bar_gap_px, parse_error_bar_width, ErrorBarWidth, TreeRenderOptions, ValueDisplay,
+    parse_bar_gap_px, parse_error_bar_width, CollapsedValues, ErrorBarWidth, TreeRenderOptions,
+    ValueDisplay,
 };
 use super::tree_track::{entry_field, parse_width_px, TrackInputs, DEFAULT_TRACK_WIDTH_PX};
 use super::tree_value_axis::with_explicit_ticks;
 
 /// Vega data name prefix of category track cells; the track index is appended.
 const DATA_CATEGORY: &str = "categoryTrack";
+/// Suffix appended to a category track's data name for its open (ambiguous) cells.
+const DATA_CATEGORY_OPEN: &str = "Open";
+/// Node key holding each collapsed field's mixed-category flags.
+const CAT_MIXED_KEY: &str = "catMixed";
+/// Grey drawn for an ambiguous collapsed category, as an open outline or ring.
+const AMBIGUOUS_COLOUR: &str = "#9e9e9e";
+/// Stroke width in pixels of an ambiguous collapsed category outline.
+const AMBIGUOUS_OUTLINE_PX: f64 = 1.0;
 /// Suffix prefix for value track marks; the track index is appended.
 const VALUE_SUFFIX: &str = "Track";
 
@@ -64,6 +74,8 @@ pub struct ValueTrack {
     pub(super) error_bar_width: Option<ErrorBarWidth>,
     /// Gap in pixels between this track's bars or arcs; `None` inherits the tree-level `bar_gap_px`.
     pub(super) bar_gap_px: Option<f64>,
+    /// Which value a collapsed tip's solid mark shows; resolved from `collapsed_values`.
+    pub(super) collapsed_values: CollapsedValues,
     /// Ticks the axis draws for this track.
     pub(super) ticks: TickSpec,
     /// How the gridlines are drawn.
@@ -105,6 +117,54 @@ pub struct CategoryTrack {
     pub(super) colour: TrackColour,
     /// Gap in pixels between this track's cells; `None` inherits the tree-level `bar_gap_px`.
     pub(super) bar_gap_px: Option<f64>,
+    /// Mark drawn for each tip: a bar cell or a dot.
+    pub(super) display: CategoryCellDisplay,
+    /// How a collapsed tip with mixed categories is drawn.
+    pub(super) collapsed_values: CategoryCollapsed,
+}
+
+/// How a collapsed tip's category is drawn when its children disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CategoryCollapsed {
+    /// An open grey outline (or ring for dots) when the children are mixed; the dominant colour otherwise.
+    #[default]
+    Range,
+    /// The dominant category's colour, whether or not the children are mixed.
+    Mode,
+}
+
+/// Read a category track's `collapsed_values`: `"range"` (the default) or `"mode"`.
+fn parse_category_collapsed(config: &Value) -> Result<CategoryCollapsed, String> {
+    match optional_str(config, "collapsed_values")? {
+        None | Some("range") => Ok(CategoryCollapsed::Range),
+        Some("mode") => Ok(CategoryCollapsed::Mode),
+        Some(other) => Err(format!(
+            "category track collapsed_values must be \"range\" or \"mode\", got \"{other}\""
+        )),
+    }
+}
+
+/// The mark a category track draws for each tip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CategoryCellDisplay {
+    /// A cell across the tip's band, or its wedge slot on a collapsed tip.
+    #[default]
+    Bar,
+    /// A dot at the single-tip size, coloured by category.
+    Dot,
+}
+
+/// Read a category track's `display`: `"bar"` (the default, also spelt `"arc"`) or `"dot"`.
+///
+/// Categories have no arc geometry beyond the band, so `"arc"` draws the same cells as `"bar"`.
+fn parse_category_display(config: &Value) -> Result<CategoryCellDisplay, String> {
+    match optional_str(config, "display")? {
+        None | Some("bar") | Some("arc") => Ok(CategoryCellDisplay::Bar),
+        Some("dot") => Ok(CategoryCellDisplay::Dot),
+        Some(other) => Err(format!(
+            "category track display must be \"bar\", \"arc\", or \"dot\", got \"{other}\""
+        )),
+    }
 }
 
 /// Read a value track from `config`: optional `display`, `width_px`, `colour`, `bar_gap_px`,
@@ -129,10 +189,32 @@ pub(super) fn parse_value_track(
         colour: parse_track_colour(config, palette_colour)?,
         error_bar_width: parse_error_bar_width(config)?,
         bar_gap_px: parse_bar_gap_px(config)?,
+        collapsed_values: parse_collapsed_values(config, display)?,
         ticks: parse_ticks(config)?,
         gridlines: GridlineStyle::parse(optional_str(config, "gridlines")?)?,
         axis: None,
     })
+}
+
+/// Read `collapsed_values` for a value track: `"range"` (the default for bars, arcs, and dots),
+/// `"min"`, `"max"`, or `"midpoint"` (the default for ramps).
+///
+/// A ramp cannot show a range, so `"range"` on a ramp is rejected.
+fn parse_collapsed_values(
+    config: &Value,
+    display: ValueDisplay,
+) -> Result<CollapsedValues, String> {
+    let Some(name) = optional_str(config, "collapsed_values")? else {
+        return Ok(match display {
+            ValueDisplay::Ramp => CollapsedValues::Midpoint,
+            _ => CollapsedValues::Range,
+        });
+    };
+    let mode = CollapsedValues::parse(name)?;
+    if display == ValueDisplay::Ramp && mode == CollapsedValues::Range {
+        return Err("ramp value track collapsed_values cannot be \"range\"".to_string());
+    }
+    Ok(mode)
 }
 
 /// Read `ticks`: absent or null keeps the axis's own ticks, an empty list hides them, and a
@@ -159,7 +241,7 @@ fn parse_ticks(config: &Value) -> Result<TickSpec, String> {
         .map(TickSpec::Values)
 }
 
-/// Read a category track from `config`: optional `width_px` and `colour`.
+/// Read a category track from `config`: optional `display`, `width_px`, and `colour`.
 ///
 /// `palette_colour` is the colour used when `colour` is `"palette"`. A `values` list is
 /// applied by the API, which resolves aliases into the labels this track draws, so it is
@@ -173,6 +255,8 @@ pub(super) fn parse_category_track(
         width_px: optional_width_px(config, "category track")?,
         colour: parse_track_colour(config, palette_colour)?,
         bar_gap_px: parse_bar_gap_px(config)?,
+        display: parse_category_display(config)?,
+        collapsed_values: parse_category_collapsed(config)?,
     })
 }
 
@@ -288,6 +372,8 @@ pub(super) fn add_value_track(
         error_bar_width: track
             .error_bar_width
             .unwrap_or(inputs.options.error_bar_width),
+        bar_gap_px: track.bar_gap_px.or(inputs.options.bar_gap_px),
+        collapsed_values: track.collapsed_values,
         ..inputs.options.clone()
     };
     let suffix = format!("{VALUE_SUFFIX}{index}");
@@ -316,7 +402,10 @@ pub(super) fn add_value_track(
     }
 }
 
-/// Add a category track's cells for the tips in `band`; a tip with no colour gets no cell.
+/// Add a category track's marks for the tips in `band`; a tip with no colour gets no mark.
+///
+/// A `bar` cell fills the tip's band, or its wedge slot on a collapsed tip. A `dot` is the
+/// single-tip size wherever it sits, so a collapsed tip never draws a larger dot.
 pub(super) fn add_category_track(
     spec: &mut Value,
     inputs: &TrackInputs,
@@ -325,25 +414,141 @@ pub(super) fn add_category_track(
     index: usize,
 ) {
     let data_name = format!("{DATA_CATEGORY}{index}");
-    let rows: Vec<Value> = inputs
+    let open_name = format!("{data_name}{DATA_CATEGORY_OPEN}");
+    match track.display {
+        CategoryCellDisplay::Bar => {
+            insert_layer(
+                spec,
+                &data_name,
+                category_cell_rows(inputs, band, track, false),
+                band.region_mark(&data_name),
+                usize::MAX,
+            );
+            let open_rows = category_cell_rows(inputs, band, track, true);
+            if !open_rows.is_empty() {
+                insert_layer(
+                    spec,
+                    &open_name,
+                    open_rows,
+                    path_mark(&open_name),
+                    usize::MAX,
+                );
+            }
+        }
+        CategoryCellDisplay::Dot => {
+            insert_layer(
+                spec,
+                &data_name,
+                category_dot_rows(inputs, band, track, false),
+                dot_mark(&data_name),
+                usize::MAX,
+            );
+            let open_rows = category_dot_rows(inputs, band, track, true);
+            if !open_rows.is_empty() {
+                insert_layer(
+                    spec,
+                    &open_name,
+                    open_rows,
+                    ring_mark(&open_name),
+                    usize::MAX,
+                );
+            }
+        }
+    }
+}
+
+/// A tip's category colour and whether it is drawn as an open, ambiguous mark.
+struct CategoryCell {
+    colour: String,
+    outlined: bool,
+}
+
+/// The category cell for `taxon_id`, or `None` when the tip has no colour.
+///
+/// A collapsed tip is outlined when `collapsed_values` is `range` and its children disagree.
+fn category_cell(
+    inputs: &TrackInputs,
+    taxon_id: &str,
+    track: &CategoryTrack,
+) -> Option<CategoryCell> {
+    let colour = category_track_colour(inputs.tree_nodes, taxon_id, track)?;
+    let outlined = track.collapsed_values == CategoryCollapsed::Range
+        && is_mixed_category(inputs.tree_nodes, taxon_id, &track.field);
+    Some(CategoryCell { colour, outlined })
+}
+
+/// Whether a collapsed tip's children disagree on `field`, from its `catMixed` flag.
+fn is_mixed_category(tree_nodes: &Map<String, Value>, taxon_id: &str, field: &str) -> bool {
+    tree_nodes
+        .get(taxon_id)
+        .and_then(|node| node.get(CAT_MIXED_KEY))
+        .and_then(|mixed| mixed.get(field))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Cell rows for a category track's bars: each tip's cell, sized to its wedge slot when collapsed.
+///
+/// `outlined` selects the ambiguous cells, drawn as a grey outline, or the solid ones.
+fn category_cell_rows(
+    inputs: &TrackInputs,
+    band: ValueBand,
+    track: &CategoryTrack,
+    outlined: bool,
+) -> Vec<Value> {
+    let gap_px = track.bar_gap_px.or(inputs.options.bar_gap_px);
+    inputs
         .tips
         .iter()
         .filter_map(|(taxon_id, tip)| {
-            let colour = category_track_colour(inputs.tree_nodes, taxon_id, track)?;
+            let cell = category_cell(inputs, taxon_id, track)?;
+            if cell.outlined != outlined {
+                return None;
+            }
+            let slot_px = inputs.options.tip_slots.get(*taxon_id).copied();
+            let shape = slot_band(band, slot_px, gap_px);
+            if outlined {
+                return Some(json!({
+                    "path": shape.outline_path(*tip, 0.0, shape.band_px),
+                    "colour": AMBIGUOUS_COLOUR,
+                    "width": AMBIGUOUS_OUTLINE_PX,
+                }));
+            }
             Some(json!({
-                "path": band.region_path(*tip, 0.0, band.band_px),
-                "colour": colour,
-                "width": band.thickness_px,
+                "path": shape.region_path(*tip, 0.0, shape.band_px),
+                "colour": cell.colour,
+                "width": shape.thickness_px,
             }))
         })
-        .collect();
-    insert_layer(
-        spec,
-        &data_name,
-        rows,
-        band.region_mark(&data_name),
-        usize::MAX,
-    );
+        .collect()
+}
+
+/// Dot rows for a category track: every tip's dot at the single-tip radius, centred in the band.
+///
+/// `outlined` selects the ambiguous dots, drawn as a grey ring, or the solid ones.
+fn category_dot_rows(
+    inputs: &TrackInputs,
+    band: ValueBand,
+    track: &CategoryTrack,
+    outlined: bool,
+) -> Vec<Value> {
+    let radius_px = max_radius_px(band, inputs.options.dot_overlap());
+    inputs
+        .tips
+        .iter()
+        .filter_map(|(taxon_id, tip)| {
+            let cell = category_cell(inputs, taxon_id, track)?;
+            if cell.outlined != outlined {
+                return None;
+            }
+            let colour = if outlined {
+                AMBIGUOUS_COLOUR.to_string()
+            } else {
+                cell.colour
+            };
+            Some(dot_row(band_centre(band, *tip), radius_px, &colour))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -800,5 +1005,139 @@ mod tests {
                 ticks: true,
             }
         );
+    }
+
+    #[test]
+    fn collapsed_values_defaults_by_display_and_rejects_range_on_ramp() {
+        let bar = parse_collapsed_values(&json!({}), ValueDisplay::Bar).unwrap();
+        let ramp = parse_collapsed_values(&json!({}), ValueDisplay::Ramp).unwrap();
+        assert_eq!(bar, CollapsedValues::Range);
+        assert_eq!(ramp, CollapsedValues::Midpoint);
+        let ramp_range = json!({"collapsed_values": "range"});
+        assert!(parse_collapsed_values(&ramp_range, ValueDisplay::Ramp).is_err());
+        let bar_mean = json!({"collapsed_values": "mean"});
+        assert!(parse_collapsed_values(&bar_mean, ValueDisplay::Bar).is_err());
+    }
+
+    #[test]
+    fn category_display_accepts_bar_arc_and_dot_only() {
+        assert_eq!(
+            parse_category_display(&json!({})).unwrap(),
+            CategoryCellDisplay::Bar
+        );
+        assert_eq!(
+            parse_category_display(&json!({"display": "arc"})).unwrap(),
+            CategoryCellDisplay::Bar
+        );
+        assert_eq!(
+            parse_category_display(&json!({"display": "dot"})).unwrap(),
+            CategoryCellDisplay::Dot
+        );
+        assert!(parse_category_display(&json!({"display": "ramp"})).is_err());
+    }
+
+    /// Tree where `a` is a collapsed tip with mixed children and `c` is a single-category tip.
+    fn mixed_tree_nodes() -> Map<String, Value> {
+        json!({
+            "a": {"catLabels": {"rank": "genus"}, "catMixed": {"rank": true}, "fieldColours": {"rank": "#ff0000"}},
+            "c": {"fieldColours": {"rank": "#00ff00"}}
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    fn layer_names(spec: &Value) -> Vec<String> {
+        spec["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn category_collapsed_values_defaults_to_range_and_rejects_unknown() {
+        let default = parse_category_track(&json!({"field": "rank"}), PALETTE_COLOUR).unwrap();
+        assert_eq!(default.collapsed_values, CategoryCollapsed::Range);
+        let mode = parse_category_track(
+            &json!({"field": "rank", "collapsed_values": "mode"}),
+            PALETTE_COLOUR,
+        )
+        .unwrap();
+        assert_eq!(mode.collapsed_values, CategoryCollapsed::Mode);
+        assert!(parse_category_track(
+            &json!({"field": "rank", "collapsed_values": "mean"}),
+            PALETTE_COLOUR
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn mixed_collapsed_category_is_an_open_grey_outline_under_range() {
+        let nodes = mixed_tree_nodes();
+        let tip_points = tips();
+        let track = parse_category_track(&json!({"field": "rank"}), PALETTE_COLOUR).unwrap();
+        let inputs = TrackInputs {
+            tree_nodes: &nodes,
+            tips: &tip_points,
+            options: &TreeRenderOptions::default(),
+        };
+        let mut spec = empty_spec();
+        add_category_track(&mut spec, &inputs, band(), &track, 0);
+        let solid = data_rows(&spec, "categoryTrack0");
+        let open = data_rows(&spec, "categoryTrack0Open");
+        assert_eq!(solid.len(), 1);
+        assert_eq!(solid[0]["colour"], "#00ff00");
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0]["colour"], AMBIGUOUS_COLOUR);
+        assert!(open[0]["path"].as_str().unwrap().ends_with('Z'));
+    }
+
+    #[test]
+    fn mode_draws_the_dominant_colour_and_no_open_layer() {
+        let nodes = mixed_tree_nodes();
+        let tip_points = tips();
+        let track = parse_category_track(
+            &json!({"field": "rank", "collapsed_values": "mode"}),
+            PALETTE_COLOUR,
+        )
+        .unwrap();
+        let inputs = TrackInputs {
+            tree_nodes: &nodes,
+            tips: &tip_points,
+            options: &TreeRenderOptions::default(),
+        };
+        let mut spec = empty_spec();
+        add_category_track(&mut spec, &inputs, band(), &track, 0);
+        let rows = data_rows(&spec, "categoryTrack0");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["colour"], "#ff0000");
+        assert!(!layer_names(&spec).contains(&"categoryTrack0Open".to_string()));
+    }
+
+    #[test]
+    fn mixed_collapsed_category_dot_is_a_grey_ring_under_range() {
+        let nodes = mixed_tree_nodes();
+        let tip_points = tips();
+        let track =
+            parse_category_track(&json!({"field": "rank", "display": "dot"}), PALETTE_COLOUR)
+                .unwrap();
+        let inputs = TrackInputs {
+            tree_nodes: &nodes,
+            tips: &tip_points,
+            options: &TreeRenderOptions::default(),
+        };
+        let mut spec = empty_spec();
+        add_category_track(&mut spec, &inputs, band(), &track, 0);
+        let open = data_rows(&spec, "categoryTrack0Open");
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0]["colour"], AMBIGUOUS_COLOUR);
+        let marks = spec["marks"].as_array().unwrap();
+        let ring = marks
+            .iter()
+            .find(|mark| mark["from"]["data"] == "categoryTrack0Open")
+            .unwrap();
+        assert!(ring["encode"]["enter"]["fill"]["value"].is_null());
     }
 }

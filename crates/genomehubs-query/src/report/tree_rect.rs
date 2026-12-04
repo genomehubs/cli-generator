@@ -25,7 +25,8 @@ use super::tree_track::{
     add_tracks, draws_axis, legacy_value_axis, track_widths, TrackInputs, TreeTrack,
 };
 use super::tree_wedge::{
-    insert_wedges, leaf_positions, resolve_leaf_weights, wedge_half_heights, wedge_row, LeafTip,
+    insert_wedges, leaf_positions, resolve_leaf_weights, tip_slot_px, wedge_half_heights,
+    wedge_row, LeafTip,
 };
 
 /// Pixel margin between the plot edge and the outermost root, tips, and label band.
@@ -182,6 +183,11 @@ pub fn rect_tree_vega(
         font_size,
     );
     let collapsed_ids = collapsed_leaf_ids(&tip_states);
+    let (_, tip_slots) = tip_slot_px(&tip_states, &weights, span_px);
+    let options = TreeRenderOptions {
+        tip_slots,
+        ..options
+    };
     let cap_px = label_cap_px(options.tip_label_width, plot_width, AUTO_LABEL_SHARE);
     let labels = fit_tip_labels(tree_nodes, &leaves, font_size, cap_px);
     // Ticks sit below the lowest tip, so the tree reserves their space instead of the band.
@@ -493,7 +499,8 @@ pub(super) fn tree_vega_spec(
                 "encode": {"enter": {
                     "path": {"field": "d"},
                     "stroke": {"field": "colour"},
-                    "strokeWidth": {"value": sizes.line_px}
+                    "strokeWidth": {"value": sizes.line_px},
+                    "strokeCap": {"value": "round"}
                 }}
             },
             {

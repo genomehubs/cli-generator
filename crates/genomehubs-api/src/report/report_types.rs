@@ -39,9 +39,7 @@ use crate::report::field::{
 };
 use crate::report::filter_expr::{attribute_conjunction_to_es_query, CacheRef};
 use crate::report::pipeline::{Pipeline, ReportContext, ScaleStep};
-use crate::report::tree_collapsed::{
-    self, fetch_child_summaries, CategoryMode, CategorySummary, ChildField, ChildSummary,
-};
+use crate::report::tree_collapsed::{self, fetch_child_summaries, ChildField, ChildSummary};
 use crate::AppState;
 use genomehubs_query::report::plot_spec::AxisMeta;
 use genomehubs_query::report::tree_track;
@@ -925,7 +923,6 @@ pub async fn run_tree_report(
     };
 
     let leaf_target = tree_leaf_target(report_config, MAX_TREE_NODES);
-    let category_mode = collapsed_category_mode(report_config)?;
     let include_ancestral = show_ancestral_values(report_config);
 
     // --- Step 1: Find LCA ---
@@ -1204,7 +1201,6 @@ pub async fn run_tree_report(
         &plan,
         &attribute_specs,
         &cats,
-        category_mode,
     )
     .await?;
     let collapsed_groups = apply_collapse_plan(&mut tree_nodes, &plan);
@@ -2517,17 +2513,6 @@ fn tree_leaf_target(report_config: &serde_yaml::Value, max_nodes: usize) -> usiz
     requested.min(max_nodes)
 }
 
-/// Read `collapsed_category_mode` from the report config; defaults to `dominant`.
-fn collapsed_category_mode(report_config: &serde_yaml::Value) -> Result<CategoryMode, String> {
-    match report_config
-        .get("collapsed_category_mode")
-        .and_then(serde_yaml::Value::as_str)
-    {
-        Some(value) => CategoryMode::parse(value),
-        None => Ok(CategoryMode::Dominant),
-    }
-}
-
 /// Plan which tips to draw and which to collapse, without changing the tree.
 fn plan_tree_collapse(
     tree_nodes: &std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
@@ -2599,12 +2584,10 @@ async fn apply_collapsed_summaries(
     plan: &CollapsePlan,
     tree_field_specs: &[AxisSpec],
     cats: &CatBindings,
-    mode: CategoryMode,
 ) -> Result<u64, String> {
     let collapsed_ids = collapsed_tip_ids(plan);
     let fields = child_summary_fields(cats, tree_field_specs, &state.cache);
-    let (summaries, took) =
-        fetch_child_summaries(state, index, &collapsed_ids, &fields, mode).await?;
+    let (summaries, took) = fetch_child_summaries(state, index, &collapsed_ids, &fields).await?;
     for tip_id in &collapsed_ids {
         let Some(tip) = tree_nodes.get_mut(tip_id) else {
             continue;
@@ -2618,9 +2601,10 @@ async fn apply_collapsed_summaries(
 /// Replace a collapsed tip's own category and values with those summarised from its children.
 ///
 /// Its own `cat`, `catLabels` and value fields describe one species, not the clade, so they are
-/// dropped. Count band fields are kept. Numeric attributes become `{min, max, display_value}`, where
-/// `display_value` is the range midpoint, and categorical attributes that are mixed among children
-/// get the label `mixed`.
+/// dropped. Count band fields are kept. Categorical attributes take the dominant child label, and
+/// `catMixed` flags those whose children disagree. Numeric attributes become `{value_min, value_max,
+/// display_value, min, max}`: `value_min`/`value_max` span the children's `_value`s, `display_value`
+/// is their midpoint, and `min`/`max` span the children's own attribute extents.
 fn set_collapsed_summary(
     tip: &mut serde_json::Map<String, Value>,
     summaries: &std::collections::HashMap<String, ChildSummary>,
@@ -2629,19 +2613,20 @@ fn set_collapsed_summary(
 ) {
     tip.remove("cat");
     tip.remove("catLabels");
+    tip.remove("catMixed");
     let child_doc = json!({
         "attributes": summaries
             .iter()
-            .filter_map(|(field, summary)| match &summary.category {
-                Some(CategorySummary::Value(value)) => Some(json!({ "key": field, "keyword_value": value })),
-                _ => None,
+            .filter_map(|(field, summary)| {
+                let category = summary.category.as_ref()?;
+                Some(json!({ "key": field, "keyword_value": category.value }))
             })
             .collect::<Vec<Value>>()
     });
     if let Some(label) = cats
         .axis
         .as_ref()
-        .and_then(|axis| summary_cat_label(&child_doc, axis, summaries))
+        .and_then(|axis| resolve_binned_cat_label(&child_doc, axis))
     {
         tip.insert("cat".to_string(), json!(label));
     }
@@ -2649,12 +2634,16 @@ fn set_collapsed_summary(
         .tracks
         .iter()
         .filter_map(|binning| {
-            let label = summary_cat_label(&child_doc, binning, summaries)?;
+            let label = resolve_binned_cat_label(&child_doc, binning)?;
             Some((binning.field.clone(), json!(label)))
         })
         .collect();
     if !labels.is_empty() {
         tip.insert("catLabels".to_string(), Value::Object(labels));
+    }
+    let mixed = mixed_category_fields(cats, summaries);
+    if !mixed.is_empty() {
+        tip.insert("catMixed".to_string(), Value::Object(mixed));
     }
 
     let fields = tip.entry("fields").or_insert_with(|| json!({}));
@@ -2663,31 +2652,51 @@ fn set_collapsed_summary(
             fields.remove(&spec.field);
         }
         for (field, summary) in summaries {
-            if let Some((min, max)) = summary.range {
-                let midpoint = (min + max) / 2.0;
-                fields.insert(
-                    field.clone(),
-                    json!({ "min": min, "max": max, "display_value": midpoint }),
-                );
+            if let Some(entry) = collapsed_field_entry(summary) {
+                fields.insert(field.clone(), entry);
             }
         }
     }
 }
 
-/// The label a collapsed tip takes for one binning, from its children's summary.
-fn summary_cat_label(
-    child_doc: &Value,
-    binning: &CatBinning,
-    summaries: &std::collections::HashMap<String, ChildSummary>,
-) -> Option<String> {
-    match summaries.get(&binning.field)?.category.as_ref()? {
-        CategorySummary::Mixed => Some(MIXED_LABEL.to_string()),
-        CategorySummary::Value(_) => resolve_binned_cat_label(child_doc, binning),
+/// The collapsed field object for one numeric summary, or `None` when it has no numeric values.
+fn collapsed_field_entry(summary: &ChildSummary) -> Option<Value> {
+    if summary.value_range.is_none() && summary.extent.is_none() {
+        return None;
     }
+    let mut entry = serde_json::Map::new();
+    if let Some((value_min, value_max)) = summary.value_range {
+        entry.insert("value_min".to_string(), json!(value_min));
+        entry.insert("value_max".to_string(), json!(value_max));
+        entry.insert(
+            "display_value".to_string(),
+            json!((value_min + value_max) / 2.0),
+        );
+    }
+    if let Some((min, max)) = summary.extent {
+        entry.insert("min".to_string(), json!(min));
+        entry.insert("max".to_string(), json!(max));
+    }
+    Some(Value::Object(entry))
 }
 
-/// Label for a collapsed clade whose direct children disagree on a category.
-const MIXED_LABEL: &str = "mixed";
+/// The `catMixed` flags of a collapsed tip: each categorical binning whose children hold several values.
+fn mixed_category_fields(
+    cats: &CatBindings,
+    summaries: &std::collections::HashMap<String, ChildSummary>,
+) -> serde_json::Map<String, Value> {
+    cats.axis
+        .iter()
+        .chain(cats.tracks.iter())
+        .filter(|binning| {
+            summaries
+                .get(&binning.field)
+                .and_then(|summary| summary.category.as_ref())
+                .is_some_and(|category| category.mixed)
+        })
+        .map(|binning| (binning.field.clone(), json!(true)))
+        .collect()
+}
 
 /// Fetch only the taxa the planner needs, then the drawn tips as full documents.
 ///
@@ -4832,6 +4841,7 @@ pub async fn run_scatter_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::tree_collapsed::CategorySummary;
 
     fn config(yaml: &str) -> serde_yaml::Value {
         serde_yaml::from_str(yaml).expect("valid YAML")
@@ -5649,8 +5659,12 @@ mod tests {
         let summaries = std::collections::HashMap::from([(
             "assembly_level".to_string(),
             ChildSummary {
-                category: Some(CategorySummary::Value("scaffold".to_string())),
-                range: None,
+                category: Some(CategorySummary {
+                    value: "scaffold".to_string(),
+                    mixed: true,
+                }),
+                value_range: None,
+                extent: None,
             },
         )]);
 
@@ -5658,6 +5672,7 @@ mod tests {
 
         assert_eq!(tip["cat"], "scaffold");
         assert!(tip.get("catLabels").is_none());
+        assert_eq!(tip["catMixed"]["assembly_level"], true);
         assert_eq!(tip["fields"]["count_band"], 3);
     }
 }

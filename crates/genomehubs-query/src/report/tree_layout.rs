@@ -281,6 +281,35 @@ pub(super) const DEFAULT_GRIDLINE_WIDTH_PX: f64 = 0.5;
 /// Default stroke width in pixels of tree branches.
 pub(super) const DEFAULT_LINE_THICKNESS_PX: f64 = 1.0;
 
+/// Which value a collapsed tip's solid mark shows; the range is drawn as the faded extent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CollapsedValues {
+    /// The bar, arc, or dot runs from the lowest to the highest child value.
+    #[default]
+    Range,
+    /// The lowest child value.
+    Min,
+    /// The highest child value.
+    Max,
+    /// The midpoint of the child values.
+    Midpoint,
+}
+
+impl CollapsedValues {
+    /// Parse the `collapsed_values` option: `range`, `min`, `max`, or `midpoint`.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "range" => Ok(Self::Range),
+            "min" => Ok(Self::Min),
+            "max" => Ok(Self::Max),
+            "midpoint" => Ok(Self::Midpoint),
+            other => Err(format!(
+                "collapsed_values must be \"range\", \"min\", \"max\", or \"midpoint\", got \"{other}\""
+            )),
+        }
+    }
+}
+
 /// Display options shared by every tree layout.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TreeRenderOptions {
@@ -296,6 +325,8 @@ pub struct TreeRenderOptions {
     pub category_display: CategoryDisplay,
     /// What each tip shows beside the tree.
     pub value_display: ValueDisplay,
+    /// Which value a collapsed tip's solid value mark shows.
+    pub collapsed_values: CollapsedValues,
     /// Maximum tip label width in pixels; `None` fits labels automatically and `Some(0.0)` hides them.
     pub tip_label_width: Option<f64>,
     /// Whether circular layouts reserve space for axis tick labels when gridlines are drawn.
@@ -328,6 +359,8 @@ pub struct TreeRenderOptions {
     pub internal_labels: bool,
     /// Whether internal names are drawn in full, even when they overhang their branch.
     pub internal_full_names: bool,
+    /// Pixel width of each collapsed tip's wedge slot, keyed by taxon ID; set by the wedge layout.
+    pub tip_slots: HashMap<String, f64>,
     /// Internal name font size in pixels; `None` keeps the tip label size.
     pub internal_font_size: Option<f64>,
     /// How a collapsed tip's match count sizes its wedge.

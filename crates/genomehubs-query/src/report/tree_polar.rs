@@ -2,8 +2,9 @@
 //!
 //! Radius is the cumulative branch length scaled to the outer ring, so the root
 //! sits at the centre hole (circular) or the centre (radial). Each leaf takes an
-//! equal share of the arc, and an internal
-//! node sits at the mid-angle of its first and last child. Coordinates are pixels.
+//! equal share of the arc, and an internal node sits at the mid-angle of its first
+//! and last child. Radial layouts then nudge internal nodes off that midpoint when
+//! a straight arm would otherwise cross a sibling's subtree. Coordinates are pixels.
 
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
@@ -29,7 +30,8 @@ use super::tree_track::{
     add_tracks, draws_axis, legacy_value_axis, track_widths, TrackInputs, TreeTrack,
 };
 use super::tree_wedge::{
-    insert_wedges, leaf_positions, polar_wedge_path, resolve_leaf_weights, wedge_half_heights,
+    insert_wedges, leaf_positions, polar_wedge_path, resolve_leaf_weights, tip_slot_px,
+    wedge_half_heights,
 };
 
 /// Radius of the empty centre in circular and ring layouts, in pixels.
@@ -40,7 +42,8 @@ pub(super) const CENTRE_HOLE_PX: f64 = 12.0;
 enum Connector {
     /// Radial stub at the node's angle plus an arc at the parent's radius (circular).
     Arc,
-    /// Straight line from the parent's point to the node's point (radial).
+    /// Straight line from the parent's point to the node's point (radial). Branch angles are
+    /// adjusted so these lines do not cross sibling subtrees.
     Ray,
 }
 
@@ -158,6 +161,11 @@ fn polar_tree_vega(
         metrics.font_px,
     );
     let collapsed_ids = collapsed_leaf_ids(&tip_states);
+    let (single_tip_px, tip_slots) = tip_slot_px(&tip_states, &weights, outer * total_rad);
+    let options = TreeRenderOptions {
+        tip_slots,
+        ..options
+    };
     let polar_nodes = layout_polar(
         &nodes,
         plot.0,
@@ -197,12 +205,15 @@ fn polar_tree_vega(
     }
     let wedges = polar_wedge_rows(
         &polar_nodes,
-        centre,
-        &weights,
-        &collapsed_ids,
-        total_rad,
-        &leaf_parent_points(&polar_nodes, tree_nodes),
-        &options.theme.wedge,
+        &WedgeInputs {
+            centre,
+            weights: &weights,
+            collapsed_ids: &collapsed_ids,
+            total_rad,
+            parent_points: &leaf_parent_points(&polar_nodes, tree_nodes),
+            connector: sweep.connector,
+            colour: &options.theme.wedge,
+        },
     );
     insert_wedges(&mut spec, wedges);
     category_marks(
@@ -214,7 +225,7 @@ fn polar_tree_vega(
     )
     .insert_into(&mut spec);
     let leaf_tips = leaf_points(&polar_nodes);
-    let thickness_px = bar_thickness_px(metrics.arc_px, options.bar_gap_px);
+    let thickness_px = bar_thickness_px(single_tip_px, options.bar_gap_px);
     let inputs = TrackInputs {
         tree_nodes,
         tips: &leaf_tips,
@@ -232,7 +243,7 @@ fn polar_tree_vega(
                 outer,
                 outer + offset,
                 px,
-                bar_thickness_px(metrics.arc_px, gap),
+                bar_thickness_px(single_tip_px, gap),
             )
         },
     );
@@ -386,8 +397,6 @@ pub(super) fn polar_track_arc_px(
 #[derive(Clone)]
 struct PolarMetrics {
     bands: TreeBands,
-    /// Arc length in pixels between neighbouring leaves on the leaf ring.
-    arc_px: f64,
     font_px: f64,
 }
 
@@ -411,44 +420,52 @@ fn polar_metrics(
     let outer = outer_radius(plot.0, plot.1, bands.clone());
     let arc_px = outer * sweep.total_angle.to_radians() / leaf_count.max(1) as f64;
     let font_px = options.tip_font_px(|| tip_font_for_row(arc_px));
-    PolarMetrics {
-        bands,
-        arc_px,
-        font_px,
-    }
+    PolarMetrics { bands, font_px }
 }
 
-/// Tapered wedges for the collapsed leaves of a polar layout, each apexing at its parent's radius.
+/// Inputs that place the collapsed-leaf wedges of a polar layout.
+struct WedgeInputs<'a> {
+    /// Centre of the polar layout.
+    centre: (f64, f64),
+    /// Share of the tree each leaf represents, keyed by taxon id.
+    weights: &'a HashMap<String, f64>,
+    /// Taxon ids of the collapsed leaves.
+    collapsed_ids: &'a HashSet<String>,
+    /// Total angle of the layout in radians.
+    total_rad: f64,
+    /// Parent point of each leaf, keyed by taxon id.
+    parent_points: &'a HashMap<String, (f64, f64)>,
+    /// Connector used to draw each leaf's branch.
+    connector: Connector,
+    /// Fill colour of the wedges.
+    colour: &'a str,
+}
+
+/// Tapered wedges for the collapsed leaves of a polar layout, each apexing where its branch leaves the parent.
 ///
 /// Each wedge spans the leaf's share of the total angle `total_rad`, so the wedges tile the ring.
-fn polar_wedge_rows(
-    polar_nodes: &[LayoutNode],
-    centre: (f64, f64),
-    weights: &HashMap<String, f64>,
-    collapsed_ids: &HashSet<String>,
-    total_rad: f64,
-    parent_points: &HashMap<String, (f64, f64)>,
-    colour: &str,
-) -> Vec<Value> {
-    if collapsed_ids.is_empty() {
+fn polar_wedge_rows(polar_nodes: &[LayoutNode], inputs: &WedgeInputs) -> Vec<Value> {
+    if inputs.collapsed_ids.is_empty() {
         return Vec::new();
     }
+    let centre = inputs.centre;
     let leaves: Vec<&LayoutNode> = polar_nodes.iter().filter(|node| node.is_leaf).collect();
     let leaf_weights: Vec<f64> = leaves
         .iter()
-        .map(|node| weights.get(&node.taxon_id).copied().unwrap_or(1.0))
+        .map(|node| inputs.weights.get(&node.taxon_id).copied().unwrap_or(1.0))
         .collect();
-    let halves = wedge_half_heights(&leaf_weights, total_rad);
+    let halves = wedge_half_heights(&leaf_weights, inputs.total_rad);
     leaves
         .iter()
         .zip(halves)
-        .filter(|(node, _)| collapsed_ids.contains(&node.taxon_id))
+        .filter(|(node, _)| inputs.collapsed_ids.contains(&node.taxon_id))
         .filter_map(|(node, half)| {
-            let &(parent_x, parent_y) = parent_points.get(&node.taxon_id)?;
-            let apex_radius = (parent_x - centre.0).hypot(parent_y - centre.1);
+            let &parent = inputs.parent_points.get(&node.taxon_id)?;
+            let end = (node.x, node.y);
+            let apex = arm_start(parent, end, centre, inputs.connector)?;
             let (dx, dy) = (node.x - centre.0, node.y - centre.1);
-            let path = polar_wedge_path(centre, apex_radius, dx.hypot(dy), dy.atan2(dx), half);
-            Some(json!({ "d": path, "colour": colour }))
+            let path = polar_wedge_path(centre, apex, dx.hypot(dy), dy.atan2(dx), half);
+            Some(json!({ "d": path, "colour": inputs.colour }))
         })
         .collect()
 }
@@ -631,11 +648,146 @@ fn layout_polar(
         ),
         angles,
     };
+    let polar = match sweep.connector {
+        Connector::Ray => clear_branch_angles(&topo.order, &topo.children, polar),
+        Connector::Arc => polar,
+    };
     Ok(topo
         .order
         .iter()
         .map(|id| polar_node(id, &topo, &polar, sweep.connector))
         .collect())
+}
+
+/// Candidate positions, as fractions of a branch's leaf sector, tried in order for its angle.
+///
+/// The first is the equal-angle midpoint; the others are the quarter points of the sector.
+const BRANCH_ANGLE_FRACTIONS: [f64; 3] = [0.5, 0.25, 0.75];
+
+/// Choose each branch's angle so its straight arm does not cross an arm in a neighbouring sibling's subtree.
+///
+/// Leaves keep their angles, so each branch stays inside its own leaf sector and sibling subtrees never
+/// reorder. Branches start at the equal-angle midpoint and move only when that avoids a crossing.
+fn clear_branch_angles<'a>(
+    order: &[&'a str],
+    children: &HashMap<&'a str, Vec<&'a str>>,
+    polar: Polar<'a>,
+) -> Polar<'a> {
+    let sectors = leaf_sectors(order, children, &polar.angles);
+    let mut placer = BranchPlacer {
+        children,
+        sectors: &sectors,
+        polar,
+    };
+    placer.place_below(order[0]);
+    placer.polar
+}
+
+/// Angular extent `(first, last)` of the leaves under each taxon, in radians.
+fn leaf_sectors<'a>(
+    order: &[&'a str],
+    children: &HashMap<&'a str, Vec<&'a str>>,
+    angles: &HashMap<&'a str, f64>,
+) -> HashMap<&'a str, (f64, f64)> {
+    let mut sectors: HashMap<&'a str, (f64, f64)> = HashMap::new();
+    // Pre-order puts every child after its parent, so reverse order sees children first.
+    for &id in order.iter().rev() {
+        let sector = match (children[id].first(), children[id].last()) {
+            (Some(first), Some(last)) => (sectors[first].0, sectors[last].1),
+            _ => (angles[id], angles[id]),
+        };
+        sectors.insert(id, sector);
+    }
+    sectors
+}
+
+/// Walks the tree parents-first, fixing each child's angle before its own children are placed.
+struct BranchPlacer<'a, 'b> {
+    children: &'b HashMap<&'a str, Vec<&'a str>>,
+    sectors: &'b HashMap<&'a str, (f64, f64)>,
+    polar: Polar<'a>,
+}
+
+impl<'a> BranchPlacer<'a, '_> {
+    /// Set the angle of every child of `parent`, then recurse into each child.
+    fn place_below(&mut self, parent: &'a str) {
+        let children = self.children;
+        for &kid in &children[&parent] {
+            let angle = self.clear_angle(parent, kid, &children[&parent]);
+            self.polar.angles.insert(kid, angle);
+            self.place_below(kid);
+        }
+    }
+
+    /// First candidate angle whose arm to `kid` clears its siblings, else the equal-angle midpoint.
+    fn clear_angle(&self, parent: &'a str, kid: &'a str, kids: &[&'a str]) -> f64 {
+        let (first, last) = self.sectors[&kid];
+        if last <= first {
+            return first;
+        }
+        BRANCH_ANGLE_FRACTIONS
+            .iter()
+            .map(|fraction| first + fraction * (last - first))
+            .find(|&angle| !self.crosses_siblings(parent, kid, angle, kids))
+            .unwrap_or((first + last) / 2.0)
+    }
+
+    /// Whether the arm from `parent` to `kid` at `angle` crosses an arm in a sibling's subtree.
+    fn crosses_siblings(
+        &self,
+        parent: &'a str,
+        kid: &'a str,
+        angle: f64,
+        kids: &[&'a str],
+    ) -> bool {
+        let parent_angle = self.polar.angles[parent];
+        let (wedge_lo, wedge_hi) = (parent_angle.min(angle), parent_angle.max(angle));
+        // Siblings are in angular order, so only those whose sector overlaps the arm's span can cross it.
+        let start = kids.partition_point(|sib| self.sectors[sib].1 < wedge_lo);
+        let end = kids
+            .partition_point(|sib| self.sectors[sib].0 <= wedge_hi)
+            .max(start);
+        let chord = (
+            self.polar.point(parent),
+            self.polar.at(self.polar.radii[kid], angle),
+        );
+        kids[start..end]
+            .iter()
+            .filter(|&&sib| sib != kid)
+            .any(|&sib| self.subtree_arms_cross(sib, chord))
+    }
+
+    /// Whether an arm from `sib` to its children or grandchildren crosses `chord`.
+    fn subtree_arms_cross(&self, sib: &'a str, chord: ((f64, f64), (f64, f64))) -> bool {
+        let sib_point = self.polar.point(sib);
+        self.children[&sib].iter().any(|&child| {
+            let child_point = self.polar.point(child);
+            segments_cross(chord, (sib_point, child_point))
+                || self.children[&child].iter().any(|&grandchild| {
+                    segments_cross(chord, (child_point, self.polar.point(grandchild)))
+                })
+        })
+    }
+}
+
+/// Whether segments `a` and `b` cross at a point interior to both; shared endpoints do not count.
+fn segments_cross(a: ((f64, f64), (f64, f64)), b: ((f64, f64), (f64, f64))) -> bool {
+    let (a_start, a_end) = a;
+    let (b_start, b_end) = b;
+    let side_of_a = (
+        orientation(a_start, a_end, b_start),
+        orientation(a_start, a_end, b_end),
+    );
+    let side_of_b = (
+        orientation(b_start, b_end, a_start),
+        orientation(b_start, b_end, a_end),
+    );
+    side_of_a.0 * side_of_a.1 < 0.0 && side_of_b.0 * side_of_b.1 < 0.0
+}
+
+/// Signed area of the triangle `p`, `q`, `r`: positive when `r` lies left of the line `p`→`q`.
+fn orientation(p: (f64, f64), q: (f64, f64), r: (f64, f64)) -> f64 {
+    (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0)
 }
 
 /// Reject angle settings that cannot produce a valid layout.
@@ -866,6 +1018,76 @@ mod tests {
             label_bands(),
             &HashMap::new(),
         )
+    }
+
+    /// Pairs of parent-to-child arms that cross in the laid-out tree.
+    fn arm_crossings(nodes: &[TreeLayoutNode], laid_out: &[LayoutNode]) -> usize {
+        let positions: HashMap<&str, (f64, f64)> = laid_out
+            .iter()
+            .map(|node| (node.taxon_id.as_str(), (node.x, node.y)))
+            .collect();
+        let arms: Vec<_> = nodes
+            .iter()
+            .filter_map(|node| {
+                let parent = node.parent_id.as_deref()?;
+                Some((positions[parent], positions[node.taxon_id.as_str()]))
+            })
+            .collect();
+        let mut crossings = 0;
+        for (index, first) in arms.iter().enumerate() {
+            crossings += arms[index + 1..]
+                .iter()
+                .filter(|second| segments_cross(*first, **second))
+                .count();
+        }
+        crossings
+    }
+
+    /// Deterministic random tree of `size` nodes, each attached to a random earlier node.
+    fn random_tree(seed: u64, size: usize) -> Vec<TreeLayoutNode> {
+        let mut state = seed;
+        let mut nodes = vec![tree_node("n0", None, None)];
+        for index in 1..size {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let parent = (state >> 33) as usize % index;
+            nodes.push(tree_node(
+                &format!("n{index}"),
+                Some(&format!("n{parent}")),
+                Some(1.0),
+            ));
+        }
+        nodes
+    }
+
+    #[test]
+    fn radial_arms_do_not_cross_on_random_trees() {
+        for seed in 0..200 {
+            let nodes = random_tree(seed, 60);
+            let laid_out = polar(&nodes, 360.0, -90.0, Connector::Ray).unwrap();
+            assert_eq!(
+                arm_crossings(&nodes, &laid_out),
+                0,
+                "seed {seed} has crossing arms"
+            );
+        }
+    }
+
+    #[test]
+    fn segments_cross_only_for_interior_intersections() {
+        assert!(segments_cross(
+            ((0.0, 0.0), (2.0, 2.0)),
+            ((0.0, 2.0), (2.0, 0.0))
+        ));
+        assert!(!segments_cross(
+            ((0.0, 0.0), (1.0, 0.0)),
+            ((0.0, 1.0), (1.0, 1.0))
+        ));
+        assert!(!segments_cross(
+            ((0.0, 0.0), (1.0, 1.0)),
+            ((1.0, 1.0), (2.0, 0.0))
+        ));
     }
 
     fn radius_of(point: &LayoutNode) -> f64 {

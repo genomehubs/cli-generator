@@ -553,6 +553,8 @@ fn add_track_legend(spec: &mut Value, track: &BinaryTrack, index: usize) {
 mod tests {
     use super::*;
     use crate::report::display::TickLabelPlacement;
+    use crate::report::tree_bar_track::CategoryCellDisplay;
+    use crate::report::tree_bar_track::CategoryCollapsed;
     use crate::report::tree_bar_track::TrackColour;
     use crate::report::tree_bars::{value_band_px, BandShape};
     use crate::report::tree_layout::{TipAlignment, TreeRenderOptions, ValueDisplay};
@@ -957,6 +959,8 @@ mod tests {
                 width_px: None,
                 colour: TrackColour::Palette("#aaaaaa".to_string()),
                 bar_gap_px: None,
+                display: CategoryCellDisplay::Bar,
+                collapsed_values: CategoryCollapsed::Range,
             })
         );
     }

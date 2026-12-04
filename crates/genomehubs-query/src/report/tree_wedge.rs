@@ -181,6 +181,31 @@ pub fn wedge_half_heights(weights: &[f64], span_px: f64) -> Vec<f64> {
         .collect()
 }
 
+/// Pixel width of a single tip's slot, and of each collapsed tip's slot, for a span of `span_px`.
+///
+/// Slots share the span in proportion to their weights, so a collapsed tip's slot is its weight
+/// times the single-tip width.
+pub fn tip_slot_px(
+    tips: &[(&str, LeafTip)],
+    weights: &HashMap<String, f64>,
+    span_px: f64,
+) -> (f64, HashMap<String, f64>) {
+    let total: f64 = tips
+        .iter()
+        .map(|(taxon_id, _)| weights.get(*taxon_id).copied().unwrap_or(1.0))
+        .sum();
+    let single_px = span_px / total.max(f64::EPSILON);
+    let slots = tips
+        .iter()
+        .filter(|(_, tip)| tip.collapsed)
+        .map(|(taxon_id, _)| {
+            let weight = weights.get(*taxon_id).copied().unwrap_or(1.0);
+            ((*taxon_id).to_string(), weight * single_px)
+        })
+        .collect();
+    (single_px, slots)
+}
+
 /// Pixel length of a wedge drawn from the branch end for a tip font of `font_px` pixels.
 pub fn wedge_length_px(font_px: f64) -> f64 {
     font_px * WEDGE_LENGTH_FONT_MULTIPLE
@@ -241,10 +266,12 @@ pub fn wedge_path(x: f64, y: f64, half_height: f64, length: f64) -> String {
     )
 }
 
-/// Path of a tapered polar wedge: an apex at `apex_radius` on `angle`, widening to an arc of `base_radius` spanning `half_angle` radians either side.
+/// Path of a tapered polar wedge: a sharp apex at `apex`, widening to an arc of `base_radius` centred on `angle` and spanning `half_angle` radians either side.
+///
+/// The apex is passed as a point, not an angle, because it sits on the parent node, which need not share the leaf's angle.
 pub fn polar_wedge_path(
     centre: (f64, f64),
-    apex_radius: f64,
+    apex: (f64, f64),
     base_radius: f64,
     angle: f64,
     half_angle: f64,
@@ -255,7 +282,6 @@ pub fn polar_wedge_path(
             centre.1 + radius * theta.sin(),
         )
     };
-    let apex = point(apex_radius, angle);
     let base_start = point(base_radius, angle - half_angle);
     let base_end = point(base_radius, angle + half_angle);
     format!(
@@ -273,6 +299,24 @@ mod tests {
             collapsed,
             match_count,
         }
+    }
+
+    #[test]
+    fn tip_slot_px_gives_a_collapsed_tip_its_weighted_share_of_the_span() {
+        let tips = [
+            ("a", tip(false, 1.0)),
+            ("b", tip(true, 9.0)),
+            ("c", tip(false, 1.0)),
+        ];
+        let weights = HashMap::from([
+            ("a".to_string(), 1.0),
+            ("b".to_string(), 3.0),
+            ("c".to_string(), 1.0),
+        ]);
+        let (single_px, slots) = tip_slot_px(&tips, &weights, 100.0);
+        assert!((single_px - 20.0).abs() < 1e-9, "{single_px}");
+        assert_eq!(slots.len(), 1);
+        assert!((slots["b"] - 60.0).abs() < 1e-9, "{:?}", slots);
     }
 
     #[test]
@@ -365,8 +409,14 @@ mod tests {
     #[test]
     fn polar_wedge_path_apex_on_axis_and_arc_at_base() {
         assert_eq!(
-            polar_wedge_path((0.0, 0.0), 10.0, 20.0, 0.0, 0.0),
+            polar_wedge_path((0.0, 0.0), (10.0, 0.0), 20.0, 0.0, 0.0),
             "M10,0L20,0A20,20,0,0,1,20,0Z"
         );
+    }
+
+    #[test]
+    fn polar_wedge_path_apex_is_the_given_point_off_the_base_angle() {
+        let path = polar_wedge_path((0.0, 0.0), (0.0, 10.0), 20.0, 0.0, 0.1);
+        assert!(path.starts_with("M0,10L"), "apex not at parent: {path}");
     }
 }

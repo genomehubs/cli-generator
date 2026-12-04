@@ -18,28 +18,6 @@ const CATEGORY_VALUE_LIMIT: usize = 100;
 /// Attribute types with a numeric `<type>_value` field.
 const NUMERIC_TYPES: [&str; 5] = ["long", "integer", "float", "double", "half_float"];
 
-/// How a categorical attribute without an enum is summarised across children.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CategoryMode {
-    /// The value held by the most children.
-    Dominant,
-    /// A mixed marker whenever the children hold more than one value.
-    Mixed,
-}
-
-impl CategoryMode {
-    /// Parse the `collapsed_category_mode` report setting.
-    pub(super) fn parse(value: &str) -> Result<Self, String> {
-        match value {
-            "dominant" => Ok(Self::Dominant),
-            "mixed" => Ok(Self::Mixed),
-            other => Err(format!(
-                "collapsed_category_mode must be 'dominant' or 'mixed', got '{other}'"
-            )),
-        }
-    }
-}
-
 /// An attribute whose direct children are summarised for each collapsed tip.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ChildField {
@@ -65,17 +43,21 @@ impl ChildField {
 
 /// The category a collapsed tip takes from its children.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum CategorySummary {
-    Value(String),
-    Mixed,
+pub(super) struct CategorySummary {
+    /// The best (enum) or most common (free text) child value.
+    pub(super) value: String,
+    /// True when children hold more than one distinct value.
+    pub(super) mixed: bool,
 }
 
 /// What one collapsed tip takes from its children for one attribute.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ChildSummary {
     pub(super) category: Option<CategorySummary>,
-    /// Smallest and largest child value, for numeric attributes.
-    pub(super) range: Option<(f64, f64)>,
+    /// Smallest and largest child `_value`, for numeric attributes.
+    pub(super) value_range: Option<(f64, f64)>,
+    /// Smallest child `min` and largest child `max`, for numeric attributes.
+    pub(super) extent: Option<(f64, f64)>,
 }
 
 /// The ES path of the numeric value field for an attribute type, or `None` for other types.
@@ -119,8 +101,16 @@ fn field_aggs(field: &ChildField) -> Value {
         );
     }
     if let Some(path) = &field.numeric_path {
-        scope_aggs.insert("min".to_string(), json!({ "min": { "field": path } }));
-        scope_aggs.insert("max".to_string(), json!({ "max": { "field": path } }));
+        scope_aggs.insert("value_min".to_string(), json!({ "min": { "field": path } }));
+        scope_aggs.insert("value_max".to_string(), json!({ "max": { "field": path } }));
+        scope_aggs.insert(
+            "extent_min".to_string(),
+            json!({ "min": { "field": "attributes.min" } }),
+        );
+        scope_aggs.insert(
+            "extent_max".to_string(),
+            json!({ "max": { "field": "attributes.max" } }),
+        );
     }
     json!({
         "nested": { "path": "attributes" },
@@ -137,7 +127,6 @@ fn field_aggs(field: &ChildField) -> Value {
 pub(super) fn parse_child_summaries(
     response: &Value,
     fields: &[ChildField],
-    mode: CategoryMode,
 ) -> HashMap<String, HashMap<String, ChildSummary>> {
     let buckets = response
         .pointer("/aggregations/by_parent/buckets")
@@ -153,8 +142,7 @@ pub(super) fn parse_child_summaries(
                 .enumerate()
                 .filter_map(|(index, field)| {
                     let scope = bucket.get(field_agg_name(index))?.get("scope")?;
-                    summarise_scope(scope, field, mode)
-                        .map(|summary| (field.field.clone(), summary))
+                    summarise_scope(scope, field).map(|summary| (field.field.clone(), summary))
                 })
                 .collect();
             (!summaries.is_empty()).then(|| (parent.to_string(), summaries))
@@ -163,20 +151,32 @@ pub(super) fn parse_child_summaries(
 }
 
 /// Summarise one field's scope bucket, or `None` when no child carries the attribute.
-fn summarise_scope(scope: &Value, field: &ChildField, mode: CategoryMode) -> Option<ChildSummary> {
+fn summarise_scope(scope: &Value, field: &ChildField) -> Option<ChildSummary> {
     let category = field
         .categorical
-        .then(|| choose_category(&value_counts(scope), field.enum_order.as_deref(), mode))
+        .then(|| choose_category(&value_counts(scope), field.enum_order.as_deref()))
         .flatten();
-    let range = if field.numeric_path.is_some() {
-        Some((
-            scope.pointer("/min/value")?.as_f64()?,
-            scope.pointer("/max/value")?.as_f64()?,
-        ))
-    } else {
-        None
-    };
-    (category.is_some() || range.is_some()).then_some(ChildSummary { category, range })
+    if field.numeric_path.is_none() {
+        return category.is_some().then_some(ChildSummary {
+            category,
+            value_range: None,
+            extent: None,
+        });
+    }
+    let value_range = scope_pair(scope, "value_min", "value_max");
+    let extent = scope_pair(scope, "extent_min", "extent_max");
+    (category.is_some() || value_range.is_some()).then_some(ChildSummary {
+        category,
+        value_range,
+        extent,
+    })
+}
+
+/// The `(min, max)` values of two named sub-aggregations, or `None` when either is empty.
+fn scope_pair(scope: &Value, min_name: &str, max_name: &str) -> Option<(f64, f64)> {
+    let min = scope.pointer(&format!("/{min_name}/value"))?.as_f64()?;
+    let max = scope.pointer(&format!("/{max_name}/value"))?.as_f64()?;
+    Some((min, max))
 }
 
 /// The `(value, child count)` pairs of a categorical terms sub-aggregation.
@@ -197,27 +197,22 @@ fn value_counts(scope: &Value) -> Vec<(String, u64)> {
 /// Choose a category from `(value, child count)` pairs.
 ///
 /// With an enum, the earliest enum entry present wins; unlisted values rank last. Without
-/// one, `Dominant` takes the most common value (ties go to the smaller value) and `Mixed`
-/// returns [`CategorySummary::Mixed`] when more than one value is present.
+/// one, the most common value wins (ties go to the smaller value). `mixed` is set whenever
+/// more than one value is present, so the renderer can flag ambiguous collapsed tips.
 pub(super) fn choose_category(
     counts: &[(String, u64)],
     enum_order: Option<&[String]>,
-    mode: CategoryMode,
 ) -> Option<CategorySummary> {
     let present: Vec<&(String, u64)> = counts.iter().filter(|(_, count)| *count > 0).collect();
-    if let Some(order) = enum_order {
-        return best_enum_value(&present, order).map(CategorySummary::Value);
-    }
-    if present.is_empty() {
-        return None;
-    }
-    if mode == CategoryMode::Mixed && present.len() > 1 {
-        return Some(CategorySummary::Mixed);
-    }
-    present
-        .iter()
-        .min_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)))
-        .map(|(value, _)| CategorySummary::Value(value.clone()))
+    let mixed = present.len() > 1;
+    let value = match enum_order {
+        Some(order) => best_enum_value(&present, order)?,
+        None => present
+            .iter()
+            .min_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)))
+            .map(|(value, _)| value.clone())?,
+    };
+    Some(CategorySummary { value, mixed })
 }
 
 /// The present value earliest in `order`, returned with the enum's own spelling.
@@ -252,7 +247,6 @@ pub(super) async fn fetch_child_summaries(
     index: &str,
     parents: &[String],
     fields: &[ChildField],
-    mode: CategoryMode,
 ) -> Result<(HashMap<String, HashMap<String, ChildSummary>>, u64), String> {
     let mut summaries = HashMap::new();
     let mut took = 0;
@@ -263,7 +257,7 @@ pub(super) async fn fetch_child_summaries(
         let body = child_summary_body(chunk, fields);
         let resp = es_client::execute_search(&state.client, &state.es_base, index, &body).await?;
         took += resp.get("took").and_then(Value::as_u64).unwrap_or(0);
-        summaries.extend(parse_child_summaries(&resp, fields, mode));
+        summaries.extend(parse_child_summaries(&resp, fields));
     }
     Ok((summaries, took))
 }
@@ -281,12 +275,15 @@ mod tests {
     }
 
     #[test]
-    fn enum_category_takes_earliest_present_value_regardless_of_mode() {
+    fn enum_category_takes_earliest_present_value_and_flags_mixed() {
         let order = enum_of(&["complete genome", "chromosome", "scaffold", "contig"]);
         let present = counts(&[("contig", 5), ("Chromosome", 2)]);
         assert_eq!(
-            choose_category(&present, Some(&order), CategoryMode::Mixed),
-            Some(CategorySummary::Value("chromosome".to_string()))
+            choose_category(&present, Some(&order)),
+            Some(CategorySummary {
+                value: "chromosome".to_string(),
+                mixed: true
+            })
         );
     }
 
@@ -294,28 +291,29 @@ mod tests {
     fn dominant_category_takes_most_children_and_ties_go_to_smaller_value() {
         let present = counts(&[("kenya", 3), ("chad", 3), ("mali", 1)]);
         assert_eq!(
-            choose_category(&present, None, CategoryMode::Dominant),
-            Some(CategorySummary::Value("chad".to_string()))
+            choose_category(&present, None),
+            Some(CategorySummary {
+                value: "chad".to_string(),
+                mixed: true
+            })
         );
     }
 
     #[test]
-    fn mixed_mode_marks_several_free_text_values_as_mixed() {
-        let present = counts(&[("kenya", 3), ("chad", 1)]);
-        assert_eq!(
-            choose_category(&present, None, CategoryMode::Mixed),
-            Some(CategorySummary::Mixed)
-        );
+    fn single_value_category_is_not_mixed() {
         let single = counts(&[("kenya", 3)]);
         assert_eq!(
-            choose_category(&single, None, CategoryMode::Mixed),
-            Some(CategorySummary::Value("kenya".to_string()))
+            choose_category(&single, None),
+            Some(CategorySummary {
+                value: "kenya".to_string(),
+                mixed: false
+            })
         );
     }
 
     #[test]
     fn category_is_none_when_no_child_has_a_value() {
-        assert_eq!(choose_category(&[], None, CategoryMode::Dominant), None);
+        assert_eq!(choose_category(&[], None), None);
     }
 
     #[test]
@@ -341,17 +339,22 @@ mod tests {
                 }},
                 "f1": { "doc_count": 2, "scope": {
                     "doc_count": 2,
-                    "min": { "value": 1.5 }, "max": { "value": 4.0 }
+                    "value_min": { "value": 1.5 }, "value_max": { "value": 4.0 },
+                    "extent_min": { "value": 0.9 }, "extent_max": { "value": 5.2 }
                 }}
             }]}}
         });
-        let summaries = parse_child_summaries(&response, &fields, CategoryMode::Dominant);
+        let summaries = parse_child_summaries(&response, &fields);
         let parent = &summaries["42"];
         assert_eq!(
             parent["assembly_level"].category,
-            Some(CategorySummary::Value("chromosome".to_string()))
+            Some(CategorySummary {
+                value: "chromosome".to_string(),
+                mixed: true
+            })
         );
-        assert_eq!(parent["genome_size"].range, Some((1.5, 4.0)));
+        assert_eq!(parent["genome_size"].value_range, Some((1.5, 4.0)));
+        assert_eq!(parent["genome_size"].extent, Some((0.9, 5.2)));
     }
 
     #[test]

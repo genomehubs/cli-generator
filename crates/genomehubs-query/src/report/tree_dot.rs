@@ -78,6 +78,23 @@ pub(super) fn dot_mark(data_name: &str) -> Value {
     })
 }
 
+/// Open ring mark for the rows of `data_name`: the dot outline, used where a collapsed value is ambiguous.
+pub(super) fn ring_mark(data_name: &str) -> Value {
+    json!({
+        "type": "symbol",
+        "from": {"data": data_name},
+        "encode": {"enter": {
+            "x": {"field": "x"},
+            "y": {"field": "y"},
+            "shape": {"value": "circle"},
+            "size": {"field": "size"},
+            "fill": {"value": null},
+            "stroke": {"field": "colour"},
+            "strokeWidth": {"value": 1},
+        }},
+    })
+}
+
 /// SVG path of a wedge around `centre`, from `start` to `end` radians, between `inner` and `outer` radius.
 ///
 /// Each arc is split at its midpoint so that every arc spans at most a half turn; the SVG
