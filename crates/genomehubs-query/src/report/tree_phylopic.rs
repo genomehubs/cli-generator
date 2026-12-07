@@ -288,6 +288,28 @@ impl PhylopicSlotPlan {
         None
     }
 
+    /// Taxon ids the plan is likely to probe soon, nearest need first, for fetching ahead of time.
+    ///
+    /// Takes up to `count` candidates from the current slot, then the best candidate of each of the
+    /// next `count` slots. Missing, blocked, and pending candidates are skipped. Fetching these early
+    /// never changes which images are chosen, because the plan still decides from recorded results.
+    pub fn lookahead(&self, count: usize) -> Vec<String> {
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut ids = Vec::new();
+        let last_slot = self.slot_count.min(self.slot + count);
+        for slot in self.slot..last_slot {
+            let take = if slot == self.slot { count } else { 1 };
+            let heads = self
+                .ranked_for_slot_at(slot)
+                .into_iter()
+                .filter(|&index| Some(index) != self.pending && !self.is_blocked(index))
+                .filter(|&index| seen.insert(index))
+                .take(take);
+            ids.extend(heads.map(|index| self.candidates[index].0.clone()));
+        }
+        ids
+    }
+
     /// Record whether the taxon from the last [`PhylopicSlotPlan::next_probe`] has an image.
     ///
     /// A found image fills the current slot. A missing image is remembered so the taxon is not probed again.
@@ -329,7 +351,12 @@ impl PhylopicSlotPlan {
 
     /// Candidate indices sorted by distance from the current slot's ideal fraction, nearest first.
     fn ranked_for_slot(&self) -> VecDeque<usize> {
-        let ideal = (self.slot as f64 + 0.5) / self.slot_count as f64;
+        self.ranked_for_slot_at(self.slot)
+    }
+
+    /// Candidate indices sorted by distance from the ideal fraction of `slot`, nearest first.
+    fn ranked_for_slot_at(&self, slot: usize) -> VecDeque<usize> {
+        let ideal = (slot as f64 + 0.5) / self.slot_count as f64;
         let mut order: Vec<usize> = (0..self.candidates.len()).collect();
         order.sort_by(|&a, &b| {
             let distance_a = self.ring_distance(self.candidates[a].1, ideal);
@@ -873,6 +900,40 @@ mod tests {
         assert_eq!(plan.next_probe(), first);
         plan.record(false);
         assert_ne!(plan.next_probe(), first);
+    }
+
+    #[test]
+    fn lookahead_leads_with_the_next_probe() {
+        let mut plan = PhylopicSlotPlan::new(tenths(), 100.0, 25.0);
+        let ahead = plan.lookahead(4);
+        assert_eq!(ahead.first(), plan.next_probe().as_ref());
+        assert!(ahead.len() <= 4 + plan.slot_count());
+    }
+
+    #[test]
+    fn lookahead_skips_missing_and_pending_candidates() {
+        let mut plan = PhylopicSlotPlan::new(tenths(), 100.0, 25.0);
+        let pending = plan.next_probe().unwrap();
+        assert!(!plan.lookahead(8).contains(&pending));
+        plan.record(false);
+        assert!(!plan.lookahead(8).contains(&pending));
+    }
+
+    #[test]
+    fn prefetched_results_choose_the_same_images_as_sequential_probing() {
+        let found = |id: &str| id.len() == 2 && id.ends_with(['1', '3', '4', '8']);
+        let mut sequential = PhylopicSlotPlan::new(tenths(), 100.0, 25.0).wrap_around();
+        drive(&mut sequential, found);
+
+        let mut prefetched = PhylopicSlotPlan::new(tenths(), 100.0, 25.0).wrap_around();
+        let mut cache: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        while let Some(probe) = prefetched.next_probe() {
+            for id in prefetched.lookahead(3).into_iter().chain([probe.clone()]) {
+                cache.entry(id.clone()).or_insert_with(|| found(&id));
+            }
+            prefetched.record(cache[&probe]);
+        }
+        assert_eq!(prefetched.chosen(), sequential.chosen());
     }
 
     #[test]

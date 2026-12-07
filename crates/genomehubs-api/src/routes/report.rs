@@ -3,6 +3,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Instant;
 
 use genomehubs_query::query::chain::{collect_chain_refs, resolve_chain_refs};
 use genomehubs_query::query::{QueryParams, SearchQuery};
@@ -96,6 +97,7 @@ pub async fn post_report(
     Extension(state): Extension<Arc<AppState>>,
     Json(req): Json<ReportRequest>,
 ) -> Json<ReportResponse> {
+    let started = Instant::now();
     macro_rules! bail {
         ($msg:expr) => {
             return Json(ReportResponse {
@@ -249,6 +251,7 @@ pub async fn post_report(
     // Return response (optionally include a minimal PlotSpec when requested)
     match result {
         Ok((hits, took, report_data)) => {
+            let data_ms = started.elapsed().as_millis();
             let mut plot_spec_value: Option<Value> =
                 if req.include_plot_spec.unwrap_or(false) || req.display.is_some() {
                     match crate::report::spec_builder::build_plot_spec(
@@ -263,7 +266,9 @@ pub async fn post_report(
                     None
                 };
 
+            let spec_ms = started.elapsed().as_millis() - data_ms;
             if let ("tree", Some(spec)) = (report_type, plot_spec_value.as_mut()) {
+                let phylopic_started = Instant::now();
                 if let Err(e) =
                     crate::report::tree_phylopic::attach_tree_phylopics(&state, spec).await
                 {
@@ -273,6 +278,13 @@ pub async fn post_report(
                         plot_spec: None,
                     });
                 }
+                tracing::info!(
+                    data_ms,
+                    spec_ms,
+                    phylopic_ms = phylopic_started.elapsed().as_millis(),
+                    total_ms = started.elapsed().as_millis(),
+                    "tree report stage timings (ms; response serialisation not included)"
+                );
             }
 
             Json(ReportResponse {

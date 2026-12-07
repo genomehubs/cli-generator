@@ -159,8 +159,18 @@ pub(crate) async fn lookup_taxon_image(
     }
 
     let build = state.phylopic_cache.read().await.current_build;
+    let fetch_started = std::time::Instant::now();
     let info = fetch_taxon_info(state, taxon_id, taxonomy).await?;
-    match phylopic_client::resolve(&state.client, &info, build).await {
+    let fetch_ms = fetch_started.elapsed().as_millis() as u64;
+    let resolve_started = std::time::Instant::now();
+    let resolved = phylopic_client::resolve(&state.client, &info, build).await;
+    tracing::debug!(
+        taxon_id,
+        fetch_ms,
+        resolve_ms = resolve_started.elapsed().as_millis() as u64,
+        "PhyloPic taxon lookup timings"
+    );
+    match resolved {
         Ok(mut record) => {
             record.image_name = info.scientific_name.clone();
             state

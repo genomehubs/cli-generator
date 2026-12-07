@@ -15,10 +15,12 @@ scope because it changes how the CLI and API split work.
    (`MAX_TREE_NODES` in `crates/genomehubs-api/src/report/report_types.rs`), built
    from 500-hit `search_after` pages. Large sets can exceed the client or proxy
    timeout.
-2. **PhyloPic probes run sequentially.** `attach_tree_phylopics` in
-   `crates/genomehubs-api/src/report/tree_phylopic.rs` loops `plan.next_probe()`
-   and awaits `probe_image` for each probe. Every probe is a network lookup, so
-   this stage adds time proportional to the number of probed taxa.
+2. **PhyloPic probes run ahead in batches (done).** `attach_tree_phylopics` in
+   `crates/genomehubs-api/src/report/tree_phylopic.rs` probes the planner's next
+   candidate together with `PhylopicSlotPlan::lookahead(PREFETCH_WINDOW)`
+   concurrently and caches each result per taxon. The planner still decides from
+   recorded results in order, so chosen images match a sequential run. The cost
+   is extra PhyloPic and ES requests for candidates that are never chosen.
 3. **Re-plotting repeats lookups.** Changing plot parameters (size, rank, track
    choice) re-runs the whole request, including PhyloPic lookups for taxa that
    were already resolved.
@@ -39,6 +41,7 @@ scope because it changes how the CLI and API split work.
 | Python paged search   | `python/cli_generator/query.py` (~line 1099), `templates/python/query.py.tera` (~line 918) | Existing CLI-side paging loop                           |
 | Batch reports         | `crates/genomehubs-api/src/routes/report_batch.rs`                                         | Runs whole reports (max 50). Does not split one report. |
 | PhyloPic cache        | `crates/genomehubs-api/src/phylopic_client.rs` (`PhylopicCache`)                           | Build-tagged, misses cached per build                   |
+| Display spec builder  | `crates/genomehubs-api/src/report/spec_builder.rs` (`build_plot_spec`)                     | Moves to core in 20.10 slice 1                          |
 
 ## Design constraints
 
@@ -129,10 +132,6 @@ scope because it changes how the CLI and API split work.
 - Fetch and store the SVG markup for every PhyloPic track, not only rotated ones.
   Embed upright images as data URIs through the same rewrite, so the dark theme
   can recolour all silhouettes.
-- Depends on the fetch changes in 20.3 and 20.4. Do this with them, not before.
-- Test: upright and rotated images both carry the theme fill. Only the markup
-  source changes, so a `url`-only record still renders unchanged.
-
 - Depends on the fetch changes in 20.3 and 20.4. Do this with them, not before.
 - Test: upright and rotated images both carry the theme fill. Only the markup
   source changes, so a `url`-only record still renders unchanged.
@@ -347,6 +346,54 @@ Decisions (round 3, confirmed by user):
 - The cut-off is configurable because production balance may change with
   optimised code and less index lag.
 
+### 20.10 Responsibility split: spec in core, images by reference
+
+Audit finding: display spec construction is split across crates. `build_plot_spec`
+(`crates/genomehubs-api/src/report/spec_builder.rs`) runs in the API, while the
+Vega render (`plot_spec_to_render_json` in `crates/genomehubs-query/src/report/mod.rs`)
+runs in core. The route reads `display.tree.tracks` before fetching data
+(`crates/genomehubs-api/src/routes/report.rs`), and `attach_tree_phylopics` embeds
+PhyloPic SVG as data URIs after the spec is built. So SDKs need an API call to get
+a spec, and every spec carries network-fetched payloads.
+
+Target split:
+
+| Layer                   | Owns                                                                                              |
+| ----------------------- | ------------------------------------------------------------------------------------------------- |
+| `genomehubs-query` core | `DisplaySpec`, track resolution, `build_plot_spec`, PhyloPic planning, Vega render (WASM, PyO3)     |
+| `genomehubs-api`        | ES fetch, collapse aggregation, `/phylopic` lookup, cache and raster. Returns data and assets only |
+| CLI and SDKs            | Calls the API for data, builds the spec through core, resolves image references, renders          |
+
+Rules:
+
+- Core has no network, filesystem cache, or raster code. Its only PhyloPic role is
+  planning, which is already pure.
+- Specs carry image references, not payloads. A tip holds `{taxon_id, build, format,
+  size}` in place of a data URI. A resolver fills in the image when rendering.
+  The `url`-only fallback from 20.8 still applies.
+- `/phylopic` returns SVG by default. A `format=png` option returns a raster cached
+  by taxon, build, format and size bucket. The size bucket comes from the tip height
+  in the layout, so the same taxon can be cached at several sizes.
+- The display spec is a pure function of `(report data, display)`. Fetching data
+  and building the spec are separate calls, so any caller can re-plot without
+  refetching.
+
+Slices:
+
+1. **Image references (first code slice).** Replace data-URI embedding with
+   references in the spec and add the resolver in the CLI (`plot_to_spec` path).
+   The API still builds the spec and emits refs at the end of the route. Test: a
+   spec with refs renders identically to the current inline spec for the same taxa.
+2. **Move `build_plot_spec` into core.** Pure move with its tests. The API keeps
+   only the route wiring. Expose it through PyO3 and the WASM bindings. The
+   resolver from slice 1 then runs against a core-built spec.
+3. **Raster option on `/phylopic`.** Add `format=png` and the size-bucketed cache.
+   Keep SVG as the default. Test: cache hit on repeat request, separate entries per
+   size and build.
+
+Out of scope here: rasterising inside `scripts/spec_to_image.py`, and changes to
+the phylopic lookup cascade (see the miss-rate findings in 20.3).
+
 ## Suggested order
 
 Tree work comes first. PhyloPic work follows once the tree path is stable.
@@ -357,6 +404,7 @@ Tree work comes first. PhyloPic work follows once the tree path is stable.
 4. 20.7 (verification of the tree path)
 5. 20.1 (stress test): skipped for this phase. Data assumptions are checked against the live API instead.
 6. PhyloPic: 20.2, 20.3, 20.4, 20.8, then 20.6 (wiring for the PhyloPic functions)
+7. 20.10 slices 1 to 3 (image references first, then the spec builder moves to core, then the `/phylopic` raster option). Slice 2 can start once slice 1 is merged.
 
 
 ## Decisions
@@ -385,4 +433,10 @@ Tree work comes first. PhyloPic work follows once the tree path is stable.
   Collapses on the taxon index. Other indexes always bin.
 - **Leaf cap.** `treeThreshold`, not a server constant.
 - **Map.** Deferred. Not in this phase.
+- **Spec construction in core.** `build_plot_spec` moves to `genomehubs-query`
+  so SDKs get a spec without an API call (see 20.10). Decided by the user.
+- **Images by reference.** Specs carry image references, not embedded data URIs.
+  The CLI or SDK resolves them through `/phylopic` (see 20.10). Decided by the user.
+- **Raster format.** `/phylopic` returns SVG by default. PNG is an option, cached
+  per size bucket (see 20.10). Decided by the user.
 

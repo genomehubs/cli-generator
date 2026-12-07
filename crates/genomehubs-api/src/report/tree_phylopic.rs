@@ -3,7 +3,10 @@
 //! The core planner in `genomehubs_query` decides which nodes to look up, so only those lookups
 //! reach PhyloPic. Each image it accepts is stored on its node in the spec.
 
-use genomehubs_query::report::tree_phylopic::{set_node_image, PhylopicImage};
+use std::collections::HashMap;
+
+use futures_util::future::join_all;
+use genomehubs_query::report::tree_phylopic::{set_node_image, PhylopicImage, PhylopicSlotPlan};
 use genomehubs_query::report::{tree_phylopic_plan, tree_phylopic_rotates};
 use serde_json::Value;
 
@@ -11,25 +14,64 @@ use crate::phylopic_client::PhylopicRecord;
 use crate::routes::phylopic::lookup_taxon_image;
 use crate::AppState;
 
+/// How many upcoming candidates are fetched alongside the planner's next probe.
+const PREFETCH_WINDOW: usize = 8;
+
 /// Attach PhyloPic images to the nodes of a tree spec that has a `phylopic` track.
 ///
 /// Does nothing when the spec has no `phylopic` track. A failed lookup is logged and counted as
 /// no image, so one bad taxon does not fail the whole report. When the track rotates, each image
 /// also needs its SVG markup, and an image without it is skipped. Returns `Err` only when the track
 /// options are invalid.
+///
+/// Lookups run ahead of the planner in concurrent batches. The planner still decides from each
+/// result in order, so the chosen images match a sequential run.
 pub async fn attach_tree_phylopics(state: &AppState, spec: &mut Value) -> Result<(), String> {
     let Some(mut plan) = tree_phylopic_plan(spec)? else {
         return Ok(());
     };
     let rotates = tree_phylopic_rotates(spec);
+    let mut looked_up: HashMap<String, Option<PhylopicImage>> = HashMap::new();
     while let Some(taxon_id) = plan.next_probe() {
-        let image = probe_image(state, &taxon_id, rotates).await;
+        if !looked_up.contains_key(&taxon_id) {
+            prefetch(state, &plan, &taxon_id, rotates, &mut looked_up).await;
+        }
+        let image = looked_up.get(&taxon_id).cloned().flatten();
         plan.record(image.is_some());
         if let Some(image) = image {
             set_node_image(spec, &taxon_id, &image);
         }
     }
     Ok(())
+}
+
+/// Look up `next` and the planner's upcoming candidates concurrently, storing each result in `looked_up`.
+///
+/// Taxa already in `looked_up` are not fetched again.
+async fn prefetch(
+    state: &AppState,
+    plan: &PhylopicSlotPlan,
+    next: &str,
+    rotates: bool,
+    looked_up: &mut HashMap<String, Option<PhylopicImage>>,
+) {
+    let mut wanted = vec![next.to_string()];
+    wanted.extend(plan.lookahead(PREFETCH_WINDOW));
+    wanted.retain(|taxon_id| !looked_up.contains_key(taxon_id));
+    let batch_size = wanted.len();
+    let started = std::time::Instant::now();
+    let lookups = wanted.into_iter().map(|taxon_id| async move {
+        let image = probe_image(state, &taxon_id, rotates).await;
+        (taxon_id, image)
+    });
+    for (taxon_id, image) in join_all(lookups).await {
+        looked_up.insert(taxon_id, image);
+    }
+    tracing::debug!(
+        batch_size,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "PhyloPic prefetch batch finished"
+    );
 }
 
 /// Look up the image for one taxon, returning `None` when there is none or the lookup failed.

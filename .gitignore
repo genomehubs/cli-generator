@@ -43,3 +43,6 @@ config/es_integration.toml
 
 # Local working directory for R SDK / extendr experimentation
 workdir/
+
+*tree*.png
+tree-*.json
