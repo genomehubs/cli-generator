@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use futures_util::future::join_all;
 use genomehubs_query::report::tree_phylopic::{set_node_image, PhylopicImage, PhylopicSlotPlan};
-use genomehubs_query::report::{tree_phylopic_plan, tree_phylopic_rotates};
+use genomehubs_query::report::{tree_phylopic_needs_markup, tree_phylopic_plan};
 use serde_json::Value;
 
 use crate::phylopic_client::PhylopicRecord;
@@ -20,8 +20,9 @@ const PREFETCH_WINDOW: usize = 8;
 /// Attach PhyloPic images to the nodes of a tree spec that has a `phylopic` track.
 ///
 /// Does nothing when the spec has no `phylopic` track. A failed lookup is logged and counted as
-/// no image, so one bad taxon does not fail the whole report. When the track rotates, each image
-/// also needs its SVG markup, and an image without it is skipped. Returns `Err` only when the track
+/// no image, so one bad taxon does not fail the whole report. When the track needs markup (it recolours
+/// tips, or turns images on a radial style), each image must have a readable SVG, and an image without one is skipped. The markup is not stored on the
+/// spec; the renderer fetches it from each image's URL. Returns `Err` only when the track
 /// options are invalid.
 ///
 /// Lookups run ahead of the planner in concurrent batches. The planner still decides from each
@@ -30,11 +31,11 @@ pub async fn attach_tree_phylopics(state: &AppState, spec: &mut Value) -> Result
     let Some(mut plan) = tree_phylopic_plan(spec)? else {
         return Ok(());
     };
-    let rotates = tree_phylopic_rotates(spec);
+    let needs_markup = tree_phylopic_needs_markup(spec);
     let mut looked_up: HashMap<String, Option<PhylopicImage>> = HashMap::new();
     while let Some(taxon_id) = plan.next_probe() {
         if !looked_up.contains_key(&taxon_id) {
-            prefetch(state, &plan, &taxon_id, rotates, &mut looked_up).await;
+            prefetch(state, &plan, &taxon_id, needs_markup, &mut looked_up).await;
         }
         let image = looked_up.get(&taxon_id).cloned().flatten();
         plan.record(image.is_some());
@@ -52,7 +53,7 @@ async fn prefetch(
     state: &AppState,
     plan: &PhylopicSlotPlan,
     next: &str,
-    rotates: bool,
+    needs_markup: bool,
     looked_up: &mut HashMap<String, Option<PhylopicImage>>,
 ) {
     let mut wanted = vec![next.to_string()];
@@ -61,7 +62,7 @@ async fn prefetch(
     let batch_size = wanted.len();
     let started = std::time::Instant::now();
     let lookups = wanted.into_iter().map(|taxon_id| async move {
-        let image = probe_image(state, &taxon_id, rotates).await;
+        let image = probe_image(state, &taxon_id, needs_markup).await;
         (taxon_id, image)
     });
     for (taxon_id, image) in join_all(lookups).await {
@@ -76,17 +77,22 @@ async fn prefetch(
 
 /// Look up the image for one taxon, returning `None` when there is none or the lookup failed.
 ///
-/// When `rotates` is set, the image's SVG markup is attached too, since a turned image is redrawn from it.
-async fn probe_image(state: &AppState, taxon_id: &str, rotates: bool) -> Option<PhylopicImage> {
-    let mut image = match lookup_taxon_image(state, taxon_id, &state.default_taxonomy).await {
+/// When `needs_markup` is set, the image is kept only if its SVG can be read, since a recoloured or turned image is redrawn from it.
+/// The markup itself is not stored: the renderer fetches it from `url` when it draws the tree.
+async fn probe_image(
+    state: &AppState,
+    taxon_id: &str,
+    needs_markup: bool,
+) -> Option<PhylopicImage> {
+    let image = match lookup_taxon_image(state, taxon_id, &state.default_taxonomy).await {
         Ok(record) => record.as_ref().map(image_from_record)?,
         Err(error) => {
             tracing::warn!(taxon_id, error = %error, "PhyloPic lookup failed; skipping taxon");
             return None;
         }
     };
-    if rotates {
-        image.svg = Some(fetch_svg_markup(state, &image.url).await?);
+    if needs_markup {
+        fetch_svg_markup(state, &image.url).await?;
     }
     Some(image)
 }
@@ -112,7 +118,7 @@ fn is_svg_url(url: &str) -> bool {
 }
 
 /// GET `url` and return its body as text, failing on an HTTP error status.
-async fn download_text(state: &AppState, url: &str) -> reqwest::Result<String> {
+pub(crate) async fn download_text(state: &AppState, url: &str) -> reqwest::Result<String> {
     state
         .client
         .get(url)

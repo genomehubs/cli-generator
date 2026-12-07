@@ -12,6 +12,7 @@ pub mod display;
 pub mod hybrid;
 pub mod layout;
 pub mod palette;
+pub mod plot_builder;
 pub mod plot_spec;
 pub mod positional;
 pub mod spec_builder;
@@ -189,6 +190,27 @@ pub fn plot_spec_to_render_json(input: &str) -> String {
     }
 }
 
+/// Like [`plot_spec_to_render_json`], but first fills in the SVG markup of each PhyloPic when the tree's track recolours or turns its images.
+///
+/// `fetch` maps an image URL to its SVG markup. Images it cannot supply are drawn upright.
+/// Input that is not JSON, or has no spec, is rendered unchanged so the usual error is returned.
+pub fn plot_spec_to_render_json_with_markup(
+    input: &str,
+    fetch: impl FnMut(&str) -> Option<String>,
+) -> String {
+    let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(input) else {
+        return plot_spec_to_render_json(input);
+    };
+    let Some(spec) = plot_spec_value_mut(&mut parsed) else {
+        return plot_spec_to_render_json(input);
+    };
+    if !tree_phylopic_needs_markup(spec) {
+        return plot_spec_to_render_json(input);
+    }
+    tree_phylopic::fill_svg_markup(spec, fetch);
+    plot_spec_to_render_json(&parsed.to_string())
+}
+
 /// Read the tree display options from `display.tree`; missing values take their defaults.
 ///
 /// `font_size` and `font_scale` are resolved against the canvas. Setting both is an error.
@@ -270,7 +292,10 @@ fn tree_render_options(
             tree_layout::optional_number(tree, "internal_font_size")?,
             "internal_font_size",
         )?,
-        ramp: tree_ramp::parse_ramp_colours(tree.get("ramp").and_then(|ramp| ramp.get("colours")))?,
+        ramp: tree_ramp::parse_ramp_colors(
+            tree.get("ramp")
+                .and_then(|ramp| ramp.get("colors").or_else(|| ramp.get("colours"))),
+        )?,
         track_gap_px: tree_layout::resolve_track_gap_px(tree_layout::optional_number(
             tree,
             "track_gap_px",
@@ -407,7 +432,7 @@ fn tree_cat_labels(spec_val: &serde_json::Value, field: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Whether tip dots would repeat a category track: the dots colour by the report's category field,
+/// Whether tip dots would repeat a category track: the dots color by the report's category field,
 /// so a category track on that same field already shows them.
 fn dots_repeat_category_track(
     spec_val: &serde_json::Value,
@@ -437,10 +462,10 @@ fn dots_repeat_category_track(
 /// `line_thickness_px` sets the stroke width of the branch lines in pixels (default `1`); tip leaders stay one pixel. The rect root has a short branch from the left padding, and the circular root a stub from the centre hole, so the root node is visible.
 /// `internal_labels: true` draws each internal node's scientific name along its branch, ending at the node. It applies to `"rect"`, `"circ"`, and `"radial"`; `"ring"` always names internal nodes. `internal_font_size` sets its size in pixels, and `internal_full_names: true` keeps names whole even when they overhang their branch.
 /// When neither is set on `display.tree`, the top-level `display.font_size` is used in pixels.
-/// `value_display` is `"bar"` (default), `"arc"` (falls back to `"bar"` on `"rect"`), `"ramp"`, `"dot"`, or `"none"`. It draws the spec's `y` axis as bars, arcs, dots, or a colour ramp with a legend. Dot tracks draw no axis: no gridlines and no tick labels. `dot_overlap` (default `0.5`) is how far a dot may spread into each neighbouring bin, as a share of the dot's width, when the bin is wider than the dot; `0` keeps dots within their own bin, and `0.5` lets the largest dot double in diameter.
+/// `value_display` is `"bar"` (default), `"arc"` (falls back to `"bar"` on `"rect"`), `"ramp"`, `"dot"`, or `"none"`. It draws the spec's `y` axis as bars, arcs, dots, or a color ramp with a legend. Dot tracks draw no axis: no gridlines and no tick labels. `dot_overlap` (default `0.5`) is how far a dot may spread into each neighbouring bin, as a share of the dot's width, when the bin is wider than the dot; `0` keeps dots within their own bin, and `0.5` lets the largest dot double in diameter.
 /// `tip_label_width` caps tip label width in pixels; `0` hides tip labels. `error_bar_width` sets the length in pixels of the min and max markers on value bar error bars: `0` draws no error bars, `1` draws a bare line, and unset keeps markers as tall as the bar. `hide_error_bars: true` is the same as `error_bar_width: 0`.
-/// `bar_gap_px` sets the gap between adjacent bars or arcs in pixels; `0` fills the row and unset keeps the default fill. `ramp.colours` is a two-colour hex array (low, high) for value ramp tiles and heatmaps. On collapsed tips a value track's `collapsed_values` picks the one value drawn: `"range"` (default for bar, arc, and dot), `"midpoint"` (default for ramp), `"min"`, or `"max"`. `"range"` is rejected on ramp tracks.
-/// `tracks` is an optional list of tip tracks, drawn in list order in every layout. Each band sits beside the tips, before the value band. Each entry has a `kind`. `"binary"` has a required `field` and optional `colours` (a two-colour array: present, absent) and `width_px`; it draws one present/absent cell per tip. `"stacked"` has a required `fields` list and optional `width_px`, `total`, `max_total`, `display` (`"bar"` default, `"pie"`, `"donut"`, or `"dot"`), and `scale` (`"linear"` default, `"log10"`, `"log2"`, or `"sqrt"`; radial displays only, rejected on bars); each entry is a field name or an object with `field`, `label`, and `colour` (`name` and `color` are aliases). A bar splits by field share, and draws gridlines and tick labels on a straight or radial band, as value tracks do. A pie, donut, or dot sizes each tip by its total, so its area follows the total, and draws no axis. With a fixed `total` or `max_total`, it adds a size legend of three sample totals, with no axis or gridlines. Radial marks are at least 2 px across the radius. `"heatmap"` has a required `fields` list and optional `width_px`, `scale` (`"linear"`, `"log10"`, `"log2"`, or `"sqrt"`), `min`, `max` (which override the data extremes; `min` must be below `max`), and `colours` (a two-colour hex array); it draws one coloured cell per tip and field on one shared domain, with one colour ramp legend whose title wraps the field names. `"value"` draws the spec's `y` axis per tip, with optional `display` (`"bar"` default, `"arc"`, or `"ramp"`), `width_px` (defaults to a share of the layout), `colour` (`"category"` default, `"palette"`, or a `#rrggbb` colour), `bar_gap_px`, `hide_error_bars`, and `error_bar_width` (per-track overrides of the top-level options); a ramp track adds its own legend. Without `min`, a linear value axis starts 1% of its span below the smallest value (at least 1% of the value itself for a single value), rounded up to a whole number when every value is an integer. The floor stays at zero when the data has no positive values. A log10 axis starts one decade below the smallest value, so the smallest value stays visible. Bars and arcs are at least 2 px long, and dots are at least 2 px in radius. `"category"` draws each tip's category colour as one cell, with optional `width_px`, `colour` (same options), `display` (`"bar"` default, `"arc"` as an alias, or `"dot"`, drawn at single-tip size), `bin_count`, and `show_other`. A collapsed category tip fills its full wedge slot. Its `collapsed_values` is `"range"` (default) or `"mode"`: `"range"` draws a mixed tip (children with more than one category) as an open grey outline on a bar or arc, or a grey ring on a dot, while `"mode"` draws the dominant category's colour. When any `"value"` track is listed, it replaces the legacy `value_display` band, and a `"value"` track needs a `y` axis./// A `"phylopic"` track has a required `rank` and optional `size_px` (default `16`). It draws the PhyloPic image stored on each node of that rank, so it needs images attached from the API. It is supported on every tree style, and at most one is allowed per tree. `rotate: true` turns each image to point outward on `"circ"`, `"radial"`, and `"ring"` trees, at a fixed size. On other styles `rotate` is ignored and images stay upright.
+/// `bar_gap_px` sets the gap between adjacent bars or arcs in pixels; `0` fills the row and unset keeps the default fill. `ramp.colors` is a two-color hex array (low, high) for value ramp tiles and heatmaps. On collapsed tips a value track's `collapsed_values` picks the one value drawn: `"range"` (default for bar, arc, and dot), `"midpoint"` (default for ramp), `"min"`, or `"max"`. `"range"` is rejected on ramp tracks.
+/// `tracks` is an optional list of tip tracks, drawn in list order in every layout. Each band sits beside the tips, before the value band. Each entry has a `kind`. `"binary"` has a required `field` and optional `colors` (a two-color array: present, absent) and `width_px`; it draws one present/absent cell per tip. `"stacked"` has a required `fields` list and optional `width_px`, `total`, `max_total`, `display` (`"bar"` default, `"pie"`, `"donut"`, or `"dot"`), and `scale` (`"linear"` default, `"log10"`, `"log2"`, or `"sqrt"`; radial displays only, rejected on bars); each entry is a field name or an object with `field`, `label`, and `color` (`name` and `colour` are aliases). A bar splits by field share, and draws gridlines and tick labels on a straight or radial band, as value tracks do. A pie, donut, or dot sizes each tip by its total, so its area follows the total, and draws no axis. With a fixed `total` or `max_total`, it adds a size legend of three sample totals, with no axis or gridlines. Radial marks are at least 2 px across the radius. `"heatmap"` has a required `fields` list and optional `width_px`, `scale` (`"linear"`, `"log10"`, `"log2"`, or `"sqrt"`), `min`, `max` (which override the data extremes; `min` must be below `max`), and `colors` (a two-color hex array); it draws one colored cell per tip and field on one shared domain, with one color ramp legend whose title wraps the field names. `"value"` draws the spec's `y` axis per tip, with optional `display` (`"bar"` default, `"arc"`, or `"ramp"`), `width_px` (defaults to a share of the layout), `color` (`"category"` default, `"palette"`, or a `#rrggbb` color), `bar_gap_px`, `hide_error_bars`, and `error_bar_width` (per-track overrides of the top-level options); a ramp track adds its own legend. Without `min`, a linear value axis starts 1% of its span below the smallest value (at least 1% of the value itself for a single value), rounded up to a whole number when every value is an integer. The floor stays at zero when the data has no positive values. A log10 axis starts one decade below the smallest value, so the smallest value stays visible. Bars and arcs are at least 2 px long, and dots are at least 2 px in radius. `"category"` draws each tip's category color as one cell, with optional `id` (defaults to `field`; must be unique among category tracks, and is what a phylopic `tip_color_by` names), `width_px`, `color` (same options), `display` (`"bar"` default, `"arc"` as an alias, or `"dot"`, drawn at single-tip size), `bin_count`, and `show_other`. A collapsed category tip fills its full wedge slot. Its `collapsed_values` is `"range"` (default) or `"mode"`: `"range"` draws a mixed tip (children with more than one category) as an open grey outline on a bar or arc, or a grey ring on a dot, while `"mode"` draws the dominant category's color. When any `"value"` track is listed, it replaces the legacy `value_display` band, and a `"value"` track needs a `y` axis./// A `"phylopic"` track has a required `rank` and optional `size_px` (default `16`). It draws the PhyloPic image stored on each node of that rank, so it needs images attached from the API. It is supported on every tree style, and at most one is allowed per tree. `rotate: true` turns each image to point outward on `"circ"`, `"radial"`, and `"ring"` trees, at a fixed size. On other styles `rotate` is ignored and images stay upright. `color` (`#rgb` or `#rrggbb`) recolours every tip's image. `tip_color_by` names the `id` of a `category` track, and each tip takes that track's category colour when it has one, otherwise `color`.
 /// The tip bands (tracks, label, and value band) must fit within 90% of the space beside the tips; a larger budget is an error.
 /// Circular layouts reserve space for axis labels when gridlines are drawn, unless `total_angle` is explicitly `360`.
 /// A spec without `treeNodes` yields an empty tree sized from `display`.
@@ -517,7 +542,7 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
                 let names = spec_val
                     .pointer("/data/treeCatNames")
                     .and_then(|names| names.get(field));
-                let entries = tree_category::annotate_field_colours(
+                let entries = tree_category::annotate_field_colors(
                     &mut tree_nodes,
                     field,
                     &labels,
@@ -527,7 +552,7 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
                 (field.to_string(), entries)
             })
             .collect();
-    let legend = tree_category::annotate_category_colours(
+    let legend = tree_category::annotate_category_colors(
         &mut tree_nodes,
         spec_val.pointer("/data/catBounds"),
         &palette,
@@ -603,7 +628,7 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
     }
 }
 
-/// Vega config for legend and title sizes and text colours.
+/// Vega config for legend and title sizes and text colors.
 ///
 /// The legend title is one pixel larger than its labels. Legend and title text use `theme.text`.
 fn legend_config(label_px: f64, theme: &tree_theme::TreeTheme) -> serde_json::Value {
@@ -696,11 +721,11 @@ pub fn tree_phylopic_plan(
     Ok(Some(if wraps { plan.wrap_around() } else { plan }))
 }
 
-/// Whether the spec's `phylopic` track turns its images, so their SVG markup must be attached.
+/// Whether the spec's `phylopic` track needs its SVG markup: it recolours tips, or turns images on a radial style.
 ///
-/// Reads the track's `rotate` key and the tree style directly. Only radial styles turn images, so other
-/// styles need no markup. Invalid tracks report as not rotating; `tree_phylopic_plan` reports them.
-pub fn tree_phylopic_rotates(spec_val: &serde_json::Value) -> bool {
+/// Recolouring needs markup on every style, while turning needs it only on radial styles. Invalid tracks
+/// report as not needing markup; `tree_phylopic_plan` reports them.
+pub fn tree_phylopic_needs_markup(spec_val: &serde_json::Value) -> bool {
     let tree = spec_val
         .pointer("/display/tree")
         .unwrap_or(&serde_json::Value::Null);
@@ -708,9 +733,6 @@ pub fn tree_phylopic_rotates(spec_val: &serde_json::Value) -> bool {
         .get("tree_style")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("rect");
-    if !tree_track::style_turns_images(style) {
-        return false;
-    }
     tree.get("tracks")
         .and_then(serde_json::Value::as_array)
         .and_then(|tracks| {
@@ -719,7 +741,9 @@ pub fn tree_phylopic_rotates(spec_val: &serde_json::Value) -> bool {
             })
         })
         .and_then(|track| tree_phylopic::parse_phylopic_track(track).ok())
-        .is_some_and(|track| track.rotate)
+        .is_some_and(|track| {
+            track.recolours() || (track.rotate && tree_track::style_turns_images(style))
+        })
 }
 
 /// Return the `PlotSpec` object from a bare spec or a full `/report` response.
@@ -728,6 +752,15 @@ fn plot_spec_value(parsed: &serde_json::Value) -> Option<&serde_json::Value> {
         Some(parsed)
     } else {
         parsed.get("plot_spec")
+    }
+}
+
+/// Mutable form of [`plot_spec_value`].
+fn plot_spec_value_mut(parsed: &mut serde_json::Value) -> Option<&mut serde_json::Value> {
+    if parsed.get("report_type").is_some() {
+        Some(parsed)
+    } else {
+        parsed.get_mut("plot_spec")
     }
 }
 
@@ -1356,7 +1389,7 @@ fn vl_histogram(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_
                     "grouped" => {
                         // Use xOffset to separate categories within each bucket.
                         // Also explicitly disable stacking so viewers that auto-stack
-                        // aggregated colour channels will render grouped bars.
+                        // aggregated color channels will render grouped bars.
                         if let Some(y_obj) = y_encoding.as_object_mut() {
                             y_obj.insert("stack".to_string(), serde_json::Value::Null);
                         }
@@ -1380,7 +1413,7 @@ fn vl_histogram(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_
                         base["facet"] =
                             serde_json::json!({"row": {"field": "cat", "type": "nominal"}});
                         base["spec"] = spec_obj;
-                        // Keep colour/legend off for facet default; caller can style separately
+                        // Keep color/legend off for facet default; caller can style separately
                         return base;
                     }
                     _ => {
@@ -1901,7 +1934,7 @@ impl ArcDataEntry {
 }
 
 /// Vega-Lite renderer for `arc_batch` PlotSpec data.
-/// Produces a layered semicircular concentric ring chart coloured by series.
+/// Produces a layered semicircular concentric ring chart colored by series.
 fn vl_arc_batch(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_json::Value {
     let data_entries = spec
         .get("data")
@@ -2150,8 +2183,8 @@ fn vl_arc(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_json::
     base
 }
 
-/// Colour scheme for rank rings; change it to recolour the rings.
-const RING_COLOUR_SCHEME: &str = "category10";
+/// Color scheme for rank rings; change it to recolor the rings.
+const RING_COLOR_SCHEME: &str = "category10";
 
 /// Neutral fill for the context span of each ring.
 const RING_TRACK_FILL: &str = "#cccccc";
@@ -2327,7 +2360,7 @@ fn ring_band_layers(
     domain: &[String],
 ) -> Vec<serde_json::Value> {
     let label = ring_label(ring);
-    let colour = ring_colour_encoding(domain);
+    let color = ring_color_encoding(domain);
     let track = ring_arc_layer(
         serde_json::json!([{"start": semicircle_angle(0.0), "end": semicircle_angle(1.0)}]),
         band,
@@ -2344,7 +2377,7 @@ fn ring_band_layers(
             }]),
             band,
             serde_json::json!({"fillOpacity": RING_REFERENCE_OPACITY}),
-            serde_json::json!({"color": colour.clone(), "stroke": colour.clone()}),
+            serde_json::json!({"color": color.clone(), "stroke": color.clone()}),
         ));
     }
     if feature > 0.0 {
@@ -2356,7 +2389,7 @@ fn ring_band_layers(
             }]),
             band,
             serde_json::json!({}),
-            serde_json::json!({"color": colour.clone(), "stroke": colour}),
+            serde_json::json!({"color": color.clone(), "stroke": color}),
         ));
     }
     layers
@@ -2367,13 +2400,13 @@ fn semicircle_angle(fraction: f64) -> f64 {
     -std::f64::consts::FRAC_PI_2 + fraction * std::f64::consts::PI
 }
 
-/// Colour channel that maps ring labels through the ring colour scheme.
-fn ring_colour_encoding(domain: &[String]) -> serde_json::Value {
+/// Color channel that maps ring labels through the ring color scheme.
+fn ring_color_encoding(domain: &[String]) -> serde_json::Value {
     serde_json::json!({
         "field": "label",
         "type": "nominal",
         "legend": null,
-        "scale": {"scheme": RING_COLOUR_SCHEME, "domain": domain}
+        "scale": {"scheme": RING_COLOR_SCHEME, "domain": domain}
     })
 }
 
@@ -2476,7 +2509,7 @@ fn ring_legend_items(
         .collect()
 }
 
-/// Legend under the arcs: rank name and counts right-aligned to a colour bar per item.
+/// Legend under the arcs: rank name and counts right-aligned to a color bar per item.
 fn ring_legend_layers(
     items: Vec<serde_json::Value>,
     outer_radius: f64,
@@ -2484,7 +2517,7 @@ fn ring_legend_layers(
 ) -> Vec<serde_json::Value> {
     let name_size = outer_radius * RING_LEGEND_NAME_RATIO;
     let counts_size = outer_radius * RING_LEGEND_COUNTS_RATIO;
-    let colour = ring_colour_encoding(domain);
+    let color = ring_color_encoding(domain);
     let text_x = serde_json::json!({"field": "text_x", "type": "quantitative", "scale": null});
     vec![
         serde_json::json!({
@@ -2495,7 +2528,7 @@ fn ring_legend_layers(
                 "x2": {"field": "bar_x1", "type": "quantitative", "scale": null},
                 "y": {"field": "bar_y0", "type": "quantitative", "scale": null},
                 "y2": {"field": "bar_y1", "type": "quantitative", "scale": null},
-                "color": colour.clone()
+                "color": color.clone()
             }
         }),
         serde_json::json!({
@@ -2505,7 +2538,7 @@ fn ring_legend_layers(
                 "x": text_x.clone(),
                 "y": {"field": "name_y", "type": "quantitative", "scale": null},
                 "text": {"field": "label", "type": "nominal"},
-                "color": colour
+                "color": color
             }
         }),
         serde_json::json!({
@@ -3487,7 +3520,7 @@ fn vl_scatter(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_js
                 }
             }
 
-            // Colour domain from zDomain if provided (as Value)
+            // Color domain from zDomain if provided (as Value)
             let color_domain_value = spec
                 .get("data")
                 .and_then(|d| d.get("zDomain"))
@@ -3882,20 +3915,23 @@ mod tests {
     }
 
     #[test]
-    fn tree_phylopic_rotates_reads_the_phylopic_track_on_radial_styles() {
+    fn tree_phylopic_needs_markup_for_turned_radial_images_or_tip_colours() {
         let spec = |style: &str, track: serde_json::Value| serde_json::json!({"display": {"tree": {"tree_style": style, "tracks": [track]}}});
         let rotating = serde_json::json!({"kind": "phylopic", "rank": "genus", "rotate": true});
-        assert!(tree_phylopic_rotates(&spec("circ", rotating.clone())));
-        assert!(!tree_phylopic_rotates(&spec("rect", rotating)));
-        assert!(!tree_phylopic_rotates(&spec(
+        assert!(tree_phylopic_needs_markup(&spec("circ", rotating.clone())));
+        assert!(!tree_phylopic_needs_markup(&spec("rect", rotating)));
+        assert!(!tree_phylopic_needs_markup(&spec(
             "circ",
             serde_json::json!({"kind": "phylopic", "rank": "genus"})
         )));
-        assert!(!tree_phylopic_rotates(&spec(
+        let coloured = serde_json::json!({"kind": "phylopic", "rank": "genus", "color": "#ff7001"});
+        assert!(tree_phylopic_needs_markup(&spec("rect", coloured.clone())));
+        assert!(tree_phylopic_needs_markup(&spec("circ", coloured)));
+        assert!(!tree_phylopic_needs_markup(&spec(
             "circ",
             serde_json::json!({"kind": "value"})
         )));
-        assert!(!tree_phylopic_rotates(&serde_json::json!({})));
+        assert!(!tree_phylopic_needs_markup(&serde_json::json!({})));
     }
 
     #[test]
@@ -3915,6 +3951,36 @@ mod tests {
         let out: serde_json::Value =
             serde_json::from_str(&plot_spec_to_vega_json(&spec.to_string())).unwrap();
         assert!(out.get("error").is_none(), "{out}");
+    }
+
+    #[test]
+    fn rotating_phylopic_markup_fetched_at_render_matches_inline_markup() {
+        let markup = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 40"><rect width="80" height="40"/></svg>"#;
+        let spec = |svg: Option<&str>| {
+            let mut image = serde_json::json!({"url": "https://images.phylopic.org/x.svg", "ratio": 2.0, "licence": "CC0-1.0"});
+            if let Some(svg) = svg {
+                image["svg"] = serde_json::json!(svg);
+            }
+            serde_json::json!({
+                "report_type": "tree",
+                "display": {"width": 800, "height": 800, "tree": {
+                    "tree_style": "circ",
+                    "tracks": [{"kind": "phylopic", "rank": "genus", "size_px": 16, "rotate": true}]
+                }},
+                "data": {"treeNodes": {
+                    "r": {"taxon_rank": "family", "children": {"c": {}, "v": {}}},
+                    "c": {"taxon_rank": "genus", "scientific_name": "Canis", "branch_length": 1.0, "phylopic": image},
+                    "v": {"taxon_rank": "genus", "scientific_name": "Vulpes", "branch_length": 1.0}
+                }}
+            })
+            .to_string()
+        };
+        let fetched = plot_spec_to_render_json_with_markup(&spec(None), |url| {
+            assert_eq!(url, "https://images.phylopic.org/x.svg");
+            Some(markup.to_string())
+        });
+        assert_eq!(fetched, plot_spec_to_render_json(&spec(Some(markup))));
+        assert!(fetched.contains("data:image/svg+xml"), "{fetched}");
     }
 
     #[test]
@@ -3974,6 +4040,51 @@ mod tests {
             }}
         });
         serde_json::from_str(&plot_spec_to_render_json(&spec.to_string())).unwrap()
+    }
+
+    #[test]
+    fn render_with_markup_colours_tips_by_category_then_fallback() {
+        let svg = r##"<svg viewBox="0 0 10 10"><path fill="#000000" d="M0 0"/></svg>"##;
+        let genus_image = |url: &str| tree_phylopic::PhylopicImage {
+            url: url.to_string(),
+            ratio: 1.0,
+            credit: None,
+            licence: "CC0 1.0".to_string(),
+            svg: None,
+        };
+        let mut spec = serde_json::json!({
+            "report_type": "tree",
+            "display": {"width": 800, "height": 600, "tree": {
+                "tree_style": "circ",
+                "tracks": [
+                    {"kind": "category", "id": "superfamily", "field": "superfamily"},
+                    {"kind": "phylopic", "rank": "genus", "rotate": true,
+                     "tip_color_by": "superfamily", "color": "#cccccc"}
+                ]
+            }},
+            "data": {
+                "treeCatLabels": {"superfamily": ["Canoidea"]},
+                "treeNodes": {
+                    "r": {"children": {"a": {}, "b": {}}},
+                    "a": {"taxon_rank": "genus", "scientific_name": "A", "branch_length": 1.0,
+                          "catLabels": {"superfamily": "Canoidea"}},
+                    "b": {"taxon_rank": "genus", "scientific_name": "B", "branch_length": 1.0}
+                }
+            }
+        });
+        for taxon_id in ["a", "b"] {
+            let image = genus_image(&format!("https://images.phylopic.org/{taxon_id}.svg"));
+            tree_phylopic::set_node_image(&mut spec, taxon_id, &image);
+        }
+        let palette = palette::categorical_palette(None).unwrap();
+        let category_hex = palette[0].to_lowercase().replace('#', "%23");
+        let out =
+            plot_spec_to_render_json_with_markup(&spec.to_string(), |_| Some(svg.to_string()));
+        assert!(
+            out.contains(&category_hex),
+            "category colour missing: {category_hex}"
+        );
+        assert!(out.contains("%23cccccc"), "fallback colour missing");
     }
 
     /// Find the first object whose `from.data` starts with `prefix`, searching the spec depth first.
@@ -4265,7 +4376,7 @@ mod tests {
             layers[2]
                 .pointer("/encoding/color/scale/scheme")
                 .and_then(|v| v.as_str()),
-            Some(RING_COLOUR_SCHEME)
+            Some(RING_COLOR_SCHEME)
         );
         assert_eq!(
             layers[2].pointer("/encoding/color/scale/domain"),

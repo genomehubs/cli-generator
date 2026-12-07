@@ -1,17 +1,17 @@
-//! Server-side PlotSpec construction helpers.
+//! PlotSpec construction from report payloads.
 //!
 //! Build a fully-resolved `PlotSpec` from a report payload and optional
-//! `display` hints. This lives in the API crate because it may consult
-//! server-side knowledge (report JSON shapes) and is not intended for the
-//! WASM-local build path.
+//! `display` hints. Pure JSON-to-spec logic, so it lives in core and is shared
+//! by the API, the CLI and (later) the SDKs.
 
 use serde_json::{json, Value};
 
-use genomehubs_query::report::display::TickLabelPlacement;
-use genomehubs_query::report::plot_spec::{AxisMeta, PlotReportType, SeriesMeta};
-use genomehubs_query::report::tree_value_axis::axis_from_report;
-use genomehubs_query::report::DisplaySpec;
-use genomehubs_query::report::PlotSpec;
+use super::display::TickLabelPlacement;
+use super::plot_spec::{AxisMeta, PlotReportType, SeriesMeta};
+use super::spec_builder::resolve_axis_display;
+use super::tree_value_axis::axis_from_report;
+use super::DisplaySpec;
+use super::PlotSpec;
 
 fn parse_display(display: Option<&Value>) -> DisplaySpec {
     if let Some(dv) = display {
@@ -417,9 +417,7 @@ pub fn build_plot_spec(
                             .histogram
                             .as_ref()
                             .and_then(|h| h.x_axis.as_ref());
-                        genomehubs_query::report::spec_builder::resolve_axis_display(
-                            meta, axis_opts,
-                        );
+                        resolve_axis_display(meta, axis_opts);
                         let buckets = report_data
                             .get("buckets")
                             .and_then(|v| v.as_array())
@@ -483,9 +481,7 @@ pub fn build_plot_spec(
                                     .as_ref()
                                     .and_then(|h| h.x_axis.as_ref())
                             });
-                        genomehubs_query::report::spec_builder::resolve_axis_display(
-                            meta, axis_opts,
-                        );
+                        resolve_axis_display(meta, axis_opts);
                         let buckets = report_data
                             .get("buckets")
                             .and_then(|v| v.as_array())
@@ -512,9 +508,7 @@ pub fn build_plot_spec(
                                     .as_ref()
                                     .and_then(|h| h.y_axis.as_ref())
                             });
-                        genomehubs_query::report::spec_builder::resolve_axis_display(
-                            meta, axis_opts,
-                        );
+                        resolve_axis_display(meta, axis_opts);
                         // Prefer explicit yBucketLabels (human-readable taxon rank names)
                         // then fall back to yBuckets for both keyword and numeric axes.
                         let explicit_labels: Option<&[Value]> = report_data

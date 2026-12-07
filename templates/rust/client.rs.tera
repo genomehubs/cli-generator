@@ -742,7 +742,7 @@ pub struct PositionalOptions {
     pub reorient: bool,
     /// Maximum features to fetch from ES.
     pub max_features: usize,
-    /// Category field for colour coding (e.g. `"busco_status"`).
+    /// Category field for color coding (e.g. `"busco_status"`).
     pub cat: Option<String>,
     /// Category axis options string.
     pub cat_opts: Option<String>,
@@ -846,7 +846,7 @@ pub struct ReportOptions {
     pub y: Option<String>,
     /// Y-axis modifiers.
     pub y_opts: Option<String>,
-    /// Category field for colour splits.
+    /// Category field for color splits.
     pub cat: Option<String>,
     /// Category modifiers.
     pub cat_opts: Option<String>,

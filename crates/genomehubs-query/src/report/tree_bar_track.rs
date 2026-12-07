@@ -2,20 +2,21 @@
 //!
 //! A value track draws its `field`'s values per tip as bars, arcs, or ramp tiles, scaled by
 //! that field's own bounds, in the track's position within the band order. A category track
-//! draws each tip's colour for its `field` as one cell. Both take `colour`: `"category"` (the
-//! default), `"palette"` for the track's palette colour, or a `#rrggbb` colour for every tip. A
+//! draws each tip's color for its `field` as one cell. Both take `color` (legacy `colour` also
+//! accepted): `"category"` (the default), `"palette"` for the track's palette color, or a
+//! `#rrggbb` color for every tip. A
 //! value track's `display` is `"bar"` (the default), `"arc"`, `"ramp"`, or `"dot"`; arcs fall back
 //! to bars where the band is linear, and dots are centred in the band with no error whiskers.
 
 use serde_json::{json, Map, Value};
 
-use super::palette::is_hex_colour;
+use super::palette::is_hex_color;
 use super::plot_spec::AxisMeta;
 use super::tree_bars::{
     add_ramp_legend, path_mark, slot_band, value_band_px, value_marks_styled, AxisStyle,
     GridlineStyle, ValueBand, RAMP_SCALE,
 };
-use super::tree_category::{field_colour, insert_layer, node_colour};
+use super::tree_category::{field_color, insert_layer, node_color};
 use super::tree_dot::{band_centre, dot_mark, dot_row, max_radius_px, ring_mark};
 use super::tree_layout::{
     parse_bar_gap_px, parse_error_bar_width, CollapsedValues, ErrorBarWidth, TreeRenderOptions,
@@ -31,20 +32,20 @@ const DATA_CATEGORY_OPEN: &str = "Open";
 /// Node key holding each collapsed field's mixed-category flags.
 const CAT_MIXED_KEY: &str = "catMixed";
 /// Grey drawn for an ambiguous collapsed category, as an open outline or ring.
-const AMBIGUOUS_COLOUR: &str = "#9e9e9e";
+const AMBIGUOUS_COLOR: &str = "#9e9e9e";
 /// Stroke width in pixels of an ambiguous collapsed category outline.
 const AMBIGUOUS_OUTLINE_PX: f64 = 1.0;
 /// Suffix prefix for value track marks; the track index is appended.
 const VALUE_SUFFIX: &str = "Track";
 
-/// Where a value or category track takes its colour from.
+/// Where a value or category track takes its color from.
 #[derive(Debug, Clone, PartialEq)]
-pub enum TrackColour {
-    /// The tip's category colour. Value tracks fall back to the default bar colour; category tracks leave the tip blank.
+pub enum TrackColor {
+    /// The tip's category color. Value tracks fall back to the default bar color; category tracks leave the tip blank.
     Category,
-    /// The palette colour at this track's position in the track list.
+    /// The palette color at this track's position in the track list.
     Palette(String),
-    /// One fixed colour for every tip.
+    /// One fixed color for every tip.
     Fixed(String),
 }
 
@@ -68,8 +69,8 @@ pub struct ValueTrack {
     pub(super) display: ValueDisplay,
     /// Band width in pixels; `None` takes the default share of the layout extent.
     pub(super) width_px: Option<f64>,
-    /// Colour of each tip's mark.
-    pub(super) colour: TrackColour,
+    /// Color of each tip's mark.
+    pub(super) color: TrackColor,
     /// Error bar marker width; `None` inherits the tree-level `error_bar_width`.
     pub(super) error_bar_width: Option<ErrorBarWidth>,
     /// Gap in pixels between this track's bars or arcs; `None` inherits the tree-level `bar_gap_px`.
@@ -109,12 +110,14 @@ impl ValueTrack {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct CategoryTrack {
-    /// Field whose category labels colour the cells.
+    /// Field whose category labels color the cells.
     pub(super) field: String,
+    /// Name other tracks use to reference this category, such as a phylopic `tip_color_by`.
+    pub(super) id: String,
     /// Band width in pixels; `None` takes `DEFAULT_TRACK_WIDTH_PX`.
     pub(super) width_px: Option<f64>,
-    /// Colour of each tip's cell.
-    pub(super) colour: TrackColour,
+    /// Color of each tip's cell.
+    pub(super) color: TrackColor,
     /// Gap in pixels between this track's cells; `None` inherits the tree-level `bar_gap_px`.
     pub(super) bar_gap_px: Option<f64>,
     /// Mark drawn for each tip: a bar cell or a dot.
@@ -126,10 +129,10 @@ pub struct CategoryTrack {
 /// How a collapsed tip's category is drawn when its children disagree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CategoryCollapsed {
-    /// An open grey outline (or ring for dots) when the children are mixed; the dominant colour otherwise.
+    /// An open grey outline (or ring for dots) when the children are mixed; the dominant color otherwise.
     #[default]
     Range,
-    /// The dominant category's colour, whether or not the children are mixed.
+    /// The dominant category's color, whether or not the children are mixed.
     Mode,
 }
 
@@ -150,7 +153,7 @@ pub enum CategoryCellDisplay {
     /// A cell across the tip's band, or its wedge slot on a collapsed tip.
     #[default]
     Bar,
-    /// A dot at the single-tip size, coloured by category.
+    /// A dot at the single-tip size, colored by category.
     Dot,
 }
 
@@ -167,15 +170,13 @@ fn parse_category_display(config: &Value) -> Result<CategoryCellDisplay, String>
     }
 }
 
-/// Read a value track from `config`: optional `display`, `width_px`, `colour`, `bar_gap_px`,
-/// error bar settings (`error_bar_width` or `hide_error_bars`), `ticks`, and `gridlines`.
+/// Read a value track from `config`: optional `display`, `width_px`, `color` (legacy `colour` also
+/// accepted), `bar_gap_px`, error bar settings (`error_bar_width` or `hide_error_bars`), `ticks`,
+/// and `gridlines`.
 ///
-/// `palette_colour` is the colour used when `colour` is `"palette"`. A display of
+/// `palette_color` is the color used when `color` is `"palette"`. A display of
 /// `"none"` is rejected because a track that draws nothing is a configuration error.
-pub(super) fn parse_value_track(
-    config: &Value,
-    palette_colour: &str,
-) -> Result<ValueTrack, String> {
+pub(super) fn parse_value_track(config: &Value, palette_color: &str) -> Result<ValueTrack, String> {
     let display = ValueDisplay::parse(optional_str(config, "display")?)?;
     if display == ValueDisplay::Off {
         return Err(
@@ -186,7 +187,7 @@ pub(super) fn parse_value_track(
         field: track_field(config, "value track")?,
         display,
         width_px: optional_width_px(config, "value track")?,
-        colour: parse_track_colour(config, palette_colour)?,
+        color: parse_track_color(config, palette_color)?,
         error_bar_width: parse_error_bar_width(config)?,
         bar_gap_px: parse_bar_gap_px(config)?,
         collapsed_values: parse_collapsed_values(config, display)?,
@@ -241,23 +242,37 @@ fn parse_ticks(config: &Value) -> Result<TickSpec, String> {
         .map(TickSpec::Values)
 }
 
-/// Read a category track from `config`: optional `display`, `width_px`, and `colour`.
+/// Read a category track from `config`: optional `id`, `display`, `width_px`, and `color` (legacy
+/// `colour` also accepted).
 ///
-/// `palette_colour` is the colour used when `colour` is `"palette"`. A `values` list is
+/// `id` defaults to the field name and must be unique among the category tracks of a tree.
+/// `palette_color` is the color used when `color` is `"palette"`. A `values` list is
 /// applied by the API, which resolves aliases into the labels this track draws, so it is
 /// not read here.
 pub(super) fn parse_category_track(
     config: &Value,
-    palette_colour: &str,
+    palette_color: &str,
 ) -> Result<CategoryTrack, String> {
+    let field = track_field(config, "category track")?;
+    let id = parse_category_id(config, &field)?;
     Ok(CategoryTrack {
-        field: track_field(config, "category track")?,
+        field,
+        id,
         width_px: optional_width_px(config, "category track")?,
-        colour: parse_track_colour(config, palette_colour)?,
+        color: parse_track_color(config, palette_color)?,
         bar_gap_px: parse_bar_gap_px(config)?,
         display: parse_category_display(config)?,
         collapsed_values: parse_category_collapsed(config)?,
     })
+}
+
+/// Read the optional category `id`, which defaults to `field` and must not be empty.
+fn parse_category_id(config: &Value, field: &str) -> Result<String, String> {
+    match optional_str(config, "id")? {
+        None => Ok(field.to_string()),
+        Some("") => Err("category track id must not be empty".to_string()),
+        Some(id) => Ok(id.to_string()),
+    }
 }
 
 /// Read the required `field` of a value or category track; `kind` names the track in the error.
@@ -287,19 +302,23 @@ fn optional_width_px(config: &Value, kind: &str) -> Result<Option<f64>, String> 
     }
 }
 
-/// Read `colour`: `"category"` (the default), `"palette"`, or a `#rrggbb` colour.
+/// Read `color` (or the legacy `colour`): `"category"` (the default), `"palette"`, or a `#rrggbb` color.
 ///
-/// The key `color` is rejected rather than ignored, so a misspelt colour cannot pass silently.
-fn parse_track_colour(config: &Value, palette_colour: &str) -> Result<TrackColour, String> {
-    if config.get("color").is_some() {
-        return Err("track takes \"colour\", not \"color\"".to_string());
-    }
-    match optional_str(config, "colour")? {
-        None | Some("category") => Ok(TrackColour::Category),
-        Some("palette") => Ok(TrackColour::Palette(palette_colour.to_string())),
-        Some(hex) if is_hex_colour(hex) => Ok(TrackColour::Fixed(hex.to_string())),
+/// Giving both keys is rejected rather than guessing which one applies.
+fn parse_track_color(config: &Value, palette_color: &str) -> Result<TrackColor, String> {
+    let value = match (config.get("color"), config.get("colour")) {
+        (Some(_), Some(_)) => {
+            return Err("track takes \"color\" or \"colour\", not both".to_string())
+        }
+        (Some(_), None) => optional_str(config, "color")?,
+        _ => optional_str(config, "colour")?,
+    };
+    match value {
+        None | Some("category") => Ok(TrackColor::Category),
+        Some("palette") => Ok(TrackColor::Palette(palette_color.to_string())),
+        Some(hex) if is_hex_color(hex) => Ok(TrackColor::Fixed(hex.to_string())),
         Some(other) => Err(format!(
-            "track colour must be \"category\", \"palette\", or a #rrggbb colour, got {other}"
+            "track color must be \"category\", \"palette\", or a #rrggbb color, got {other}"
         )),
     }
 }
@@ -316,46 +335,44 @@ pub(super) fn category_track_width(track: &CategoryTrack) -> f64 {
     track.width_px.unwrap_or(DEFAULT_TRACK_WIDTH_PX)
 }
 
-/// Colour of `taxon_id` under `colour`; `None` when a category colour is needed but absent.
-fn track_colour(
+/// Color of `taxon_id` under `color`; `None` when a category color is needed but absent.
+fn track_color(
     tree_nodes: &Map<String, Value>,
     taxon_id: &str,
-    colour: &TrackColour,
+    color: &TrackColor,
 ) -> Option<String> {
-    match colour {
-        TrackColour::Category => node_colour(tree_nodes, taxon_id).map(str::to_string),
-        TrackColour::Palette(text) | TrackColour::Fixed(text) => Some(text.clone()),
+    match color {
+        TrackColor::Category => node_color(tree_nodes, taxon_id).map(str::to_string),
+        TrackColor::Palette(text) | TrackColor::Fixed(text) => Some(text.clone()),
     }
 }
 
-/// Colour of `taxon_id` for a category track: its own field's colour under `Category`, else `track_colour`.
-fn category_track_colour(
+/// Color of `taxon_id` for a category track: its own field's color under `Category`, else `track_color`.
+fn category_track_color(
     tree_nodes: &Map<String, Value>,
     taxon_id: &str,
     track: &CategoryTrack,
 ) -> Option<String> {
-    match &track.colour {
-        TrackColour::Category => {
-            field_colour(tree_nodes, taxon_id, &track.field).map(str::to_string)
-        }
-        colour => track_colour(tree_nodes, taxon_id, colour),
+    match &track.color {
+        TrackColor::Category => field_color(tree_nodes, taxon_id, &track.field).map(str::to_string),
+        color => track_color(tree_nodes, taxon_id, color),
     }
 }
 
-/// Colour function for value marks: the track colour, or `default_bar` when a tip has no category colour.
-fn value_colour_of<'a>(
+/// Color function for value marks: the track color, or `default_bar` when a tip has no category color.
+fn value_color_of<'a>(
     tree_nodes: &'a Map<String, Value>,
-    colour: &'a TrackColour,
+    color: &'a TrackColor,
     default_bar: &'a str,
 ) -> impl Fn(&str) -> String + 'a {
     move |taxon_id| {
-        track_colour(tree_nodes, taxon_id, colour).unwrap_or_else(|| default_bar.to_string())
+        track_color(tree_nodes, taxon_id, color).unwrap_or_else(|| default_bar.to_string())
     }
 }
 
 /// Add a value track's marks for the tips in `band`, scaled by the track's own field axis.
 ///
-/// The marks use the track's `display` and colour, and a ramp track adds its own legend
+/// The marks use the track's `display` and color, and a ramp track adds its own legend
 /// named by `index`. Adds nothing when the track has no axis.
 pub(super) fn add_value_track(
     spec: &mut Value,
@@ -385,9 +402,9 @@ pub(super) fn add_value_track(
         band,
         &options,
         track.axis_style(),
-        value_colour_of(
+        value_color_of(
             inputs.tree_nodes,
-            &track.colour,
+            &track.color,
             &inputs.options.theme.default_bar,
         ),
     )
@@ -402,7 +419,7 @@ pub(super) fn add_value_track(
     }
 }
 
-/// Add a category track's marks for the tips in `band`; a tip with no colour gets no mark.
+/// Add a category track's marks for the tips in `band`; a tip with no color gets no mark.
 ///
 /// A `bar` cell fills the tip's band, or its wedge slot on a collapsed tip. A `dot` is the
 /// single-tip size wherever it sits, so a collapsed tip never draws a larger dot.
@@ -457,13 +474,13 @@ pub(super) fn add_category_track(
     }
 }
 
-/// A tip's category colour and whether it is drawn as an open, ambiguous mark.
+/// A tip's category color and whether it is drawn as an open, ambiguous mark.
 struct CategoryCell {
-    colour: String,
+    color: String,
     outlined: bool,
 }
 
-/// The category cell for `taxon_id`, or `None` when the tip has no colour.
+/// The category cell for `taxon_id`, or `None` when the tip has no color.
 ///
 /// A collapsed tip is outlined when `collapsed_values` is `range` and its children disagree.
 fn category_cell(
@@ -471,10 +488,10 @@ fn category_cell(
     taxon_id: &str,
     track: &CategoryTrack,
 ) -> Option<CategoryCell> {
-    let colour = category_track_colour(inputs.tree_nodes, taxon_id, track)?;
+    let color = category_track_color(inputs.tree_nodes, taxon_id, track)?;
     let outlined = track.collapsed_values == CategoryCollapsed::Range
         && is_mixed_category(inputs.tree_nodes, taxon_id, &track.field);
-    Some(CategoryCell { colour, outlined })
+    Some(CategoryCell { color, outlined })
 }
 
 /// Whether a collapsed tip's children disagree on `field`, from its `catMixed` flag.
@@ -510,13 +527,13 @@ fn category_cell_rows(
             if outlined {
                 return Some(json!({
                     "path": shape.outline_path(*tip, 0.0, shape.band_px),
-                    "colour": AMBIGUOUS_COLOUR,
+                    "color": AMBIGUOUS_COLOR,
                     "width": AMBIGUOUS_OUTLINE_PX,
                 }));
             }
             Some(json!({
                 "path": shape.region_path(*tip, 0.0, shape.band_px),
-                "colour": cell.colour,
+                "color": cell.color,
                 "width": shape.thickness_px,
             }))
         })
@@ -541,12 +558,12 @@ fn category_dot_rows(
             if cell.outlined != outlined {
                 return None;
             }
-            let colour = if outlined {
-                AMBIGUOUS_COLOUR.to_string()
+            let color = if outlined {
+                AMBIGUOUS_COLOR.to_string()
             } else {
-                cell.colour
+                cell.color
             };
-            Some(dot_row(band_centre(band, *tip), radius_px, &colour))
+            Some(dot_row(band_centre(band, *tip), radius_px, &color))
         })
         .collect()
 }
@@ -559,8 +576,8 @@ mod tests {
     use crate::report::tree_bars::BandShape;
     use crate::report::tree_layout::TipAlignment;
 
-    const PALETTE_COLOUR: &str = "#aaaaaa";
-    const DEFAULT_BAR_COLOUR: &str = "#4e79a7";
+    const PALETTE_COLOR: &str = "#aaaaaa";
+    const DEFAULT_BAR_COLOR: &str = "#4e79a7";
 
     fn axis() -> AxisMeta {
         AxisMeta {
@@ -589,12 +606,12 @@ mod tests {
         }
     }
 
-    /// Tree where `a` and `c` have category colours (`catColour` and `rank` field colours) and `a` and `b` have a genome size.
+    /// Tree where `a` and `c` have category colors (`catColor` and `rank` field colors) and `a` and `b` have a genome size.
     fn tree_nodes() -> Map<String, Value> {
         json!({
-            "a": {"catColour": "#ff0000", "fieldColours": {"rank": "#ff0000"}, "fields": {"genome_size": {"display_value": 50.0}}},
+            "a": {"catColor": "#ff0000", "fieldColors": {"rank": "#ff0000"}, "fields": {"genome_size": {"display_value": 50.0}}},
             "b": {"fields": {"genome_size": {"display_value": 80.0}}},
-            "c": {"catColour": "#00ff00", "fieldColours": {"rank": "#00ff00"}}
+            "c": {"catColor": "#00ff00", "fieldColors": {"rank": "#00ff00"}}
         })
         .as_object()
         .unwrap()
@@ -633,42 +650,39 @@ mod tests {
     }
 
     #[test]
-    fn value_track_defaults_to_bar_and_category_colour() {
-        let track = parse_value_track(&json!({"field": "genome_size"}), PALETTE_COLOUR).unwrap();
+    fn value_track_defaults_to_bar_and_category_color() {
+        let track = parse_value_track(&json!({"field": "genome_size"}), PALETTE_COLOR).unwrap();
         assert_eq!(track.field, "genome_size");
         assert_eq!(track.display, ValueDisplay::Bar);
         assert_eq!(track.width_px, None);
-        assert_eq!(track.colour, TrackColour::Category);
+        assert_eq!(track.color, TrackColor::Category);
     }
 
     #[test]
-    fn value_track_reads_display_width_and_palette_colour() {
+    fn value_track_reads_display_width_and_palette_color() {
         let config =
-            json!({"field": "genome_size", "display": "arc", "width_px": 30, "colour": "palette"});
-        let track = parse_value_track(&config, PALETTE_COLOUR).unwrap();
+            json!({"field": "genome_size", "display": "arc", "width_px": 30, "color": "palette"});
+        let track = parse_value_track(&config, PALETTE_COLOR).unwrap();
         assert_eq!(track.display, ValueDisplay::Arc);
         assert_eq!(track.width_px, Some(30.0));
-        assert_eq!(
-            track.colour,
-            TrackColour::Palette(PALETTE_COLOUR.to_string())
-        );
+        assert_eq!(track.color, TrackColor::Palette(PALETTE_COLOR.to_string()));
     }
 
     #[test]
     fn value_track_rejects_display_none_unknown_and_non_string() {
         assert!(parse_value_track(
             &json!({"field": "genome_size", "display": "none"}),
-            PALETTE_COLOUR
+            PALETTE_COLOR
         )
         .is_err());
         assert!(parse_value_track(
             &json!({"field": "genome_size", "display": "ribbon"}),
-            PALETTE_COLOUR
+            PALETTE_COLOR
         )
         .is_err());
         assert!(parse_value_track(
             &json!({"field": "genome_size", "display": 3}),
-            PALETTE_COLOUR
+            PALETTE_COLOR
         )
         .is_err());
     }
@@ -677,7 +691,7 @@ mod tests {
     fn value_track_reads_error_bar_and_gap_overrides() {
         let track = parse_value_track(
             &json!({"field": "genome_size", "error_bar_width": 1, "bar_gap_px": 0}),
-            PALETTE_COLOUR,
+            PALETTE_COLOR,
         )
         .unwrap();
         assert_eq!(track.error_bar_width, Some(ErrorBarWidth::Px(1.0)));
@@ -685,13 +699,12 @@ mod tests {
 
         let hidden = parse_value_track(
             &json!({"field": "genome_size", "hide_error_bars": true}),
-            PALETTE_COLOUR,
+            PALETTE_COLOR,
         )
         .unwrap();
         assert_eq!(hidden.error_bar_width, Some(ErrorBarWidth::Px(0.0)));
 
-        let inherited =
-            parse_value_track(&json!({"field": "genome_size"}), PALETTE_COLOUR).unwrap();
+        let inherited = parse_value_track(&json!({"field": "genome_size"}), PALETTE_COLOR).unwrap();
         assert_eq!(inherited.error_bar_width, None);
         assert_eq!(inherited.bar_gap_px, None);
     }
@@ -700,29 +713,29 @@ mod tests {
     fn value_track_rejects_negative_error_bar_width_and_gap() {
         assert!(parse_value_track(
             &json!({"field": "genome_size", "error_bar_width": -1}),
-            PALETTE_COLOUR
+            PALETTE_COLOR
         )
         .is_err());
         assert!(parse_value_track(
             &json!({"field": "genome_size", "bar_gap_px": -2}),
-            PALETTE_COLOUR
+            PALETTE_COLOR
         )
         .is_err());
     }
 
     #[test]
     fn value_track_error_bar_width_overrides_tree_level() {
-        let nodes = json!({"a": {"catColour": "#ff0000", "fields": {"genome_size": {"display_value": 50.0, "min": 20.0, "max": 70.0}}}})
+        let nodes = json!({"a": {"catColor": "#ff0000", "fields": {"genome_size": {"display_value": 50.0, "min": 20.0, "max": 70.0}}}})
             .as_object()
             .unwrap()
             .clone();
         let tip_points = [("a", (100.0, 10.0))];
         let mut inherit =
-            parse_value_track(&json!({"field": "genome_size"}), PALETTE_COLOUR).unwrap();
+            parse_value_track(&json!({"field": "genome_size"}), PALETTE_COLOR).unwrap();
         inherit.axis = Some(axis());
         let mut hidden = parse_value_track(
             &json!({"field": "genome_size", "error_bar_width": 0}),
-            PALETTE_COLOUR,
+            PALETTE_COLOR,
         )
         .unwrap();
         hidden.axis = Some(axis());
@@ -746,47 +759,54 @@ mod tests {
     fn value_track_rejects_non_positive_width() {
         assert!(parse_value_track(
             &json!({"field": "genome_size", "width_px": 0}),
-            PALETTE_COLOUR
+            PALETTE_COLOR
         )
         .is_err());
     }
 
     #[test]
-    fn track_colour_accepts_fixed_hex_and_rejects_others() {
-        let fixed = parse_category_track(
+    fn track_color_accepts_fixed_hex_and_rejects_others() {
+        let fixed =
+            parse_category_track(&json!({"field": "rank", "color": "#123456"}), PALETTE_COLOR)
+                .unwrap();
+        assert_eq!(fixed.color, TrackColor::Fixed("#123456".to_string()));
+        let legacy = parse_category_track(
             &json!({"field": "rank", "colour": "#123456"}),
-            PALETTE_COLOUR,
+            PALETTE_COLOR,
         )
         .unwrap();
-        assert_eq!(fixed.colour, TrackColour::Fixed("#123456".to_string()));
+        assert_eq!(legacy.color, TrackColor::Fixed("#123456".to_string()));
         assert!(
-            parse_category_track(&json!({"field": "rank", "colour": "red"}), PALETTE_COLOUR)
-                .is_err()
+            parse_category_track(&json!({"field": "rank", "color": "red"}), PALETTE_COLOR).is_err()
         );
+    }
+
+    #[test]
+    fn track_color_rejects_both_keys() {
         assert!(parse_category_track(
-            &json!({"field": "rank", "color": "#123456"}),
-            PALETTE_COLOUR
+            &json!({"field": "rank", "color": "#123456", "colour": "#123456"}),
+            PALETTE_COLOR
         )
         .is_err());
     }
 
     #[test]
-    fn category_track_defaults_to_category_colour_and_default_width() {
-        let track = parse_category_track(&json!({"field": "rank"}), PALETTE_COLOUR).unwrap();
-        assert_eq!(track.colour, TrackColour::Category);
+    fn category_track_defaults_to_category_color_and_default_width() {
+        let track = parse_category_track(&json!({"field": "rank"}), PALETTE_COLOR).unwrap();
+        assert_eq!(track.color, TrackColor::Category);
         assert_eq!(category_track_width(&track), DEFAULT_TRACK_WIDTH_PX);
     }
 
     #[test]
     fn value_track_width_defaults_to_display_share_of_extent() {
-        let bar = parse_value_track(&json!({"field": "genome_size"}), PALETTE_COLOUR).unwrap();
+        let bar = parse_value_track(&json!({"field": "genome_size"}), PALETTE_COLOR).unwrap();
         assert_eq!(
             value_track_width(&bar, 500.0),
             value_band_px(ValueDisplay::Bar, 500.0)
         );
         let ramp = parse_value_track(
             &json!({"field": "genome_size", "display": "ramp"}),
-            PALETTE_COLOUR,
+            PALETTE_COLOR,
         )
         .unwrap();
         assert_eq!(
@@ -795,7 +815,7 @@ mod tests {
         );
         let fixed = parse_value_track(
             &json!({"field": "genome_size", "width_px": 9}),
-            PALETTE_COLOUR,
+            PALETTE_COLOR,
         )
         .unwrap();
         assert_eq!(value_track_width(&fixed, 500.0), 9.0);
@@ -804,15 +824,15 @@ mod tests {
     #[test]
     fn category_track_width_uses_explicit_width() {
         let track =
-            parse_category_track(&json!({"field": "rank", "width_px": 7}), PALETTE_COLOUR).unwrap();
+            parse_category_track(&json!({"field": "rank", "width_px": 7}), PALETTE_COLOR).unwrap();
         assert_eq!(category_track_width(&track), 7.0);
     }
 
     #[test]
-    fn category_track_colours_tips_by_category_and_leaves_blanks_empty() {
+    fn category_track_colors_tips_by_category_and_leaves_blanks_empty() {
         let nodes = tree_nodes();
         let tip_points = tips();
-        let track = parse_category_track(&json!({"field": "rank"}), PALETTE_COLOUR).unwrap();
+        let track = parse_category_track(&json!({"field": "rank"}), PALETTE_COLOR).unwrap();
         let inputs = TrackInputs {
             tree_nodes: &nodes,
             tips: &tip_points,
@@ -822,19 +842,17 @@ mod tests {
         add_category_track(&mut spec, &inputs, band(), &track, 0);
         let rows = data_rows(&spec, "categoryTrack0");
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0]["colour"], "#ff0000");
-        assert_eq!(rows[1]["colour"], "#00ff00");
+        assert_eq!(rows[0]["color"], "#ff0000");
+        assert_eq!(rows[1]["color"], "#00ff00");
     }
 
     #[test]
-    fn category_track_fixed_colour_paints_every_tip() {
+    fn category_track_fixed_color_paints_every_tip() {
         let nodes = tree_nodes();
         let tip_points = tips();
-        let track = parse_category_track(
-            &json!({"field": "rank", "colour": "#123456"}),
-            PALETTE_COLOUR,
-        )
-        .unwrap();
+        let track =
+            parse_category_track(&json!({"field": "rank", "color": "#123456"}), PALETTE_COLOR)
+                .unwrap();
         let inputs = TrackInputs {
             tree_nodes: &nodes,
             tips: &tip_points,
@@ -844,15 +862,14 @@ mod tests {
         add_category_track(&mut spec, &inputs, band(), &track, 1);
         let rows = data_rows(&spec, "categoryTrack1");
         assert_eq!(rows.len(), 3);
-        assert!(rows.iter().all(|row| row["colour"] == "#123456"));
+        assert!(rows.iter().all(|row| row["color"] == "#123456"));
     }
 
     #[test]
     fn value_track_draws_bars_for_tips_with_values() {
         let nodes = tree_nodes();
         let tip_points = tips();
-        let mut track =
-            parse_value_track(&json!({"field": "genome_size"}), PALETTE_COLOUR).unwrap();
+        let mut track = parse_value_track(&json!({"field": "genome_size"}), PALETTE_COLOR).unwrap();
         track.axis = Some(axis());
         let opts = options(ValueDisplay::Bar);
         let inputs = TrackInputs {
@@ -864,8 +881,8 @@ mod tests {
         add_value_track(&mut spec, &inputs, band(), &track, 0);
         let rows = data_rows(&spec, "valueBarsTrack0");
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0]["colour"], "#ff0000");
-        assert_eq!(rows[1]["colour"], DEFAULT_BAR_COLOUR);
+        assert_eq!(rows[0]["color"], "#ff0000");
+        assert_eq!(rows[1]["color"], DEFAULT_BAR_COLOR);
     }
 
     #[test]
@@ -874,7 +891,7 @@ mod tests {
         let tip_points = tips();
         let mut track = parse_value_track(
             &json!({"field": "genome_size", "display": "ramp"}),
-            PALETTE_COLOUR,
+            PALETTE_COLOR,
         )
         .unwrap();
         track.axis = Some(axis());
@@ -900,7 +917,7 @@ mod tests {
     fn value_track_without_axis_adds_nothing() {
         let nodes = tree_nodes();
         let tip_points = tips();
-        let track = parse_value_track(&json!({"field": "genome_size"}), PALETTE_COLOUR).unwrap();
+        let track = parse_value_track(&json!({"field": "genome_size"}), PALETTE_COLOR).unwrap();
         let opts = options(ValueDisplay::Bar);
         let inputs = TrackInputs {
             tree_nodes: &nodes,
@@ -918,18 +935,15 @@ mod tests {
         let absent = json!({"field": "genome_size"});
         let null = json!({"field": "genome_size", "ticks": null});
         for config in [absent, null] {
-            let track = parse_value_track(&config, PALETTE_COLOUR).unwrap();
+            let track = parse_value_track(&config, PALETTE_COLOR).unwrap();
             assert!(matches!(track.ticks, TickSpec::Default));
         }
     }
 
     #[test]
     fn parse_ticks_empty_list_hides_the_axis() {
-        let track = parse_value_track(
-            &json!({"field": "genome_size", "ticks": []}),
-            PALETTE_COLOUR,
-        )
-        .unwrap();
+        let track = parse_value_track(&json!({"field": "genome_size", "ticks": []}), PALETTE_COLOR)
+            .unwrap();
         assert!(matches!(track.ticks, TickSpec::Hidden));
     }
 
@@ -937,7 +951,7 @@ mod tests {
     fn parse_ticks_numeric_list_places_ticks() {
         let track = parse_value_track(
             &json!({"field": "genome_size", "ticks": [50, 0.5]}),
-            PALETTE_COLOUR,
+            PALETTE_COLOR,
         )
         .unwrap();
         assert!(matches!(&track.ticks, TickSpec::Values(values) if values == &vec![50.0, 0.5]));
@@ -947,21 +961,21 @@ mod tests {
     fn parse_ticks_rejects_non_numeric_entries_and_non_lists() {
         for ticks in [json!(["fifty"]), json!("all"), json!({"at": 5})] {
             let config = json!({"field": "genome_size", "ticks": ticks});
-            assert!(parse_value_track(&config, PALETTE_COLOUR).is_err());
+            assert!(parse_value_track(&config, PALETTE_COLOR).is_err());
         }
     }
 
     #[test]
     fn parse_value_track_rejects_unknown_gridlines() {
         let config = json!({"field": "genome_size", "gridlines": "wavy"});
-        assert!(parse_value_track(&config, PALETTE_COLOUR).is_err());
+        assert!(parse_value_track(&config, PALETTE_COLOR).is_err());
     }
 
     #[test]
     fn ticked_axis_uses_explicit_ticks_within_domain() {
         let mut track = parse_value_track(
             &json!({"field": "genome_size", "ticks": [75, 25, 200]}),
-            PALETTE_COLOUR,
+            PALETTE_COLOR,
         )
         .unwrap();
         track.axis = Some(axis());
@@ -972,7 +986,7 @@ mod tests {
 
     #[test]
     fn ticked_axis_keeps_the_axis_ticks_by_default() {
-        let track = parse_value_track(&json!({"field": "genome_size"}), PALETTE_COLOUR).unwrap();
+        let track = parse_value_track(&json!({"field": "genome_size"}), PALETTE_COLOR).unwrap();
         let mut meta = axis();
         meta.tick_values = vec![0.0, 100.0];
         meta.tick_labels = vec!["0".into(), "100".into()];
@@ -981,11 +995,9 @@ mod tests {
 
     #[test]
     fn axis_style_follows_ticks_and_gridlines() {
-        let hidden = parse_value_track(
-            &json!({"field": "genome_size", "ticks": []}),
-            PALETTE_COLOUR,
-        )
-        .unwrap();
+        let hidden =
+            parse_value_track(&json!({"field": "genome_size", "ticks": []}), PALETTE_COLOR)
+                .unwrap();
         assert_eq!(
             hidden.axis_style(),
             AxisStyle {
@@ -995,7 +1007,7 @@ mod tests {
         );
         let dashed = parse_value_track(
             &json!({"field": "genome_size", "gridlines": "dash"}),
-            PALETTE_COLOUR,
+            PALETTE_COLOR,
         )
         .unwrap();
         assert_eq!(
@@ -1039,8 +1051,8 @@ mod tests {
     /// Tree where `a` is a collapsed tip with mixed children and `c` is a single-category tip.
     fn mixed_tree_nodes() -> Map<String, Value> {
         json!({
-            "a": {"catLabels": {"rank": "genus"}, "catMixed": {"rank": true}, "fieldColours": {"rank": "#ff0000"}},
-            "c": {"fieldColours": {"rank": "#00ff00"}}
+            "a": {"catLabels": {"rank": "genus"}, "catMixed": {"rank": true}, "fieldColors": {"rank": "#ff0000"}},
+            "c": {"fieldColors": {"rank": "#00ff00"}}
         })
         .as_object()
         .unwrap()
@@ -1058,17 +1070,17 @@ mod tests {
 
     #[test]
     fn category_collapsed_values_defaults_to_range_and_rejects_unknown() {
-        let default = parse_category_track(&json!({"field": "rank"}), PALETTE_COLOUR).unwrap();
+        let default = parse_category_track(&json!({"field": "rank"}), PALETTE_COLOR).unwrap();
         assert_eq!(default.collapsed_values, CategoryCollapsed::Range);
         let mode = parse_category_track(
             &json!({"field": "rank", "collapsed_values": "mode"}),
-            PALETTE_COLOUR,
+            PALETTE_COLOR,
         )
         .unwrap();
         assert_eq!(mode.collapsed_values, CategoryCollapsed::Mode);
         assert!(parse_category_track(
             &json!({"field": "rank", "collapsed_values": "mean"}),
-            PALETTE_COLOUR
+            PALETTE_COLOR
         )
         .is_err());
     }
@@ -1077,7 +1089,7 @@ mod tests {
     fn mixed_collapsed_category_is_an_open_grey_outline_under_range() {
         let nodes = mixed_tree_nodes();
         let tip_points = tips();
-        let track = parse_category_track(&json!({"field": "rank"}), PALETTE_COLOUR).unwrap();
+        let track = parse_category_track(&json!({"field": "rank"}), PALETTE_COLOR).unwrap();
         let inputs = TrackInputs {
             tree_nodes: &nodes,
             tips: &tip_points,
@@ -1088,19 +1100,19 @@ mod tests {
         let solid = data_rows(&spec, "categoryTrack0");
         let open = data_rows(&spec, "categoryTrack0Open");
         assert_eq!(solid.len(), 1);
-        assert_eq!(solid[0]["colour"], "#00ff00");
+        assert_eq!(solid[0]["color"], "#00ff00");
         assert_eq!(open.len(), 1);
-        assert_eq!(open[0]["colour"], AMBIGUOUS_COLOUR);
+        assert_eq!(open[0]["color"], AMBIGUOUS_COLOR);
         assert!(open[0]["path"].as_str().unwrap().ends_with('Z'));
     }
 
     #[test]
-    fn mode_draws_the_dominant_colour_and_no_open_layer() {
+    fn mode_draws_the_dominant_color_and_no_open_layer() {
         let nodes = mixed_tree_nodes();
         let tip_points = tips();
         let track = parse_category_track(
             &json!({"field": "rank", "collapsed_values": "mode"}),
-            PALETTE_COLOUR,
+            PALETTE_COLOR,
         )
         .unwrap();
         let inputs = TrackInputs {
@@ -1112,7 +1124,7 @@ mod tests {
         add_category_track(&mut spec, &inputs, band(), &track, 0);
         let rows = data_rows(&spec, "categoryTrack0");
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0]["colour"], "#ff0000");
+        assert_eq!(rows[0]["color"], "#ff0000");
         assert!(!layer_names(&spec).contains(&"categoryTrack0Open".to_string()));
     }
 
@@ -1121,7 +1133,7 @@ mod tests {
         let nodes = mixed_tree_nodes();
         let tip_points = tips();
         let track =
-            parse_category_track(&json!({"field": "rank", "display": "dot"}), PALETTE_COLOUR)
+            parse_category_track(&json!({"field": "rank", "display": "dot"}), PALETTE_COLOR)
                 .unwrap();
         let inputs = TrackInputs {
             tree_nodes: &nodes,
@@ -1132,7 +1144,7 @@ mod tests {
         add_category_track(&mut spec, &inputs, band(), &track, 0);
         let open = data_rows(&spec, "categoryTrack0Open");
         assert_eq!(open.len(), 1);
-        assert_eq!(open[0]["colour"], AMBIGUOUS_COLOUR);
+        assert_eq!(open[0]["color"], AMBIGUOUS_COLOR);
         let marks = spec["marks"].as_array().unwrap();
         let ring = marks
             .iter()

@@ -162,7 +162,7 @@ pub struct PositionalResponse {
                 })
             )),
             ("Painting" = (
-                summary = "Chromosome painting coloured by BUSCO status",
+                summary = "Chromosome painting colored by BUSCO status",
                 value = json!({
                     "positional_yaml": "report: painting\ngroup_by: busco_gene\nassemblies:\n  - GCA_905147045.1\ncat: busco_status\nwindow_size: 500000\n"
                 })
@@ -358,7 +358,7 @@ pub async fn post_positional(
         .collect();
 
     // Use spec.regions.cat as cat_field when spec.cat is absent, so region
-    // colours are always populated even if the caller didn't set the top-level cat.
+    // colors are always populated even if the caller didn't set the top-level cat.
     let effective_cat_field: Option<&str> = spec
         .cat
         .as_deref()

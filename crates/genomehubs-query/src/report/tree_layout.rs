@@ -5,7 +5,7 @@
 //! not used. A missing length counts as 1.0, which makes an all-default tree report
 //! hop counts.
 
-use super::tree_ramp::RampColours;
+use super::tree_ramp::RampColors;
 use super::tree_theme::TreeTheme;
 use super::tree_wedge::WedgeScale;
 use std::collections::{HashMap, HashSet};
@@ -61,14 +61,14 @@ impl LabelOrientation {
 /// How category labels are drawn on a tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CategoryDisplay {
-    /// Ring arcs are filled with their category colour.
+    /// Ring arcs are filled with their category color.
     #[default]
     Fill,
-    /// Each categorised node gets a coloured dot.
+    /// Each categorised node gets a colored dot.
     Dot,
-    /// Each branch is coloured by the category of the node it leads to.
+    /// Each branch is colored by the category of the node it leads to.
     Branch,
-    /// Each clade of connected nodes sharing a category is enclosed in a coloured box.
+    /// Each clade of connected nodes sharing a category is enclosed in a colored box.
     Box,
 }
 
@@ -92,7 +92,7 @@ impl CategoryDisplay {
                 Err("category_display \"fill\" applies to tree_style \"ring\" only".to_string())
             }
             (_, true) => {
-                Err("category_display \"ring\" layouts colour arcs with \"fill\" only".to_string())
+                Err("category_display \"ring\" layouts color arcs with \"fill\" only".to_string())
             }
         }
     }
@@ -106,7 +106,7 @@ pub enum ValueDisplay {
     Bar,
     /// A wedge per tip on circular layouts, with min-max whiskers when available.
     Arc,
-    /// A tile per tip coloured along a sequential ramp by value.
+    /// A tile per tip colored along a sequential ramp by value.
     Ramp,
     /// A dot per tip centred in its band, with a radius that scales with the value.
     Dot,
@@ -166,7 +166,7 @@ pub enum BandKind {
     Track,
     /// Empty space between two adjacent tip tracks; nothing is drawn in it.
     TrackGap,
-    /// Value bars or the colour ramp.
+    /// Value bars or the color ramp.
     Value,
     /// Axis tick labels beyond the value band; zero when no gridlines are drawn.
     Axis,
@@ -335,8 +335,8 @@ pub struct TreeRenderOptions {
     pub error_bar_width: ErrorBarWidth,
     /// Gap in pixels between adjacent bars or arcs; `None` keeps the default bar fill.
     pub bar_gap_px: Option<f64>,
-    /// Two-colour ramp for value ramp tiles.
-    pub ramp: RampColours,
+    /// Two-color ramp for value ramp tiles.
+    pub ramp: RampColors,
     /// Empty space in pixels between adjacent tip tracks; `None` keeps `DEFAULT_TRACK_GAP_PX`.
     pub track_gap_px: Option<f64>,
     /// Diameter in pixels of category dots; `None` keeps `DEFAULT_DOT_DIAMETER_PX`.
@@ -367,7 +367,7 @@ pub struct TreeRenderOptions {
     pub wedge_scale: WedgeScale,
     /// Largest wedge as a multiple of an expanded tip; `None` derives it from the space available.
     pub wedge_max_multiple: Option<f64>,
-    /// Colours for every tree mark that a track does not colour itself.
+    /// Colors for every tree mark that a track does not color itself.
     pub theme: TreeTheme,
 }
 

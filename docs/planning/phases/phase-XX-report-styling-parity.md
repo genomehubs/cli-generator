@@ -16,7 +16,7 @@ categories of divergence:
 
 | Issue                    | Current CLI output               | GoaT UI                                       |
 | ------------------------ | -------------------------------- | --------------------------------------------- |
-| Colour palette           | Vega-Lite default (#4c78a8 blue) | Viridis (purple → yellow)                     |
+| Color palette            | Vega-Lite default (#4c78a8 blue) | Viridis (purple → yellow)                     |
 | Legend                   | Absent                           | Shows series name, `n=N [min–max]` summary    |
 | Histogram bar width      | 5px fixed                        | Spans full bin width (bucket step)            |
 | Histogram bar position   | X = bucket midpoint              | X = bucket left edge, width = step            |
@@ -90,14 +90,14 @@ array — trivially serialisable as TSV.
 
 **Current gaps:**
 
-- No colour encoding (GoaT colours by `cat` field when present).
+- No color encoding (GoaT colors by `cat` field when present).
 - No legend.
 - Axis labels use raw numbers.
 - Point opacity/size not set.
 
 **Fix:** Add `"color"` encoding when a `cat` axis is present in `PlotSpec`. Use
 `"opacity": 0.6`, `"size": 30` defaults. Apply viridis for continuous cat; nominal
-colour scale for discrete cat.
+color scale for discrete cat.
 
 **TSV alternative:** scatter data is `[(x, y, cat?)]` — trivially TSV.
 
@@ -134,7 +134,7 @@ low-effort deliverable for trees.
 `topojson`. Hex-bin maps require either:
 
 - Geojson of hex centroids (must come from PlotSpec or be computed client-side)
-- A Vega-Lite `geoshape` layer with colour encoding
+- A Vega-Lite `geoshape` layer with color encoding
 
 **Recommendation for this phase:** Emit a minimal `geoshape` choropleth from
 `PlotSpec.data.hexes` if present. Document hex-bin map as deferred. SVG/PNG
@@ -145,7 +145,7 @@ output will work once data is present.
 **Current gaps:**
 
 - Orientation may be wrong (currently horizontal, GoaT is vertical for countPerRank).
-- No colour.
+- No color.
 - Labels may overflow.
 
 **Fix:** Use vertical bars for `countPerRank` (ranks on x-axis, count on y-axis),
@@ -202,7 +202,7 @@ field. The generator should pass this as the fallback rank when the user omits i
 
 ## 5. Styling defaults
 
-### 5.1 Colour palette
+### 5.1 Color palette
 
 GoaT uses the Viridis palette throughout. Vega-Lite supports this via:
 
@@ -210,7 +210,7 @@ GoaT uses the Viridis palette throughout. Vega-Lite supports this via:
 "scale": {"scheme": "viridis"}
 ```
 
-For single-series histograms (no `cat`), use the darkest viridis colour
+For single-series histograms (no `cat`), use the darkest viridis color
 (`#440154`) as a fixed fill — matching the GoaT default.
 
 ### 5.2 Legend
@@ -328,7 +328,7 @@ field is present:
 
 ### Step 2 — Viridis + legend
 
-- Add viridis colour defaults to all `vl_*` functions
+- Add viridis color defaults to all `vl_*` functions
 - Add legend title with `n=N [min–max]` from data summary
 
 ### Step 3 — SI axis formatting + grid style

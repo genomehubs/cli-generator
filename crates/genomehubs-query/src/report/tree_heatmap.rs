@@ -1,8 +1,8 @@
-//! Heatmap track for tree reports: one row of coloured cells per tip, one column per field.
+//! Heatmap track for tree reports: one row of colored cells per tip, one column per field.
 //!
-//! Every cell is coloured on one domain shared by all fields and tips, so columns compare
+//! Every cell is colored on one domain shared by all fields and tips, so columns compare
 //! directly. Cells without a numeric `display_value` are left blank. The band is split into
-//! equal columns, and the legend is one colour ramp over the domain.
+//! equal columns, and the legend is one color ramp over the domain.
 
 use serde_json::{json, Map, Value};
 
@@ -10,8 +10,8 @@ use super::tree_bars::{leaf_number, ValueBand};
 use super::tree_category::insert_layer;
 use super::tree_layout::{optional_number, parse_bar_gap_px};
 use super::tree_ramp::{
-    append_ramp_legend, parse_ramp_colours, parse_scale, ramp_scale, scale_fraction,
-    transform_value, RampColours,
+    append_ramp_legend, colors_setting, parse_ramp_colors, parse_scale, ramp_scale, scale_fraction,
+    transform_value, RampColors,
 };
 use super::tree_track::{entry_field, parse_width_px};
 
@@ -22,7 +22,7 @@ const HEATMAP_SCALE: &str = "heatmapTrackScale";
 /// Longest legend title line, in characters, before field names move to the next line.
 const TITLE_WRAP_CHARS: usize = 40;
 
-/// A track with one coloured cell per tip for each field, on a shared numeric domain.
+/// A track with one colored cell per tip for each field, on a shared numeric domain.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeatmapTrack {
     /// Fields in column order, from the band start outward.
@@ -35,17 +35,17 @@ pub struct HeatmapTrack {
     pub(super) min: Option<f64>,
     /// Domain end; `None` uses the largest value in the data.
     pub(super) max: Option<f64>,
-    /// Two-colour ramp from the low to the high end of the domain.
-    pub(super) ramp: RampColours,
+    /// Two-color ramp from the low to the high end of the domain.
+    pub(super) ramp: RampColors,
     /// Gap in pixels between this track's columns; `None` inherits the tree-level `bar_gap_px`.
     pub(super) bar_gap_px: Option<f64>,
 }
 
 /// Read one heatmap track entry: a non-empty `fields` list, plus optional `width_px`, `scale`,
-/// `min`, `max`, and `colours`.
+/// `min`, `max`, and `colors` (`colours` is still accepted).
 ///
-/// Each field is a name, or an object with `field` (or `name`). Colours are set on the track
-/// as `colours`, so a field-level `colour` is rejected rather than ignored.
+/// Each field is a name, or an object with `field` (or `name`). Colors are set on the track
+/// as `colors`, so a field-level `color` is rejected rather than ignored.
 pub(super) fn parse_heatmap_track(config: &Value) -> Result<HeatmapTrack, String> {
     let entries = config
         .get("fields")
@@ -67,19 +67,19 @@ pub(super) fn parse_heatmap_track(config: &Value) -> Result<HeatmapTrack, String
         scale: parse_scale(config.get("scale"))?,
         min,
         max,
-        ramp: parse_ramp_colours(config.get("colours"))?,
+        ramp: parse_ramp_colors(colors_setting(config))?,
         bar_gap_px: parse_bar_gap_px(config)?,
     })
 }
 
-/// Read one heatmap field: a name, or an object with a `field` and no `colour`.
+/// Read one heatmap field: a name, or an object with a `field` and no `color`.
 fn parse_heatmap_field(entry: &Value) -> Result<String, String> {
-    if ["colour", "color"]
+    if ["color", "colour"]
         .iter()
         .any(|key| entry.get(key).is_some())
     {
         return Err(
-            "heatmap track fields take no colour; set \"colours\" on the heatmap track".to_string(),
+            "heatmap track fields take no color; set \"colors\" on the heatmap track".to_string(),
         );
     }
     entry_field(entry)
@@ -145,7 +145,7 @@ fn track_domain(data: Option<(f64, f64)>, track: &HeatmapTrack) -> (f64, f64) {
     )
 }
 
-/// Cells for one tip: one segment per field, coloured by its value on `domain`.
+/// Cells for one tip: one segment per field, colored by its value on `domain`.
 ///
 /// Fields without a numeric value draw nothing.
 fn tip_rows(
@@ -168,7 +168,7 @@ fn tip_rows(
             let to = (column + 1) as f64 / columns;
             Some(json!({
                 "path": band.region_path(tip, from * band.band_px, to * band.band_px),
-                "colour": track.ramp.colour_at(fraction),
+                "color": track.ramp.color_at(fraction),
                 "width": band.thickness_px,
             }))
         })
@@ -177,7 +177,7 @@ fn tip_rows(
 
 /// Fraction of `value` along `domain` on the track's scale, or `None` if the scale cannot place it.
 ///
-/// A flat domain colours every placeable value at the top of the ramp.
+/// A flat domain colors every placeable value at the top of the ramp.
 fn cell_fraction(value: f64, track: &HeatmapTrack, domain: (f64, f64)) -> Option<f64> {
     let (low, high) = domain;
     if low == high {
@@ -248,7 +248,7 @@ mod tests {
             scale: "linear".to_string(),
             min: None,
             max: None,
-            ramp: RampColours::default(),
+            ramp: RampColors::default(),
             bar_gap_px: None,
         }
     }
@@ -291,10 +291,10 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_colour_on_a_field_and_points_to_track_colours() {
-        for key in ["colour", "color"] {
+    fn parse_rejects_color_on_a_field_and_points_to_track_colors() {
+        for key in ["color", "colour"] {
             let error = parse(json!({"fields": [{"field": "x", (key): "#fff"}]})).unwrap_err();
-            assert!(error.contains("\"colours\""), "{key}: {error}");
+            assert!(error.contains("\"colors\""), "{key}: {error}");
         }
     }
 
@@ -346,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn colours_share_one_domain_across_fields_and_tips() {
+    fn colors_share_one_domain_across_fields_and_tips() {
         let tree_nodes = json!({
             "a": {"fields": {"x": {"display_value": 0.0}, "y": {"display_value": 10.0}}},
             "b": {"fields": {"x": {"display_value": 5.0}}}
@@ -356,20 +356,20 @@ mod tests {
 
         let rows = rows(&spec);
         assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0]["colour"], "#f7fbff");
-        assert_eq!(rows[1]["colour"], "#08306b");
-        assert_eq!(rows[2]["colour"], RampColours::default().colour_at(0.5));
+        assert_eq!(rows[0]["color"], "#f7fbff");
+        assert_eq!(rows[1]["color"], "#08306b");
+        assert_eq!(rows[2]["color"], RampColors::default().color_at(0.5));
     }
 
     #[test]
-    fn flat_domain_colours_every_cell_at_the_top_of_the_ramp() {
+    fn flat_domain_colors_every_cell_at_the_top_of_the_ramp() {
         let tree_nodes = json!({"a": {"fields": {"x": {"display_value": 4.0}}}});
         let track = HeatmapTrack {
             fields: vec!["x".to_string()],
             ..two_field_track()
         };
         let spec = add(&track, &tree_nodes, &[("a", (100.0, 10.0))]);
-        assert_eq!(rows(&spec)[0]["colour"], "#08306b");
+        assert_eq!(rows(&spec)[0]["color"], "#08306b");
     }
 
     #[test]
@@ -386,17 +386,17 @@ mod tests {
     }
 
     #[test]
-    fn parse_reads_scale_colours_and_domain_overrides() {
+    fn parse_reads_scale_colors_and_domain_overrides() {
         let track = parse(json!({
             "fields": ["x"],
             "scale": "log10",
-            "colours": ["#000000", "#ffffff"],
+            "colors": ["#000000", "#ffffff"],
             "min": 1,
             "max": 100
         }))
         .unwrap();
         assert_eq!(track.scale, "log10");
-        assert_eq!(track.ramp.colour_at(1.0), "#ffffff");
+        assert_eq!(track.ramp.color_at(1.0), "#ffffff");
         assert_eq!((track.min, track.max), (Some(1.0), Some(100.0)));
     }
 
@@ -421,10 +421,7 @@ mod tests {
         let spec = add(&track, &tree_nodes, &[("a", (100.0, 10.0))]);
 
         assert_eq!(spec["scales"][0]["domain"], json!([0.0, 10.0]));
-        assert_eq!(
-            rows(&spec)[1]["colour"],
-            RampColours::default().colour_at(0.8)
-        );
+        assert_eq!(rows(&spec)[1]["color"], RampColors::default().color_at(0.8));
     }
 
     #[test]
@@ -438,10 +435,7 @@ mod tests {
             ..two_field_track()
         };
         let spec = add(&track, &tree_nodes, &[("a", (100.0, 10.0))]);
-        assert_eq!(
-            rows(&spec)[0]["colour"],
-            RampColours::default().colour_at(0.5)
-        );
+        assert_eq!(rows(&spec)[0]["color"], RampColors::default().color_at(0.5));
     }
 
     #[test]

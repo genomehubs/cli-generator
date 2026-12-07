@@ -1,7 +1,7 @@
 //! Configuration types for the positional report family.
 //!
 //! Covers oxford (2-assembly dot-plot), ribbon (N-assembly synteny), painting
-//! (single-assembly chromosome colour map), and circos.
+//! (single-assembly chromosome color map), and circos.
 
 use std::collections::HashMap;
 
@@ -161,7 +161,7 @@ pub struct PositionalSpec {
     /// Maximum features to fetch from ES.  Hard cap; default 10 000.
     #[serde(default = "default_max_features")]
     pub max_features: usize,
-    /// Optional category field for colour (e.g. `"busco_status"`).
+    /// Optional category field for color (e.g. `"busco_status"`).
     #[serde(default)]
     pub cat: Option<String>,
     /// Category axis options in the standard axis DSL string.

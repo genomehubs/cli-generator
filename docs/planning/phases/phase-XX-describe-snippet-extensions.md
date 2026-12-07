@@ -41,7 +41,7 @@ qb.describe(report=rb)
 The function parses the report YAML and produces a phrase like:
 
 - `histogram`: `"a histogram of {x} by {rank} rank"` (or `"by category {cat}"` if cat is set)
-- `scatter`: `"a scatter plot of {x} vs {y}"` (optionally `"coloured by {cat}"`)
+- `scatter`: `"a scatter plot of {x} vs {y}"` (optionally `"colored by {cat}"`)
 - `map`: `"a geographic distribution map"` (optionally `"using {location_field}"` if non-default)
 - `tree`: `"a taxonomic tree at {rank} rank"`
 - `xPerRank`: `"values of {x} per rank"`

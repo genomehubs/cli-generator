@@ -258,7 +258,7 @@ pub struct FeatureQueryFlat<'a> {
     /// `primary_type` value to filter on.  Resolved against `known_feature_types`
     /// at query time.  Defaults to `group_by` at the call site when `None`.
     pub feature_type: Option<&'a str>,
-    /// Optional category attribute key for colour grouping (e.g. `"merian_unit"`).
+    /// Optional category attribute key for color grouping (e.g. `"merian_unit"`).
     pub cat_field: Option<&'a str>,
     /// Maximum number of features to return from ES.
     pub max_features: usize,

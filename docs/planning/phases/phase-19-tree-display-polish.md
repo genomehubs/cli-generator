@@ -39,7 +39,7 @@ Each item lists the intended behaviour and any decisions already made. Open ques
   - `dash`: dashed lines.
   - `invert`: fills the axis from its min to its max, out to the ends of the gridlines, with a plain light grey background and white gridlines.
 
-Status: implemented. Explicit ticks outside the axis domain are dropped. Linear and radial `invert` shading is one area covering the full axis, not per-tip strips. Gridline and tick colours are still named constants in `tree_bars.rs`, ready to move into the theme (item 9).
+Status: implemented. Explicit ticks outside the axis domain are dropped. Linear and radial `invert` shading is one area covering the full axis, not per-tip strips. Gridline and tick colors are still named constants in `tree_bars.rs`, ready to move into the theme (item 9).
 
 ### 3. Query: compound `count_filter`
 
@@ -85,9 +85,9 @@ Dot tracks draw no axis: no gridlines and no tick labels. A pie, donut, or dot t
 ### 8. Category labels (largest item)
 
 - Add a `kind: category` track with `label_px`.
-- The coloured arc uses `width_px - label_px`. The text uses `label_px`.
+- The colored arc uses `width_px - label_px`. The text uses `label_px`.
 - Validation:
-  - `label_px == width_px`: draw no coloured arcs.
+  - `label_px == width_px`: draw no colored arcs.
   - `label_px > width_px`: error.
 - Applies to rect trees and to polar and ring trees.
 - Labels run across adjacent tips that share a category, oriented perpendicular to the tip labels.
@@ -96,15 +96,15 @@ Dot tracks draw no axis: no gridlines and no tick labels. A pie, donut, or dot t
   - If one row fits, truncate labels to avoid overlap.
   - If more rows fit, move overflowing labels outward one row at a time until they no longer overlap.
 - Row 1 holds the largest contiguous category group, closest to the primary category arc or rect. No underline.
-- Outer rows are labels moved to a new row, further from the coloured arc or rect. Each outer label gets a 2 px underline in its category colour.
+- Outer rows are labels moved to a new row, further from the colored arc or rect. Each outer label gets a 2 px underline in its category color.
 - On polar and ring layouts, labels follow the curvature of the band.
 
-### 9. Theme colours
+### 9. Theme colors
 
-- Set every tree colour from one theme object, with `light` (the current look) and `dark` presets.
+- Set every tree color from one theme object, with `light` (the current look) and `dark` presets.
 - Theme roles: background, text, axis text, grid, tick, whisker, default bar, present and absent, credit, ring fill and light, plain category, tree lines, and gridline invert fill.
 - Source: a `theme` object in the tree display config, or a top-level `style` override on the `plot_to_spec` input. The override wins over the config.
-- Explicit per-track colours (`colour`, `colours`) still override the theme.
+- Explicit per-track colors (`color`, `colors`; legacy `colour`, `colours` also accepted) still override the theme.
 - `spec_to_image.py` reads the spec's `background`, so PNG output matches the theme.
   Status: implemented in `tree_theme.rs` and wired through the tree modules. Pending the user's check of their own config. The `dark` preset is exercised by `examples/report/tree-query-2v2c-theme.json`. Known gap: the API route does not forward a top-level `style`, so use `display.tree.theme` for API requests.
 
@@ -137,7 +137,7 @@ Status: not started. Design note only.
 2. Items 3 to 5 (compound filter, tree and PhyloPic changes).
 3. Stacked shapes (item 6) and dot values (item 7).
 4. Category labels (item 8), last because they need the most layout work.
-5. Theme colours (item 9). Pushed to the end by choice. Lands before any further colour constants are added.
+5. Theme colors (item 9). Pushed to the end by choice. Lands before any further color constants are added.
 6. Polar stacked gridlines (item 10).
 
 ---

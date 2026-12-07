@@ -194,7 +194,7 @@ recipes:
     - title: "Canidae genome size tree"
       slug: canidae_tree
       description: |
-        Phylogenetic tree of Canidae at genus rank, coloured by genome size.
+        Phylogenetic tree of Canidae at genus rank, colored by genome size.
       report:
         report_type: tree
         index: taxon

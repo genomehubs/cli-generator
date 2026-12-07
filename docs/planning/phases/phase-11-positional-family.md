@@ -53,7 +53,7 @@ assemblies.
 | ---------- | ---------- | ------------------------------------------------- |
 | `oxford`   | 2          | Compare shared marker positions (Oxford dot-plot) |
 | `ribbon`   | N ≥ 2      | Multi-assembly ribbon/synteny diagram             |
-| `painting` | 1          | Single assembly chromosome colour map             |
+| `painting` | 1          | Single assembly chromosome color map             |
 
 All three share the same data ingestion pipeline (ES feature search) and layout
 infrastructure (sequence ordering, offset computation, optional windowing). They differ
@@ -81,7 +81,7 @@ assemblies: # explicit assembly IDs; derived from query if absent
 window_size: null # null = individual positions; integer = bp per window
 reorient: true # auto-orient comparison sequences (default: true)
 max_features: 10000 # max individual features to fetch (hard cap; default 10000)
-cat: null # optional category field for colour
+cat: null # optional category field for color
 cat_opts: ";;5+" # category options (same format as report_yaml cat_opts)
 ```
 

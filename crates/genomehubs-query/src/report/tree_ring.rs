@@ -14,10 +14,10 @@ use serde_json::{json, Map, Value};
 
 use super::plot_spec::AxisMeta;
 use super::tree_bars::{
-    bar_thickness_px, category_bar_colour, polar_point, tree_bands, value_marks, BandShape,
+    bar_thickness_px, category_bar_color, polar_point, tree_bands, value_marks, BandShape,
     ValueBand,
 };
-use super::tree_category::node_colour;
+use super::tree_category::node_color;
 use super::tree_layout::{
     check_band_budget, truncate_label, BandKind, LabelOrientation, TipAlignment, TreeBands,
     TreeLayoutNode, TreeRenderOptions, GLYPH_WIDTH_EM,
@@ -71,7 +71,7 @@ pub struct RingArc {
 /// not apply: every leaf already reaches the outer edge. Labels use
 /// `options.font_size` when set, otherwise the default ring size. Each track in `tracks`
 /// gets its own band beside the leaves, in list order. When `value_axis` is given, value
-/// bars or the colour ramp sit outside the leaves. Returns an error when an angle is
+/// value bars or the color ramp sit outside the leaves. Returns an error when an angle is
 /// invalid or the tree is invalid.
 #[allow(clippy::too_many_arguments)]
 pub fn ring_tree_vega(
@@ -113,9 +113,9 @@ pub fn ring_tree_vega(
     let paths: Vec<Value> = arcs
         .iter()
         .map(|arc| {
-            let colour =
-                node_colour(tree_nodes, &arc.taxon_id).unwrap_or(options.theme.ring_fill.as_str());
-            json!({ "d": arc_path(arc, centre), "colour": colour })
+            let color =
+                node_color(tree_nodes, &arc.taxon_id).unwrap_or(options.theme.ring_fill.as_str());
+            json!({ "d": arc_path(arc, centre), "color": color })
         })
         .collect();
     let labels = ring_labels(
@@ -180,7 +180,7 @@ pub fn ring_tree_vega(
             axis,
             band,
             &options,
-            category_bar_colour(tree_nodes, &options.theme.default_bar),
+            category_bar_color(tree_nodes, &options.theme.default_bar),
         )
         .insert_into(&mut spec, "");
     }
@@ -599,7 +599,7 @@ fn ring_vega_spec(
                 "from": {"data": "arcs"},
                 "encode": {"enter": {
                     "path": {"field": "d"},
-                    "fill": {"field": "colour"},
+                    "fill": {"field": "color"},
                     "stroke": {"value": ring_light},
                     "strokeWidth": {"value": RING_BORDER_PX}
                 }}
@@ -708,6 +708,8 @@ mod tests {
             size_px: 30.0,
             credits: CreditMode::Footer,
             rotate: false,
+            color: None,
+            tip_color_by: None,
         })];
         let bands = tree_bands(0.0, half, &options, false, &track_widths(&tracks, half));
         let outer = ring_outer_radius(plot.0, plot.1, bands.clone());
@@ -1109,7 +1111,7 @@ mod tests {
     }
 
     #[test]
-    fn ring_vega_spec_draws_separators_in_the_given_light_colour() {
+    fn ring_vega_spec_draws_separators_in_the_given_light_color() {
         let spec = ring_vega_spec(
             Vec::new(),
             Vec::new(),

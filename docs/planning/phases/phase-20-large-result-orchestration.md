@@ -41,7 +41,7 @@ scope because it changes how the CLI and API split work.
 | Python paged search   | `python/cli_generator/query.py` (~line 1099), `templates/python/query.py.tera` (~line 918) | Existing CLI-side paging loop                           |
 | Batch reports         | `crates/genomehubs-api/src/routes/report_batch.rs`                                         | Runs whole reports (max 50). Does not split one report. |
 | PhyloPic cache        | `crates/genomehubs-api/src/phylopic_client.rs` (`PhylopicCache`)                           | Build-tagged, misses cached per build                   |
-| Display spec builder  | `crates/genomehubs-api/src/report/spec_builder.rs` (`build_plot_spec`)                     | Moves to core in 20.10 slice 1                          |
+| Display spec builder  | `crates/genomehubs-query/src/report/plot_builder.rs` (`build_plot_spec`)                   | Moved to core in 20.10 slice 2                          |
 
 ## Design constraints
 
@@ -126,12 +126,12 @@ scope because it changes how the CLI and API split work.
 
 ### 20.8 Silhouette markup for all PhyloPic images
 
-- Phase 19 recolours silhouettes only on rotated tracks. Their markup is the only
+- Phase 19 recolors silhouettes only on rotated tracks. Their markup is the only
   part Vega can style, through the `silhouette` theme role on the rotated group's
   `fill`.
 - Fetch and store the SVG markup for every PhyloPic track, not only rotated ones.
   Embed upright images as data URIs through the same rewrite, so the dark theme
-  can recolour all silhouettes.
+  can recolor all silhouettes.
 - Depends on the fetch changes in 20.3 and 20.4. Do this with them, not before.
 - Test: upright and rotated images both carry the theme fill. Only the markup
   source changes, so a `url`-only record still renders unchanged.
@@ -255,13 +255,13 @@ Each collapsed node is a leaf in the response with:
     `{min, max}` range and no error bars. Medians are not recomputed.
   - Non-enum categories: the API writes the dominant child label (most children,
     ties to the smaller value) into `cat`, and sets `catMixed: {field: true}` when
-    more than one value is present. The choice between colours is made by the
+    more than one value is present. The choice between colors is made by the
     renderer through the track's `collapsed_values` (see round 3).
   - Limitation: only direct children are read. A tip whose children are
     intermediate ranks without the attribute gets no value.
   - Collapsed value tips draw a translucent range bar (alpha `0x59`) with a dot
     at the midpoint. Collapsed count bars use the clade-wide counts and are drawn
-    like uncollapsed ones. Colours may be 8-digit `#rrggbbaa`. Collapsed bars
+    like uncollapsed ones. Colors may be 8-digit `#rrggbbaa`. Collapsed bars
     truncate to six digits before adding their own alpha.
   - `show_ancestral_values` controls `source: ancestor` attributes on uncollapsed
     tips. It is set at report level and can be overridden per value track. A
@@ -293,7 +293,7 @@ Wedge bars should match ordinary bars. The current dot replacement is wrong.
 - Categories: `collapsed_values: range | mode`, per category track. Default
   `range`. A mixed collapsed tip (`catMixed`) under `range` is drawn as an open
   grey outline (bar or arc) or a grey ring (dot). Under `mode`, the dominant
-  colour is drawn with no outline. Categories support `display: bar | dot`
+  color is drawn with no outline. Categories support `display: bar | dot`
   (`arc` is an alias for `bar`).
 - Implemented in `tree_bar_track.rs` (`CategoryCollapsed`, `category_cell`,
   `add_category_track`) and `tree_dot.rs` (`ring_mark`). Outline geometry is
@@ -305,12 +305,12 @@ Wedge bars should match ordinary bars. The current dot replacement is wrong.
 - Radial trees: wedges must radiate from the parent node's position on the
   circle. The current alignment is wrong.
 - Tree branches use rounded line caps, so joins are not jagged.
-- Colours may be 8-digit hex (done).
+- Colors may be 8-digit hex (done).
 
 Decisions (round 3, confirmed by user):
 - `collapsed_values` is set per track, with the defaults above.
 - Dot overlap with `bar_gap_px > 0`: dots shrink to fit the slot minus the gap.
-- `display: dot` on categories: constant size, with colour giving the category.
+- `display: dot` on categories: constant size, with color giving the category.
 - Scatter, taxon index: an additional key, applied only when the point count
   exceeds `scatter_threshold`. It switches the overflow from binning to
   collapsing. Collapsed clades draw one marker at the summary value, sized by
@@ -384,15 +384,100 @@ Slices:
    references in the spec and add the resolver in the CLI (`plot_to_spec` path).
    The API still builds the spec and emits refs at the end of the route. Test: a
    spec with refs renders identically to the current inline spec for the same taxa.
+   *Status: implemented, pending the live render check.* The API stores the URL only
+   and drops the SVG markup. Rotating trees fetch markup from `url` in `plot_to_spec`
+   through `plot_spec_to_render_json_with_markup`. Core stays network-free, and an
+   image whose SVG cannot be fetched is drawn upright.
 2. **Move `build_plot_spec` into core.** Pure move with its tests. The API keeps
-   only the route wiring. Expose it through PyO3 and the WASM bindings. The
-   resolver from slice 1 then runs against a core-built spec.
+   only the route wiring. *Status: implemented (`crates/genomehubs-query/src/report/plot_builder.rs`),
+   combined with slice 3 in one code slice.* PyO3 and WASM exposure is deferred
+   until the Rust core is stable, per the SDK sequencing decision.
 3. **Raster option on `/phylopic`.** Add `format=png` and the size-bucketed cache.
-   Keep SVG as the default. Test: cache hit on repeat request, separate entries per
-   size and build.
+   *Status: implemented.* `format` defaults to the JSON record, not SVG. The JSON
+   response already carries `vector_url`, so changing the default would break
+   existing callers. `format=png` rasterises the SVG with `resvg` at a longest side
+   of 64, 128, 256 or 512 px (`size` rounds up; default 256). Rasters are cached per
+   taxon and bucket, tagged with the PhyloPic build, and are invalidated by it.
+   Test: per-size cache entries and build invalidation are covered by unit tests.
+   A live `/phylopic?format=png` check is still to do.
+
 
 Out of scope here: rasterising inside `scripts/spec_to_image.py`, and changes to
 the phylopic lookup cascade (see the miss-rate findings in 20.3).
+
+### 20.11 Dark-mode silhouette inversion
+
+Rotated PhyloPic markup is recolored in core (`tree_phylopic.rs`) from the theme,
+so the spec carries the final colors. Light keeps the markup's paints. Dark inverts
+only greyscale paints (`#rgb` or `#rrggbb` with equal channels, inverted as
+`255 - channel`) and leaves colored paints and `none` untouched. The switch is
+`TreeTheme.invert_greyscale_paint`, set by the `dark` preset.
+*Status: implemented.* Unit tests cover short and long hex, colored and named paints,
+and the light and dark themes.
+
+Future: a colored silhouette (e.g. `#ff7001`) needs a contrast rule. Pick black or
+white as the contrast color, invert the greyscale value if needed, then map the
+greyscale value onto a ramp from the silhouette color to the contrast color.
+
+*Status: implemented for `/phylopic?format=png` and `format=svg`.* The API takes `color`
+(`#rgb` or `#rrggbb`, default `#000000`) and `invert` (boolean, default false). `invert` is
+the chosen name for the dark flag. Solid greyscale paints (black) take `color`. Lighter
+greys ramp from `color` towards a paper colour: white on dark inks and black on light
+inks. With `invert`, greys ramp towards black instead, so a dark theme keeps the silhouette
+in `color` and flips the greys. Colored paints are kept. The raster cache key is
+`(taxon, size bucket, color[-inverted])`. `format=json` ignores both parameters.
+`format=svg` returns the recoloured markup with `image/svg+xml`, does not rasterise, and
+ignores `size`. It is not cached, because the source SVG download is the main cost.
+
+Tree rendering does not yet take a silhouette colour. The core `silhouette_svg` helper
+is shared, so wiring it into the tree track is a follow-up.
+
+### 20.12 Band configuration (option c)
+
+Bands stay as one combined form, `display.tree.bands`. They are treated as data to
+show on the tree, not as axes. A data-only API request can omit display keys, and any
+display keys it includes (colour, font size) are ignored by the API. This avoids a
+split between report YAML and display config, at the cost of carrying display keys in
+the request when a full config is sent.
+
+### 20.13 Spelling: `color`
+
+`color` is the public spelling in identifiers, output keys, query parameters and
+docs. `colour` and `colours` remain accepted as legacy config aliases. Species names
+(for example `versicolor`) and `CARGO_TERM_COLOR` are unchanged. Rendered tree text
+now reads "colored by".
+
+### 20.14 Silhouette colour defaults and tree track colour
+
+*Status: invert default done.* `invert` with no value is a flag, so `&invert` and
+`&invert=true` both enable it. Previously a bare `&invert` failed to parse. When
+`invert` is set and `color` is absent, the colour defaults to `#ffffff`, so the
+silhouette stays visible on a dark background. An explicit `color` always wins.
+
+*Status: tip colour done, key names and category ids confirmed.* Tree tips can take the
+silhouette colour, and the colour can follow a category. The category source is option A:
+
+- **A. Reference a category track field (chosen).** `tip_color_by` on the `phylopic`
+  track names the `id` of a `category` track (default id: its field). The tip colour
+  comes from that track's field category colours, so there is no extra fetch and the
+  data stays in the tracks list as 20.12 decided. Parsing rejects an unknown id.
+- **B. Legacy `cat` axis.** Reuse the report `cat` axis as the colour source. This
+  needs a second fetch of the same field, and keeps the split that 20.12 removed.
+- **C. Dedicated colour field.** A new `tip_color` band type. Adds a data concept
+  that only colour uses.
+
+Placement: both keys sit on the `phylopic` track entry, not on `display.tree`, which
+keeps `TreeRenderOptions` unchanged. `color` (`#rgb` or `#rrggbb`) is the
+fallback for every tip. A tip uses its category colour when `tip_color_by` is set and
+that tip has a hex category colour, otherwise `color`. With neither, the
+image is not recoloured. Recolouring goes through `silhouette_svg`, so greys follow the
+same ramp as `/phylopic`. The API fetches SVG for any coloured track, on every style.
+
+Naming (user-confirmed): the key is `color`, with `silhouette_color` rejected as a
+legacy key. A category track takes an optional `id` (defaulting to its `field`), which
+must be unique among category tracks. `tip_color_by` names a category `id`, so the same
+field can back several category bands unambiguously. Parsing resolves the id to the
+category's field, and rejects an unknown id or a repeated id.
 
 ## Suggested order
 
@@ -404,7 +489,7 @@ Tree work comes first. PhyloPic work follows once the tree path is stable.
 4. 20.7 (verification of the tree path)
 5. 20.1 (stress test): skipped for this phase. Data assumptions are checked against the live API instead.
 6. PhyloPic: 20.2, 20.3, 20.4, 20.8, then 20.6 (wiring for the PhyloPic functions)
-7. 20.10 slices 1 to 3 (image references first, then the spec builder moves to core, then the `/phylopic` raster option). Slice 2 can start once slice 1 is merged.
+7. 20.10 slices 1 to 3 (image references, then the spec builder moves to core with the `/phylopic` raster option). Slices 2 and 3 are implemented together.
 
 
 ## Decisions

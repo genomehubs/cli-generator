@@ -1269,7 +1269,7 @@ class QueryBuilder:
             window_size: Regional binning in base-pairs.
             reorient: Auto-orient comparison sequences (default True).
             max_features: Hard cap on features fetched (default 10 000).
-            cat: Optional category field for colour.
+            cat: Optional category field for color.
             cat_opts: Category axis options (list values explicitly, e.g. ``"complete,fragmented;;5"``).
             filter: Attribute filter list.  Each dict must have ``field``, ``operator``,
                 ``value``, and ``target`` keys.
@@ -1429,7 +1429,7 @@ class QueryBuilder:
             local_files:               List of local assembly dicts.
             remote_assemblies:         Optional API assembly IDs to use as reference.
             reorient:                  Auto-orient comparison sequences.
-            cat:                       Category field for colour coding.
+            cat:                       Category field for color coding.
             window_size:               Bin size in bp (``None`` for individual positions).
             max_connections_per_group: Cap on M:N connections (``0`` → default 25).
 

@@ -32,3 +32,4 @@ chrono = { version = "0.4", features = ["serde"] }
 # hyper = { version = "1", features = ["server", "http1"] }
 
 genomehubs-query = { path = "../genomehubs-query" }
+resvg = "0.50"

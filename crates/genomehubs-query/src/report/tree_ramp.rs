@@ -1,7 +1,7 @@
-//! Sequential colour ramps and value scales shared by value bands and tree heatmaps.
+//! Sequential color ramps and value scales shared by value bands and tree heatmaps.
 //!
 //! A ramp runs from `low` at fraction 0 to `high` at fraction 1. Fractions are linear in the
-//! scale's transformed space, so Rust and the Vega scale built by [`ramp_scale`] agree on colours.
+//! scale's transformed space, so Rust and the Vega scale built by [`ramp_scale`] agree on colors.
 
 use serde_json::{json, Value};
 
@@ -13,23 +13,23 @@ const DEFAULT_LOW: [u8; 3] = [247, 251, 255];
 const DEFAULT_HIGH: [u8; 3] = [8, 48, 107];
 /// Scale used when none is given.
 const DEFAULT_SCALE: &str = "linear";
-/// Thickness of the legend's colour bar, in pixels.
+/// Thickness of the legend's color bar, in pixels.
 const GRADIENT_THICKNESS_PX: f64 = 8.0;
-/// Length of the legend's colour bar, in pixels.
+/// Length of the legend's color bar, in pixels.
 const GRADIENT_LENGTH_PX: f64 = 160.0;
 /// Widest legend title in pixels, so wrapped title lines are not truncated.
 const LEGEND_TITLE_LIMIT_PX: f64 = 400.0;
 /// d3-format for legend values: three significant digits with SI suffixes.
 const LEGEND_VALUE_FORMAT: &str = ".3~s";
 
-/// Two-colour sequential ramp from `low` (fraction 0) to `high` (fraction 1).
+/// Two-color sequential ramp from `low` (fraction 0) to `high` (fraction 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RampColours {
+pub struct RampColors {
     low: [u8; 3],
     high: [u8; 3],
 }
 
-impl Default for RampColours {
+impl Default for RampColors {
     fn default() -> Self {
         Self {
             low: DEFAULT_LOW,
@@ -38,9 +38,9 @@ impl Default for RampColours {
     }
 }
 
-impl RampColours {
-    /// Hex colour at `fraction`; fractions outside `0.0..=1.0` are clamped.
-    pub fn colour_at(&self, fraction: f64) -> String {
+impl RampColors {
+    /// Hex color at `fraction`; fractions outside `0.0..=1.0` are clamped.
+    pub fn color_at(&self, fraction: f64) -> String {
         let t = fraction.clamp(0.0, 1.0);
         let channels: [u8; 3] = std::array::from_fn(|channel| {
             let (low, high) = (f64::from(self.low[channel]), f64::from(self.high[channel]));
@@ -49,36 +49,41 @@ impl RampColours {
         hex(channels)
     }
 
-    /// Hex colours of the low and high ends, in that order.
+    /// Hex colors of the low and high ends, in that order.
     fn ends(&self) -> [String; 2] {
         [hex(self.low), hex(self.high)]
     }
 }
 
-/// Parse a `colours` list of exactly two `#rrggbb` strings; absent means the default ramp.
-pub fn parse_ramp_colours(colours: Option<&Value>) -> Result<RampColours, String> {
-    let Some(colours) = colours else {
-        return Ok(RampColours::default());
+/// Parse a `colors` list of exactly two `#rrggbb` strings; absent means the default ramp.
+pub fn parse_ramp_colors(colors: Option<&Value>) -> Result<RampColors, String> {
+    let Some(colors) = colors else {
+        return Ok(RampColors::default());
     };
-    let Some([low, high]) = colours.as_array().map(Vec::as_slice) else {
+    let Some([low, high]) = colors.as_array().map(Vec::as_slice) else {
         return Err(format!(
-            "colours must be a list of two hex colours, got {colours}"
+            "colors must be a list of two hex colors, got {colors}"
         ));
     };
-    Ok(RampColours {
+    Ok(RampColors {
         low: parse_hex(low)?,
         high: parse_hex(high)?,
     })
 }
 
-/// Parse a `#rrggbb` colour into its red, green and blue channels.
+/// Read the `colors` setting, falling back to the legacy `colours` key.
+pub(super) fn colors_setting(config: &Value) -> Option<&Value> {
+    config.get("colors").or_else(|| config.get("colours"))
+}
+
+/// Parse a `#rrggbb` color into its red, green and blue channels.
 fn parse_hex(value: &Value) -> Result<[u8; 3], String> {
     let digits = value
         .as_str()
         .and_then(|text| text.strip_prefix('#'))
         .filter(|digits| digits.len() == 6 && digits.bytes().all(|byte| byte.is_ascii_hexdigit()));
     let Some(digits) = digits else {
-        return Err(format!("colour must be #rrggbb, got {value}"));
+        return Err(format!("color must be #rrggbb, got {value}"));
     };
     Ok(std::array::from_fn(|channel| {
         u8::from_str_radix(&digits[channel * 2..channel * 2 + 2], 16).unwrap_or_default()
@@ -138,8 +143,8 @@ pub fn scale_fraction(value: f64, scale: &str, domain: [f64; 2]) -> Option<f64> 
 
 /// Vega scale named `name` that maps `domain` on `scale` to the ends of `ramp`.
 ///
-/// Returns `None` for scale names without a Vega colour ramp.
-pub fn ramp_scale(name: &str, scale: &str, domain: [f64; 2], ramp: RampColours) -> Option<Value> {
+/// Returns `None` for scale names without a Vega color ramp.
+pub fn ramp_scale(name: &str, scale: &str, domain: [f64; 2], ramp: RampColors) -> Option<Value> {
     let mut spec = match scale {
         "linear" => json!({"type": "linear"}),
         "sqrt" => json!({"type": "sqrt"}),
@@ -156,7 +161,7 @@ pub fn ramp_scale(name: &str, scale: &str, domain: [f64; 2], ramp: RampColours) 
 
 /// Append a ramp `scale` and a compact bottom legend that reads it.
 ///
-/// `title` is a string or a list of lines. The colour bar is kept thin to save vertical space.
+/// `title` is a string or a list of lines. The color bar is kept thin to save vertical space.
 /// Value labels use SI suffixes (`1k`, `2.5M`) to match the axis ticks.
 pub(super) fn append_ramp_legend(spec: &mut Value, scale: Value, title: Value) {
     let fill = scale["name"].clone();
@@ -183,32 +188,32 @@ mod tests {
 
     #[test]
     fn default_ramp_runs_from_light_to_dark_and_clamps() {
-        let ramp = RampColours::default();
-        assert_eq!(ramp.colour_at(0.0), "#f7fbff");
-        assert_eq!(ramp.colour_at(1.0), "#08306b");
-        assert_eq!(ramp.colour_at(2.0), "#08306b");
-        assert_eq!(ramp.colour_at(-1.0), "#f7fbff");
+        let ramp = RampColors::default();
+        assert_eq!(ramp.color_at(0.0), "#f7fbff");
+        assert_eq!(ramp.color_at(1.0), "#08306b");
+        assert_eq!(ramp.color_at(2.0), "#08306b");
+        assert_eq!(ramp.color_at(-1.0), "#f7fbff");
     }
 
     #[test]
     fn custom_ramp_interpolates_between_its_ends() {
-        let ramp = parse_ramp_colours(Some(&json!(["#000000", "#ff0000"]))).unwrap();
-        assert_eq!(ramp.colour_at(0.5), "#800000");
+        let ramp = parse_ramp_colors(Some(&json!(["#000000", "#ff0000"]))).unwrap();
+        assert_eq!(ramp.color_at(0.5), "#800000");
         assert_eq!(ramp.ends(), ["#000000".to_string(), "#ff0000".to_string()]);
     }
 
     #[test]
-    fn parse_ramp_colours_defaults_when_absent() {
-        assert_eq!(parse_ramp_colours(None).unwrap(), RampColours::default());
+    fn parse_ramp_colors_defaults_when_absent() {
+        assert_eq!(parse_ramp_colors(None).unwrap(), RampColors::default());
     }
 
     #[test]
-    fn parse_ramp_colours_requires_two_hex_colours() {
-        assert!(parse_ramp_colours(Some(&json!(["#000000"]))).is_err());
-        assert!(parse_ramp_colours(Some(&json!(["#000000", "#fff"]))).is_err());
-        assert!(parse_ramp_colours(Some(&json!(["steelblue", "#ffffff"]))).is_err());
-        assert!(parse_ramp_colours(Some(&json!("#000000"))).is_err());
-        assert!(parse_ramp_colours(Some(&json!(["#00000g", "#ffffff"]))).is_err());
+    fn parse_ramp_colors_requires_two_hex_colors() {
+        assert!(parse_ramp_colors(Some(&json!(["#000000"]))).is_err());
+        assert!(parse_ramp_colors(Some(&json!(["#000000", "#fff"]))).is_err());
+        assert!(parse_ramp_colors(Some(&json!(["steelblue", "#ffffff"]))).is_err());
+        assert!(parse_ramp_colors(Some(&json!("#000000"))).is_err());
+        assert!(parse_ramp_colors(Some(&json!(["#00000g", "#ffffff"]))).is_err());
     }
 
     #[test]
@@ -237,7 +242,7 @@ mod tests {
 
     #[test]
     fn ramp_scale_maps_domain_to_ramp_ends() {
-        let scale = ramp_scale("s", "log10", [1.0, 100.0], RampColours::default()).unwrap();
+        let scale = ramp_scale("s", "log10", [1.0, 100.0], RampColors::default()).unwrap();
         assert_eq!(scale["type"], "log");
         assert_eq!(scale["base"], 10);
         assert_eq!(scale["name"], "s");
@@ -246,14 +251,14 @@ mod tests {
     }
 
     #[test]
-    fn ramp_scale_skips_scales_without_a_colour_ramp() {
-        assert!(ramp_scale("s", "proportion", [0.0, 1.0], RampColours::default()).is_none());
+    fn ramp_scale_skips_scales_without_a_color_ramp() {
+        assert!(ramp_scale("s", "proportion", [0.0, 1.0], RampColors::default()).is_none());
     }
 
     #[test]
     fn append_ramp_legend_uses_a_thin_gradient_and_the_given_title() {
         let mut spec = json!({"scales": [], "legends": []});
-        let scale = ramp_scale("s", "linear", [0.0, 1.0], RampColours::default()).unwrap();
+        let scale = ramp_scale("s", "linear", [0.0, 1.0], RampColors::default()).unwrap();
         append_ramp_legend(&mut spec, scale, json!(["a", "b"]));
         assert_eq!(spec["scales"][0]["name"], "s");
         assert_eq!(spec["legends"][0]["fill"], "s");

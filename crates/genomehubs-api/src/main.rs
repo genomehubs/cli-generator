@@ -13,6 +13,7 @@ mod es_metadata;
 mod fetch_records;
 pub mod index_name;
 mod phylopic_client;
+mod phylopic_raster;
 pub mod process_query;
 mod query_validation;
 mod report;

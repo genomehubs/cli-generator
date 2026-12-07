@@ -1096,7 +1096,7 @@ QueryBuilder <- R6::R6Class(
     #' @param window_size Regional binning in bp (NULL = individual positions).
     #' @param reorient Auto-orient comparison sequences (default TRUE).
     #' @param max_features Hard cap on features fetched (default 10000).
-    #' @param cat Optional category field for colour.
+    #' @param cat Optional category field for color.
     #' @param cat_opts Category axis options string (list values explicitly).
     #' @param filter List of attribute filter dicts (field, operator, value, target).
     #' @param regions Region config list (cat, name_to_cat, bounds, min_features, max_expansion).
@@ -1184,7 +1184,7 @@ QueryBuilder <- R6::R6Class(
     #'   }
     #' @param remote_assemblies Optional character vector of API assembly IDs (reference).
     #' @param reorient Auto-orient comparison sequences (default TRUE).
-    #' @param cat Category field for colour coding (optional).
+    #' @param cat Category field for color coding (optional).
     #' @param window_size Bin size in bp (NULL for individual positions).
     #' @param max_connections_per_group Cap on M:N connections (0 = default 25).
     #' @return Report list in the same format as positional().

@@ -54,12 +54,12 @@ pub(super) fn share_angle(share: f64) -> f64 {
 }
 
 /// Data row for a filled dot of `radius_px` at `centre`, sized for `dot_mark`.
-pub(super) fn dot_row(centre: (f64, f64), radius_px: f64, colour: &str) -> Value {
+pub(super) fn dot_row(centre: (f64, f64), radius_px: f64, color: &str) -> Value {
     json!({
         "x": centre.0,
         "y": centre.1,
         "size": (2.0 * radius_px).powi(2),
-        "colour": colour,
+        "color": color,
     })
 }
 
@@ -73,7 +73,7 @@ pub(super) fn dot_mark(data_name: &str) -> Value {
             "y": {"field": "y"},
             "shape": {"value": "circle"},
             "size": {"field": "size"},
-            "fill": {"field": "colour"},
+            "fill": {"field": "color"},
         }},
     })
 }
@@ -89,7 +89,7 @@ pub(super) fn ring_mark(data_name: &str) -> Value {
             "shape": {"value": "circle"},
             "size": {"field": "size"},
             "fill": {"value": null},
-            "stroke": {"field": "colour"},
+            "stroke": {"field": "color"},
             "strokeWidth": {"value": 1},
         }},
     })
@@ -195,7 +195,7 @@ mod tests {
         assert_eq!(row["x"], 1.0);
         assert_eq!(row["y"], 2.0);
         assert_eq!(row["size"], 36.0);
-        assert_eq!(row["colour"], "#123456");
+        assert_eq!(row["color"], "#123456");
     }
 
     #[test]

@@ -254,7 +254,7 @@ pub async fn post_report(
             let data_ms = started.elapsed().as_millis();
             let mut plot_spec_value: Option<Value> =
                 if req.include_plot_spec.unwrap_or(false) || req.display.is_some() {
-                    match crate::report::spec_builder::build_plot_spec(
+                    match genomehubs_query::report::plot_builder::build_plot_spec(
                         report_type,
                         &report_data,
                         req.display.as_ref(),

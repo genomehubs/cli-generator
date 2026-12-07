@@ -19,16 +19,17 @@
 //! The caller reports whether each probe found an image, and [`set_node_image`] stores the images
 //! that were found on their nodes. [`add_phylopics`] then draws them, and their credits, below the tree.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::tree_bars::ValueBand;
-use super::tree_category::{append_to, insert_layer};
+use super::tree_category::{append_to, field_color, insert_layer};
 use super::tree_layout::TipAlignment;
 use super::tree_rect::{layout_nodes_from_tree_nodes, spread_positions, topology};
+use super::tree_theme::TreeTheme;
 use super::tree_track::TrackInputs;
 
 /// Edge length in pixels of the image box, when `size_px` is not configured.
@@ -61,6 +62,17 @@ pub struct PhylopicTrack {
     pub credits: CreditMode,
     /// Whether each image turns with its tree, so its top points away from the centre. Radial styles only.
     pub rotate: bool,
+    /// Hex color that recolours every image as a silhouette, used when its tip has no category color.
+    pub color: Option<String>,
+    /// Field of the category track named by `tip_color_by`, whose color recolours each tip's image.
+    pub tip_color_by: Option<String>,
+}
+
+impl PhylopicTrack {
+    /// Whether any image needs recolouring, so its SVG markup must be available to redraw it.
+    pub fn recolours(&self) -> bool {
+        self.color.is_some() || self.tip_color_by.is_some()
+    }
 }
 
 /// Which credits a `phylopic` track shows, set by its `credits` key.
@@ -98,7 +110,8 @@ pub struct PhylopicImage {
     pub credit: Option<String>,
     /// Licence the image is shared under, as an SPDX identifier such as `"CC0-1.0"`.
     pub licence: String,
-    /// SVG markup of the silhouette, which a rotated track redraws turned. Set only when the track rotates.
+    /// SVG markup of the silhouette, which a rotated track redraws turned. The API does not store it;
+    /// [`fill_svg_markup`] sets it from `url` at render time, only when the track rotates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub svg: Option<String>,
 }
@@ -142,7 +155,38 @@ pub(super) fn parse_phylopic_track(entry: &Value) -> Result<PhylopicTrack, Strin
         size_px,
         credits: parse_credit_mode(entry)?,
         rotate: parse_rotate(entry)?,
+        color: parse_color(entry)?,
+        tip_color_by: parse_tip_color_by(entry)?,
     })
+}
+
+/// Read the optional `color` key: a `#rgb` or `#rrggbb` color, stored in `#rrggbb`.
+///
+/// The legacy `silhouette_color` key is rejected rather than ignored, so an old config fails loudly.
+fn parse_color(entry: &Value) -> Result<Option<String>, String> {
+    if entry.get("silhouette_color").is_some() {
+        return Err("phylopic silhouette_color has been renamed to color".to_string());
+    }
+    match entry.get("color") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(color)) => normalise_hex_color(color).map(Some).ok_or_else(|| {
+            format!("phylopic color must be a #rgb or #rrggbb hex color, got \"{color}\"")
+        }),
+        Some(other) => Err(format!(
+            "phylopic color must be a hex color string, got {other}"
+        )),
+    }
+}
+
+/// Read the optional `tip_color_by` key: the id of a category track whose color recolours each tip's image.
+fn parse_tip_color_by(entry: &Value) -> Result<Option<String>, String> {
+    match entry.get("tip_color_by") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(id)) if !id.is_empty() => Ok(Some(id.clone())),
+        Some(other) => Err(format!(
+            "phylopic tip_color_by must be the id of a category track, got {other}"
+        )),
+    }
 }
 
 /// Read the optional `rotate` key of a `phylopic` track: `true` turns images with the tree, `false` (default) keeps them upright.
@@ -413,6 +457,32 @@ pub fn set_node_image(spec: &mut Value, taxon_id: &str, image: &PhylopicImage) -
     true
 }
 
+/// Fill in each tree node's SVG markup from its image URL, so a rotating track can redraw it turned.
+///
+/// `fetch` is called once per distinct URL. A node whose URL `fetch` cannot supply keeps no markup,
+/// and [`add_phylopics`] draws it upright.
+pub fn fill_svg_markup(spec: &mut Value, mut fetch: impl FnMut(&str) -> Option<String>) {
+    let Some(nodes) = spec
+        .pointer_mut("/data/treeNodes")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let mut fetched: HashMap<String, Option<String>> = HashMap::new();
+    for node in nodes.values_mut() {
+        let Some(image) = node.get_mut(NODE_KEY).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let Some(url) = image.get("url").and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        let markup = fetched.entry(url.clone()).or_insert_with(|| fetch(&url));
+        if let Some(markup) = markup {
+            image.insert("svg".to_string(), Value::String(markup.clone()));
+        }
+    }
+}
+
 /// The image stored on the tree node `taxon_id`, if any.
 fn node_image(tree_nodes: &Map<String, Value>, taxon_id: &str) -> Option<PhylopicImage> {
     let stored = tree_nodes.get(taxon_id)?.get(NODE_KEY)?;
@@ -456,11 +526,12 @@ pub(super) fn add_phylopics(
     let Ok(candidates) = ring_candidates(inputs.tree_nodes, spacing, &track.rank) else {
         return;
     };
-    let placed: Vec<(PhylopicImage, (f64, f64))> = candidates
+    let placed: Vec<(PhylopicImage, (f64, f64), Option<String>)> = candidates
         .iter()
         .filter_map(|(taxon_id, fraction)| {
             let image = node_image(inputs.tree_nodes, taxon_id)?;
-            Some((image, band.tip_at_fraction(*fraction)))
+            let colour = tip_colour(inputs.tree_nodes, taxon_id, track);
+            Some((image, band.tip_at_fraction(*fraction), colour))
         })
         .collect();
     if placed.is_empty() {
@@ -468,11 +539,20 @@ pub(super) fn add_phylopics(
     }
     let rows: Vec<Value> = placed
         .iter()
-        .map(|(image, tip)| image_row(band, track, image, *tip, &inputs.options.theme.silhouette))
+        .map(|(image, tip, colour)| {
+            image_row(
+                band,
+                track,
+                image,
+                *tip,
+                colour.as_deref(),
+                &inputs.options.theme,
+            )
+        })
         .collect();
     let data_name = format!("{DATA_IMAGES}{index}");
     insert_layer(spec, &data_name, rows, image_mark(&data_name), usize::MAX);
-    let images: Vec<&PhylopicImage> = placed.iter().map(|(image, _)| image).collect();
+    let images: Vec<&PhylopicImage> = placed.iter().map(|(image, _, _)| image).collect();
     let credit_px = CREDIT_FONT_PX * inputs.options.text_ratio();
     add_credits(
         spec,
@@ -489,7 +569,7 @@ fn add_credits(
     images: &[&PhylopicImage],
     mode: CreditMode,
     credit_px: f64,
-    colour: &str,
+    color: &str,
 ) {
     let lines: BTreeSet<String> = images
         .iter()
@@ -500,7 +580,7 @@ fn add_credits(
         return;
     }
     match mode {
-        CreditMode::Footer | CreditMode::Required => add_footer(spec, &lines, credit_px, colour),
+        CreditMode::Footer | CreditMode::Required => add_footer(spec, &lines, credit_px, color),
         CreditMode::Legend => add_legend(spec, &lines),
         CreditMode::Hidden => {}
     }
@@ -509,7 +589,7 @@ fn add_credits(
 /// Grow the canvas by a strip below the tree, and draw the credit `lines` in it.
 ///
 /// The tree keeps its place at the top, so the strip never overlaps the tips or their labels.
-fn add_footer(spec: &mut Value, lines: &BTreeSet<String>, credit_px: f64, colour: &str) {
+fn add_footer(spec: &mut Value, lines: &BTreeSet<String>, credit_px: f64, color: &str) {
     let Some(tree_height) = spec.get("height").and_then(Value::as_f64) else {
         return;
     };
@@ -529,7 +609,7 @@ fn add_footer(spec: &mut Value, lines: &BTreeSet<String>, credit_px: f64, colour
         spec,
         DATA_CREDITS,
         footer,
-        credit_mark(credit_px, colour),
+        credit_mark(credit_px, color),
         usize::MAX,
     );
 }
@@ -564,37 +644,69 @@ fn image_rotation(band: ValueBand, tip: (f64, f64)) -> f64 {
 /// Vega angle in degrees at which an upright image points, which is straight up the screen.
 const UPRIGHT_DEGREES: f64 = -90.0;
 
-/// Row for one image centred on `tip`. A turned image is a square box holding its redrawn markup.
+/// The colour of the silhouette drawn for `taxon_id`: its category colour, else `color`.
+///
+/// `None` when the tip has no colour, so its image keeps the source markup.
+fn tip_colour(
+    tree_nodes: &Map<String, Value>,
+    taxon_id: &str,
+    track: &PhylopicTrack,
+) -> Option<String> {
+    let category = track
+        .tip_color_by
+        .as_deref()
+        .and_then(|field| field_color(tree_nodes, taxon_id, field))
+        .and_then(normalise_hex_color);
+    category.or_else(|| track.color.clone())
+}
+
+/// Row for one image centred on `tip`. A turned or coloured image is a square box holding its redrawn markup.
 fn image_row(
     band: ValueBand,
     track: &PhylopicTrack,
     image: &PhylopicImage,
     tip: (f64, f64),
-    silhouette: &str,
+    colour: Option<&str>,
+    theme: &TreeTheme,
 ) -> Value {
     let (x, y) = band.point_at(tip, band.band_px / 2.0);
-    if let Some(url) = turned_url(band, tip, track, image, silhouette) {
+    if let Some(url) = redrawn_url(band, tip, track, image, colour, theme) {
         return json!({"x": x, "y": y, "width": track.size_px, "height": track.size_px, "url": url});
     }
     let (width, height) = fit_box(track.size_px, image.ratio);
     json!({"x": x, "y": y, "width": width, "height": height, "url": image.url})
 }
 
-/// Data URI of `image` turned to face `tip`, when the track rotates on a radial band and the markup is known.
+/// Data URI of `image` redrawn for its tip: recoloured as a silhouette in `colour`, and turned to face the
+/// centre when the track rotates on a radial band.
 ///
-/// Vega cannot turn an image, so the stored SVG is redrawn turned. Straight bands, missing markup, or
-/// markup without a `viewBox` draw the image upright at its own URL.
-fn turned_url(
+/// Vega cannot recolour or turn an image, so the stored SVG is redrawn. Without a colour, straight bands
+/// keep the image upright at its own URL. Missing markup or a `viewBox` also keep it upright.
+fn redrawn_url(
     band: ValueBand,
     tip: (f64, f64),
     track: &PhylopicTrack,
     image: &PhylopicImage,
-    silhouette: &str,
+    colour: Option<&str>,
+    theme: &TreeTheme,
 ) -> Option<String> {
-    if !track.rotate || !band.is_radial() {
-        return None;
+    let rotating = track.rotate && band.is_radial();
+    let svg = image.svg.as_deref()?;
+    let degrees = if rotating {
+        image_rotation(band, tip)
+    } else {
+        0.0
+    };
+    match colour {
+        Some(colour) => {
+            let recoloured = silhouette_svg(svg, colour, theme.invert_greyscale_paint)?;
+            turned_data_uri(&recoloured, degrees, colour, &|paint: &str| {
+                paint.to_string()
+            })
+        }
+        None if rotating => rotated_svg_data_uri(svg, degrees, theme),
+        None => None,
     }
-    rotated_svg_data_uri(image.svg.as_deref()?, image_rotation(band, tip), silhouette)
 }
 
 /// Prefix of a data URI that holds SVG markup.
@@ -629,9 +741,23 @@ fn view_box_size(view_box: &str) -> Option<(f64, f64)> {
 
 /// Data URI of the SVG `svg` turned by `degrees` about the centre of its box, or `None` without a `viewBox`.
 ///
+/// Theme paints are recoloured as a rotated silhouette, with `theme.silhouette` as the wrapper fill.
+fn rotated_svg_data_uri(svg: &str, degrees: f64, theme: &TreeTheme) -> Option<String> {
+    turned_data_uri(svg, degrees, &theme.silhouette, &|paint: &str| {
+        recolor_paint(paint, theme)
+    })
+}
+
+/// Data URI of the SVG `svg` turned by `degrees` about the centre of its box, or `None` without a `viewBox`.
+///
 /// The content is drawn at a fixed size, fitted to the box when upright, so it does not shrink as it turns.
-/// `silhouette` replaces the content's `fill` and `stroke` paints, except `none`, so transparent parts stay transparent.
-fn rotated_svg_data_uri(svg: &str, degrees: f64, silhouette: &str) -> Option<String> {
+/// `fill` is the wrapper fill that unpainted parts inherit. Each `fill` and `stroke` paint is passed through `recolor`.
+fn turned_data_uri(
+    svg: &str,
+    degrees: f64,
+    fill: &str,
+    recolor: &dyn Fn(&str) -> String,
+) -> Option<String> {
     let open = svg.find("<svg")?;
     let open_end = open + svg[open..].find('>')?;
     let view_box = attribute(&svg[open..=open_end], "viewBox")?;
@@ -640,13 +766,13 @@ fn rotated_svg_data_uri(svg: &str, degrees: f64, silhouette: &str) -> Option<Str
     if close <= open_end {
         return None;
     }
-    let content = silhouette_paint(&svg[open_end + 1..close], silhouette);
+    let content = paint_content(&svg[open_end + 1..close], recolor);
     let scale = 1.0 / view_width.max(view_height);
     let (width, height) = (view_width * scale, view_height * scale);
     let (x, y) = ((1.0 - width) / 2.0, (1.0 - height) / 2.0);
     let wrapped = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 1 1\">\
-         <g transform=\"rotate({degrees} 0.5 0.5)\" fill=\"{silhouette}\">\
+         <g transform=\"rotate({degrees} 0.5 0.5)\" fill=\"{fill}\">\
          <svg x=\"{x}\" y=\"{y}\" width=\"{width}\" height=\"{height}\" viewBox=\"{view_box}\">{content}</svg>\
          </g></svg>"
     );
@@ -656,21 +782,21 @@ fn rotated_svg_data_uri(svg: &str, degrees: f64, silhouette: &str) -> Option<Str
     ))
 }
 
-/// `content` with each `fill` and `stroke` paint, attribute or inline style, set to `silhouette` unless `none`.
-fn silhouette_paint(content: &str, silhouette: &str) -> String {
-    let mut recoloured = String::with_capacity(content.len());
+/// `content` with each `fill` and `stroke` paint, attribute or inline style, passed through `recolor`.
+fn paint_content(content: &str, recolor: &dyn Fn(&str) -> String) -> String {
+    let mut recolored = String::with_capacity(content.len());
     let mut copied_to = 0;
     while let Some(paint) = next_paint_value(content, copied_to) {
-        recoloured.push_str(&content[copied_to..paint.start]);
-        recoloured.push_str(&recolour_value(
+        recolored.push_str(&content[copied_to..paint.start]);
+        recolored.push_str(&recolor_value(
             paint.name,
             &content[paint.start..paint.end],
-            silhouette,
+            recolor,
         ));
         copied_to = paint.end;
     }
-    recoloured.push_str(&content[copied_to..]);
-    recoloured
+    recolored.push_str(&content[copied_to..]);
+    recolored
 }
 
 /// A quoted `fill`, `stroke` or `style` attribute value; `start..end` excludes the quotes.
@@ -706,26 +832,134 @@ fn paint_value_at(content: &str, equals: usize) -> Option<PaintValue> {
     Some(PaintValue { name, start, end })
 }
 
-/// `value` with its paint replaced by `silhouette`, or left as it is when `none`.
-fn recolour_value(name: &str, value: &str, silhouette: &str) -> String {
+/// `value` with its paint passed through `recolor`; `style` values are recolored declaration by declaration.
+fn recolor_value(name: &str, value: &str, recolor: &dyn Fn(&str) -> String) -> String {
     if name == "style" {
-        return recolour_style(value, silhouette);
+        return recolor_style(value, recolor);
     }
-    if value.trim() == "none" {
-        return value.to_string();
-    }
-    silhouette.to_string()
+    recolor(value)
 }
 
-/// The inline `style` declarations in `style` with `fill` and `stroke` set to `silhouette`, unless `none`.
-fn recolour_style(style: &str, silhouette: &str) -> String {
+/// `paint` with its color inverted when `theme` inverts greyscale and the color is greyscale; `none` and other colors are kept.
+fn recolor_paint(paint: &str, theme: &TreeTheme) -> String {
+    if !theme.invert_greyscale_paint {
+        return paint.to_string();
+    }
+    invert_greyscale(paint.trim()).unwrap_or_else(|| paint.to_string())
+}
+
+/// The inverse of a greyscale `#rgb` or `#rrggbb` color, or `None` when the color is not greyscale hex.
+///
+/// Greyscale means the red, green and blue channels are equal. Inversion is `255 - channel`.
+fn invert_greyscale(color: &str) -> Option<String> {
+    let level = greyscale_level(color)?;
+    Some(hex_string([255 - level; 3]))
+}
+
+/// The shared channel value of a greyscale `#rgb` or `#rrggbb` color, or `None` for other colors.
+fn greyscale_level(color: &str) -> Option<u8> {
+    match hex_channels(color)? {
+        [red, green, blue] if red == green && green == blue => Some(red),
+        _ => None,
+    }
+}
+
+/// The `[red, green, blue]` channels of a `#rgb` or `#rrggbb` color, or `None` otherwise.
+fn hex_channels(color: &str) -> Option<[u8; 3]> {
+    let digits = color.strip_prefix('#')?;
+    if !digits.is_ascii() {
+        return None;
+    }
+    let channels: Vec<u8> = match digits.len() {
+        3 => digits
+            .chars()
+            .map(|digit| u8::from_str_radix(&digit.to_string().repeat(2), 16).ok())
+            .collect::<Option<_>>()?,
+        6 => (0..6)
+            .step_by(2)
+            .map(|start| u8::from_str_radix(&digits[start..start + 2], 16).ok())
+            .collect::<Option<_>>()?,
+        _ => return None,
+    };
+    channels[..].try_into().ok()
+}
+
+/// `#rrggbb` for `[red, green, blue]`.
+fn hex_string([red, green, blue]: [u8; 3]) -> String {
+    format!("#{red:02x}{green:02x}{blue:02x}")
+}
+
+/// The `#rrggbb` form, in lowercase, of a `#rgb` or `#rrggbb` color, or `None` when it is not hex.
+pub fn normalise_hex_color(color: &str) -> Option<String> {
+    hex_channels(color).map(hex_string)
+}
+
+/// `svg` recoloured as a silhouette in `color` (`#rgb` or `#rrggbb`), with unpainted content filled in that color.
+///
+/// Solid greyscale paints take `color`. Lighter greys ramp from `color` towards a paper color: white or black,
+/// whichever contrasts with `color`. With `invert`, greys ramp towards black instead. Other paints are kept.
+/// `None` when `color` is not hex or `svg` has no root element.
+pub fn silhouette_svg(svg: &str, color: &str, invert: bool) -> Option<String> {
+    let ink = hex_channels(color)?;
+    let end = ramp_end(ink, invert);
+    let ramp = |paint: &str| greyscale_ramp_paint(paint, ink, end);
+    let painted = paint_content(svg, &ramp);
+    let open = painted.find("<svg")?;
+    let open_end = open + painted[open..].find('>')?;
+    let close = painted.rfind("</svg>")?;
+    if close <= open_end {
+        return None;
+    }
+    let default_fill = ramp_color(0, ink, end);
+    Some(format!(
+        "{}<g fill=\"{default_fill}\">{}</g>{}",
+        &painted[..=open_end],
+        &painted[open_end + 1..close],
+        &painted[close..]
+    ))
+}
+
+/// The colour that the lightest greys ramp towards: black when inverting, otherwise the paper colour for `ink`.
+///
+/// The paper colour is white on dark inks and black on light ones.
+fn ramp_end(ink: [u8; 3], invert: bool) -> [u8; 3] {
+    if invert {
+        return [0; 3];
+    }
+    let [red, green, blue] = ink.map(f64::from);
+    let luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+    if luminance > 127.5 {
+        [0; 3]
+    } else {
+        [255; 3]
+    }
+}
+
+/// `paint` with a greyscale color replaced by its ramp color; other paints are kept.
+fn greyscale_ramp_paint(paint: &str, ink: [u8; 3], end: [u8; 3]) -> String {
+    match greyscale_level(paint.trim()) {
+        Some(level) => ramp_color(level, ink, end),
+        None => paint.to_string(),
+    }
+}
+
+/// The color for greyscale `level` on the ramp from `ink` (level 0) to `end` (level 255).
+fn ramp_color(level: u8, ink: [u8; 3], end: [u8; 3]) -> String {
+    let fraction = f64::from(level) / 255.0;
+    let mix = |channel: usize| {
+        let (from, to) = (f64::from(ink[channel]), f64::from(end[channel]));
+        (from + (to - from) * fraction).round() as u8
+    };
+    hex_string([mix(0), mix(1), mix(2)])
+}
+
+/// The inline `style` declarations in `style` with each `fill` and `stroke` passed through `recolor`.
+fn recolor_style(style: &str, recolor: &dyn Fn(&str) -> String) -> String {
     style
         .split(';')
         .map(|declaration| match declaration.split_once(':') {
-            Some((property, value))
-                if matches!(property.trim(), "fill" | "stroke") && value.trim() != "none" =>
-            {
-                format!("{}:{silhouette}", property.trim())
+            Some((property, value)) if matches!(property.trim(), "fill" | "stroke") => {
+                format!("{}:{}", property.trim(), recolor(value))
             }
             _ => declaration.to_string(),
         })
@@ -760,7 +994,7 @@ fn image_mark(data_name: &str) -> Value {
 }
 
 /// Vega mark that draws the credit footer line.
-fn credit_mark(font_px: f64, colour: &str) -> Value {
+fn credit_mark(font_px: f64, color: &str) -> Value {
     json!({
         "type": "text",
         "from": {"data": DATA_CREDITS},
@@ -770,7 +1004,7 @@ fn credit_mark(font_px: f64, colour: &str) -> Value {
             "text": {"field": "text"},
             "baseline": {"value": "bottom"},
             "fontSize": {"value": font_px},
-            "fill": {"value": colour}
+            "fill": {"value": color}
         }}
     })
 }
@@ -782,7 +1016,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn credit_mark_fills_text_with_the_given_colour() {
+    fn credit_mark_fills_text_with_the_given_color() {
         let mark = credit_mark(9.0, "#abcdef");
         assert_eq!(mark["encode"]["enter"]["fill"]["value"], "#abcdef");
     }
@@ -824,6 +1058,80 @@ mod tests {
         assert!(parse_phylopic_track(&json!({"kind": "phylopic"})).is_err());
         assert!(parse_phylopic_track(&json!({"rank": "genus", "size_px": 0})).is_err());
         assert!(parse_phylopic_track(&json!({"rank": "genus", "size_px": -4})).is_err());
+    }
+
+    #[test]
+    fn parse_phylopic_track_reads_color_and_tip_color_by() {
+        let track = parse_phylopic_track(&json!({
+            "kind": "phylopic",
+            "rank": "genus",
+            "color": "#F00",
+            "tip_color_by": "order"
+        }))
+        .unwrap();
+        assert_eq!(track.color.as_deref(), Some("#ff0000"));
+        assert_eq!(track.tip_color_by.as_deref(), Some("order"));
+        assert!(track.recolours());
+    }
+
+    #[test]
+    fn parse_phylopic_track_rejects_bad_color_and_tip_color_by() {
+        let bad_color = json!({"rank": "genus", "color": "teal"});
+        let bad_field = json!({"rank": "genus", "tip_color_by": ""});
+        assert!(parse_phylopic_track(&bad_color).is_err());
+        assert!(parse_phylopic_track(&bad_field).is_err());
+    }
+
+    #[test]
+    fn parse_phylopic_track_rejects_legacy_silhouette_color_key() {
+        let legacy = json!({"rank": "genus", "silhouette_color": "#F00"});
+        let error = parse_phylopic_track(&legacy).unwrap_err();
+        assert!(error.to_string().contains("renamed to color"));
+    }
+
+    #[test]
+    fn tip_colour_prefers_the_category_colour_then_the_fallback() {
+        let tree_nodes = json!({
+            "t1": {"fieldColors": {"order": "#4e79a7"}},
+            "t2": {"fieldColors": {"order": "not-a-hex"}},
+            "t3": {}
+        });
+        let tree_nodes = tree_nodes.as_object().unwrap();
+        let track = PhylopicTrack {
+            rank: "genus".to_string(),
+            size_px: 16.0,
+            credits: CreditMode::Hidden,
+            rotate: false,
+            color: Some("#888888".to_string()),
+            tip_color_by: Some("order".to_string()),
+        };
+        assert_eq!(
+            tip_colour(tree_nodes, "t1", &track).as_deref(),
+            Some("#4e79a7")
+        );
+        assert_eq!(
+            tip_colour(tree_nodes, "t2", &track).as_deref(),
+            Some("#888888")
+        );
+        assert_eq!(
+            tip_colour(tree_nodes, "t3", &track).as_deref(),
+            Some("#888888")
+        );
+    }
+
+    #[test]
+    fn tip_colour_is_none_without_a_colour_source() {
+        let tree_nodes = json!({"t1": {"fieldColors": {"order": "#4e79a7"}}});
+        let tree_nodes = tree_nodes.as_object().unwrap();
+        let track = PhylopicTrack {
+            rank: "genus".to_string(),
+            size_px: 16.0,
+            credits: CreditMode::Hidden,
+            rotate: false,
+            color: None,
+            tip_color_by: None,
+        };
+        assert_eq!(tip_colour(tree_nodes, "t1", &track), None);
     }
 
     #[test]
@@ -1003,6 +1311,8 @@ mod tests {
             size_px: 16.0,
             credits: CreditMode::Footer,
             rotate: false,
+            color: None,
+            tip_color_by: None,
         };
         let mut spec = json!({"height": 100, "data": [], "marks": []});
         add_phylopics(&mut spec, &inputs, band, &track, 0);
@@ -1057,6 +1367,8 @@ mod tests {
             size_px: 16.0,
             credits: CreditMode::Footer,
             rotate: false,
+            color: None,
+            tip_color_by: None,
         };
         let mut spec = json!({"height": 100, "data": [], "marks": []});
         add_phylopics(&mut spec, &inputs, band, &track, 0);
@@ -1122,29 +1434,34 @@ mod tests {
             size_px: 16.0,
             credits: CreditMode::Hidden,
             rotate,
+            color: None,
+            tip_color_by: None,
         };
-        assert!(turned_url(
+        assert!(redrawn_url(
             radial_band(),
             (600.0, 300.0),
             &track(true),
             &image,
-            "#000000"
+            None,
+            &TreeTheme::light()
         )
         .is_some());
-        assert!(turned_url(
+        assert!(redrawn_url(
             radial_band(),
             (600.0, 300.0),
             &track(false),
             &image,
-            "#000000"
+            None,
+            &TreeTheme::light()
         )
         .is_none());
-        assert!(turned_url(
+        assert!(redrawn_url(
             linear_band(),
             (100.0, 50.0),
             &track(true),
             &image,
-            "#000000"
+            None,
+            &TreeTheme::light()
         )
         .is_none());
     }
@@ -1169,6 +1486,8 @@ mod tests {
             size_px: 16.0,
             credits: CreditMode::Hidden,
             rotate: true,
+            color: None,
+            tip_color_by: None,
         };
         let mut spec = json!({"height": 100, "data": [], "marks": []});
         add_phylopics(&mut spec, &inputs, radial_band(), &track, 0);
@@ -1225,8 +1544,30 @@ mod tests {
     }
 
     #[test]
+    fn fill_svg_markup_fetches_each_url_once_and_leaves_failures_upright() {
+        let image = |url: &str| json!({"url": url, "ratio": 1.0, "licence": "CC0-1.0"});
+        let mut spec = json!({"data": {"treeNodes": {
+            "a": {"phylopic": image("https://images.phylopic.org/x.svg")},
+            "b": {"phylopic": image("https://images.phylopic.org/x.svg")},
+            "c": {"phylopic": image("https://images.phylopic.org/y.svg")},
+            "d": {"scientific_name": "no image"}
+        }}});
+        let mut requested = Vec::new();
+        fill_svg_markup(&mut spec, |url| {
+            requested.push(url.to_string());
+            (!url.ends_with("y.svg")).then(|| TEST_SVG.to_string())
+        });
+        let nodes = &spec["data"]["treeNodes"];
+        assert_eq!(requested.len(), 2);
+        assert_eq!(nodes["a"]["phylopic"]["svg"], json!(TEST_SVG));
+        assert_eq!(nodes["b"]["phylopic"]["svg"], json!(TEST_SVG));
+        assert!(nodes["c"]["phylopic"].get("svg").is_none());
+        assert!(nodes["d"].get("phylopic").is_none());
+    }
+
+    #[test]
     fn rotated_svg_data_uri_redraws_content_turned_about_its_centre() {
-        let uri = rotated_svg_data_uri(TEST_SVG, 90.0, "#ffffff").unwrap();
+        let uri = rotated_svg_data_uri(TEST_SVG, 90.0, &TreeTheme::dark()).unwrap();
         let markup = decode_svg_data_uri(&uri);
         assert!(markup.contains("<g transform=\"rotate(90 0.5 0.5)\" fill=\"#ffffff\">"));
         assert!(markup.contains("viewBox=\"0 0 80 40\""));
@@ -1235,26 +1576,99 @@ mod tests {
     }
 
     #[test]
-    fn rotated_svg_data_uri_recolours_fills_and_strokes_but_keeps_none() {
-        let svg = r##"<svg viewBox="0 0 10 10"><path fill="#000000" fill-rule="evenodd" d="M0 0h10v10H0z"/><path fill="none" stroke="#333333" d="M0 0l10 10"/><path style="fill:#222222;stroke:none" d="M10 0l-10 10"/></svg>"##;
-        let markup = decode_svg_data_uri(&rotated_svg_data_uri(svg, 0.0, "#ffffff").unwrap());
+    fn dark_theme_inverts_greyscale_paints_and_keeps_other_colors() {
+        let svg = r##"<svg viewBox="0 0 10 10"><path fill="#000000" fill-rule="evenodd" d="M0 0h10v10H0z"/><path fill="none" stroke="#333" d="M0 0l10 10"/><path style="fill:#222222;stroke:none" d="M10 0l-10 10"/><path fill="#4e79a7" d="M5 5"/></svg>"##;
+        let markup =
+            decode_svg_data_uri(&rotated_svg_data_uri(svg, 0.0, &TreeTheme::dark()).unwrap());
         assert!(
             markup.contains("<path fill=\"#ffffff\" fill-rule=\"evenodd\" d=\"M0 0h10v10H0z\"/>")
         );
-        assert!(markup.contains("<path fill=\"none\" stroke=\"#ffffff\" d=\"M0 0l10 10\"/>"));
-        assert!(markup.contains("<path style=\"fill:#ffffff;stroke:none\" d=\"M10 0l-10 10\"/>"));
+        assert!(markup.contains("<path fill=\"none\" stroke=\"#cccccc\" d=\"M0 0l10 10\"/>"));
+        assert!(markup.contains("<path style=\"fill:#dddddd;stroke:none\" d=\"M10 0l-10 10\"/>"));
+        assert!(markup.contains("<path fill=\"#4e79a7\" d=\"M5 5\"/>"));
+    }
+
+    #[test]
+    fn light_theme_keeps_svg_paints_as_they_are() {
+        let svg = r##"<svg viewBox="0 0 10 10"><path fill="#000000" d="M0 0h10v10H0z"/><path fill="#ff7001" d="M5 5"/></svg>"##;
+        let markup =
+            decode_svg_data_uri(&rotated_svg_data_uri(svg, 0.0, &TreeTheme::light()).unwrap());
+        assert!(markup.contains("<path fill=\"#000000\" d=\"M0 0h10v10H0z\"/>"));
+        assert!(markup.contains("<path fill=\"#ff7001\" d=\"M5 5\"/>"));
+    }
+
+    #[test]
+    fn invert_greyscale_inverts_equal_channel_hex_and_ignores_other_colors() {
+        assert_eq!(invert_greyscale("#000000").as_deref(), Some("#ffffff"));
+        assert_eq!(invert_greyscale("#808080").as_deref(), Some("#7f7f7f"));
+        assert_eq!(invert_greyscale("#fff").as_deref(), Some("#000000"));
+        assert_eq!(invert_greyscale("#abc"), None);
+        assert_eq!(invert_greyscale("#4e79a7"), None);
+        assert_eq!(invert_greyscale("black"), None);
+        assert_eq!(invert_greyscale("none"), None);
+    }
+
+    #[test]
+    fn normalise_hex_color_lowercases_and_expands_short_form() {
+        assert_eq!(normalise_hex_color("#ABC").as_deref(), Some("#aabbcc"));
+        assert_eq!(normalise_hex_color("#4E79A7").as_deref(), Some("#4e79a7"));
+        assert_eq!(normalise_hex_color("red"), None);
+        assert_eq!(normalise_hex_color("#éabc"), None);
+    }
+
+    #[test]
+    fn silhouette_svg_keeps_black_ink_and_greys_unchanged_without_invert() {
+        let svg = r##"<svg viewBox="0 0 10 10"><path fill="#000000" d="M0 0"/><path fill="#808080" d="M1 1"/></svg>"##;
+        let markup = silhouette_svg(svg, "#000000", false).unwrap();
+        assert!(markup.contains("<path fill=\"#000000\" d=\"M0 0\"/>"));
+        assert!(markup.contains("<path fill=\"#808080\" d=\"M1 1\"/>"));
+        assert!(markup.contains("<g fill=\"#000000\">"));
+    }
+
+    #[test]
+    fn silhouette_svg_maps_greyscale_onto_a_ramp_from_the_color() {
+        let svg = r##"<svg viewBox="0 0 10 10"><path fill="#000000" d="M0 0"/><path fill="#ffffff" d="M1 1"/><path fill="#ff7001" d="M2 2"/></svg>"##;
+        let markup = silhouette_svg(svg, "#4e79a7", false).unwrap();
+        assert!(markup.contains("<path fill=\"#4e79a7\" d=\"M0 0\"/>"));
+        assert!(markup.contains("<path fill=\"#ffffff\" d=\"M1 1\"/>"));
+        assert!(markup.contains("<path fill=\"#ff7001\" d=\"M2 2\"/>"));
+        assert!(markup.contains("<g fill=\"#4e79a7\">"));
+    }
+
+    #[test]
+    fn silhouette_svg_uses_black_paper_for_light_colors() {
+        let svg = r##"<svg viewBox="0 0 10 10"><path fill="#ffffff" d="M0 0"/></svg>"##;
+        let markup = silhouette_svg(svg, "#ffff00", false).unwrap();
+        assert!(markup.contains("<path fill=\"#000000\" d=\"M0 0\"/>"));
+    }
+
+    #[test]
+    fn silhouette_svg_keeps_solid_ink_and_ramps_greys_to_black_when_inverted() {
+        let svg = r##"<svg viewBox="0 0 10 10"><path fill="#000000" d="M0 0"/><path fill="#ffffff" d="M1 1"/></svg>"##;
+        let markup = silhouette_svg(svg, "#4e79a7", true).unwrap();
+        assert!(markup.contains("<path fill=\"#4e79a7\" d=\"M0 0\"/>"));
+        assert!(markup.contains("<path fill=\"#000000\" d=\"M1 1\"/>"));
+        assert!(markup.contains("<g fill=\"#4e79a7\">"));
+    }
+
+    #[test]
+    fn silhouette_svg_rejects_non_hex_color_and_missing_root() {
+        let svg = r##"<svg viewBox="0 0 10 10"><path d="M0 0"/></svg>"##;
+        assert!(silhouette_svg(svg, "red", false).is_none());
+        assert!(silhouette_svg("not svg", "#000000", false).is_none());
     }
 
     #[test]
     fn rotated_svg_data_uri_needs_a_viewbox() {
-        assert!(rotated_svg_data_uri("<svg width=\"10\"></svg>", 0.0, "#000000").is_none());
-        assert!(rotated_svg_data_uri("<svg viewBox=\"0 0 0 1\"></svg>", 0.0, "#000000").is_none());
-        assert!(rotated_svg_data_uri("not svg", 0.0, "#000000").is_none());
+        let theme = TreeTheme::light();
+        assert!(rotated_svg_data_uri("<svg width=\"10\"></svg>", 0.0, &theme).is_none());
+        assert!(rotated_svg_data_uri("<svg viewBox=\"0 0 0 1\"></svg>", 0.0, &theme).is_none());
+        assert!(rotated_svg_data_uri("not svg", 0.0, &theme).is_none());
     }
 
     /// The drawn `width` and `height` of the inner `svg` of a turned silhouette.
     fn drawn_size(degrees: f64) -> String {
-        let uri = rotated_svg_data_uri(TEST_SVG, degrees, "#000000").unwrap();
+        let uri = rotated_svg_data_uri(TEST_SVG, degrees, &TreeTheme::light()).unwrap();
         let markup = decode_svg_data_uri(&uri);
         let start = markup.find("width=").unwrap();
         let end = markup.find(" viewBox=\"0 0 80 40\"").unwrap();
@@ -1321,6 +1735,8 @@ mod tests {
             size_px: 16.0,
             credits: mode,
             rotate: false,
+            color: None,
+            tip_color_by: None,
         };
         let mut spec = json!({"height": 100.0, "data": [], "marks": []});
         add_phylopics(&mut spec, &inputs, linear_band(), &track, 0);

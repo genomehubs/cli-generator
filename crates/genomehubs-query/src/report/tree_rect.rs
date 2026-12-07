@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 
 use super::plot_spec::AxisMeta;
 use super::tree_bars::{
-    bar_thickness_px, category_bar_colour, longest_label_px, shows_gridlines, tree_bands,
+    bar_thickness_px, category_bar_color, longest_label_px, shows_gridlines, tree_bands,
     value_marks, BandShape, ValueBand, ValueMarks, TICK_OFFSET_PX,
 };
 use super::tree_category::{category_marks, link_rows, parent_by_child, BoxShape};
@@ -146,7 +146,7 @@ pub fn layout_nodes_from_tree_nodes(tree_nodes: &Map<String, Value>) -> Vec<Tree
 /// Elbow connectors are emitted as `links` and tip labels as `tips`, both in pixels.
 /// Tip labels are truncated to `options.tip_label_width`, and the label band is sized
 /// to the widest fitted label. Each track in `tracks` gets its own band beside the tips, in
-/// list order. When `value_axis` is given, value bars or the colour ramp sit in their
+/// list order. When `value_axis` is given, value bars or the color ramp sit in their
 /// band beyond the tips. Bands are ordered by `options.band_order`.
 /// Returns an error when the tree has no single root or a branch length is invalid.
 pub fn rect_tree_vega(
@@ -417,7 +417,7 @@ fn rect_value_marks(
         axis,
         rect_band(space, BandKind::Value),
         options,
-        category_bar_colour(tree_nodes, &options.theme.default_bar),
+        category_bar_color(tree_nodes, &options.theme.default_bar),
     )
 }
 
@@ -432,7 +432,7 @@ fn rect_tip_marks(
     bands: &TreeBands,
     in_column: bool,
     labels: &TipLabels,
-    leader_colour: &str,
+    leader_color: &str,
 ) -> (Vec<Value>, Vec<Value>) {
     let label_x = label_column_x(plot_width, bands);
     let mut leaders: Vec<Value> = Vec::new();
@@ -444,7 +444,7 @@ fn rect_tip_marks(
             let tip_x = node.x;
             let x = if in_column {
                 let leader = leader_path((tip_x, node.y), (label_x, node.y));
-                leaders.push(json!({ "d": leader, "colour": leader_colour }));
+                leaders.push(json!({ "d": leader, "color": leader_color }));
                 label_x
             } else {
                 tip_x + LABEL_OFFSET_PX
@@ -498,7 +498,7 @@ pub(super) fn tree_vega_spec(
                 "from": {"data": "links"},
                 "encode": {"enter": {
                     "path": {"field": "d"},
-                    "stroke": {"field": "colour"},
+                    "stroke": {"field": "color"},
                     "strokeWidth": {"value": sizes.line_px},
                     "strokeCap": {"value": "round"}
                 }}
@@ -508,7 +508,7 @@ pub(super) fn tree_vega_spec(
                 "from": {"data": "leaders"},
                 "encode": {"enter": {
                     "path": {"field": "d"},
-                    "stroke": {"field": "colour"},
+                    "stroke": {"field": "color"},
                     "strokeWidth": {"value": 1},
                     "strokeDash": {"value": [2, 3]}
                 }}
@@ -869,7 +869,7 @@ pub(super) fn rect_wedge_rows(
     collapsed_ids: &HashSet<String>,
     span_px: f64,
     parent_points: &HashMap<String, (f64, f64)>,
-    colour: &str,
+    color: &str,
 ) -> Vec<Value> {
     if collapsed_ids.is_empty() {
         return Vec::new();
@@ -886,7 +886,7 @@ pub(super) fn rect_wedge_rows(
         .filter(|(node, _)| collapsed_ids.contains(&node.taxon_id))
         .filter_map(|(node, half)| {
             let (apex_x, _) = *parent_points.get(&node.taxon_id)?;
-            Some(wedge_row(apex_x, node.y, half, node.x - apex_x, colour))
+            Some(wedge_row(apex_x, node.y, half, node.x - apex_x, color))
         })
         .collect()
 }
@@ -951,8 +951,8 @@ mod tests {
     const WIDTH: u64 = 800;
 
     #[test]
-    fn tree_vega_spec_colours_each_leader_from_its_row() {
-        let leaders = vec![json!({"d": "M0,0L10,0", "colour": "#123456"})];
+    fn tree_vega_spec_colors_each_leader_from_its_row() {
+        let leaders = vec![json!({"d": "M0,0L10,0", "color": "#123456"})];
         let sizes = SpecSizes {
             font_px: 10.0,
             line_px: 1.0,
@@ -964,7 +964,7 @@ mod tests {
             .iter()
             .find(|mark| mark["from"]["data"] == "leaders")
             .unwrap();
-        assert_eq!(leader_mark["encode"]["enter"]["stroke"]["field"], "colour");
+        assert_eq!(leader_mark["encode"]["enter"]["stroke"]["field"], "color");
     }
 
     #[test]

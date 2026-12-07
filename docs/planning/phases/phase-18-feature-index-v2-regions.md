@@ -391,7 +391,7 @@ Windows and regions are distinct reduction strategies:
 | Interval size | Fixed (user-specified bp) | Variable (driven by feature pattern) |
 | Defined by | Genome coordinates | Feature attribute values |
 | Empty intervals | Possible | Never — only covers features |
-| Primary use | Density heatmaps | Synteny painting, merian colouring, circos arcs |
+| Primary use | Density heatmaps | Synteny painting, merian coloring, circos arcs |
 
 Regions collapse adjacent features sharing the same categorical attribute value into
 contiguous intervals. They are computed server-side from the full feature result set
@@ -575,7 +575,7 @@ circle with arcs connecting feature positions. Key differences from oxford:
 
 - Supports within-assembly connections (same-genome repeats, inversions).
 - Arc weight represents connection count for M:N groups.
-- Arc colour is `catValue`.
+- Arc color is `catValue`.
 - Sequences from multiple assemblies are arranged on the same circle, separated by gaps.
 
 `report: circos` is added alongside `oxford`, `ribbon`, and `painting`.
@@ -936,7 +936,7 @@ No index changes needed for CLI wiring. Custom category mapping is also relevant
 
 - The `regions.name_to_cat` map works identically for remote and local-file workflows.
   A user supplying a BUSCO `full_table.tsv` can also supply a JSON/YAML file mapping
-  BUSCO gene names to colour categories, and the same `compute_regions()` code path
+  BUSCO gene names to color categories, and the same `compute_regions()` code path
   handles it — the cat resolution step (lines `if name_to_cat: ...` in the pseudocode)
   runs before the region algorithm regardless of data source.
 - The SDK `positional()` method accepts `regions` as a dict; the Python/R/JS wrappers

@@ -520,7 +520,7 @@ def positional_from_features(
                                    The first element is the reference assembly.
         report_type:               One of ``"oxford"``, ``"ribbon"``, or ``"painting"``.
         reorient:                  Auto-orient comparison sequences (default ``True``).
-        cat_field:                 Category field name for colour coding (``""`` for none).
+        cat_field:                 Category field name for color coding (``""`` for none).
         window_size:               Bin size in bp for painting (``0`` for individual positions).
         max_connections_per_group: Cap on M:N connections (``0`` → default 25).
 

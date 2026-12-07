@@ -115,7 +115,7 @@ pub async fn post_report_batch(
                 .collect();
 
             if !arc_reports.is_empty() {
-                match crate::report::spec_builder::build_arc_plot_spec_from_reports(
+                match genomehubs_query::report::plot_builder::build_arc_plot_spec_from_reports(
                     &arc_reports,
                     req.display.as_ref(),
                 ) {

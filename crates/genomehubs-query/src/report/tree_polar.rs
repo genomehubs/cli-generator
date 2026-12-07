@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 
 use super::plot_spec::AxisMeta;
 use super::tree_bars::{
-    bar_thickness_px, category_bar_colour, tree_bands, value_marks, BandShape, ValueBand,
+    bar_thickness_px, category_bar_color, tree_bands, value_marks, BandShape, ValueBand,
 };
 use super::tree_category::{category_marks, link_rows, parent_by_child, BoxShape};
 use super::tree_layout::{
@@ -61,7 +61,7 @@ struct PolarSweep {
 ///
 /// Angles are in degrees, measured clockwise from the positive x axis. Each track in
 /// `tracks` gets its own band beside the leaves, in list order. When `value_axis` is given,
-/// value bars or the colour ramp sit outside the leaves.
+/// value bars or the color ramp sit outside the leaves.
 /// Returns an error when `total_angle` is outside `(0, 360]` or `start_angle` is not finite.
 #[allow(clippy::too_many_arguments)]
 pub fn circ_tree_vega(
@@ -89,7 +89,7 @@ pub fn circ_tree_vega(
 /// Build a Vega v6 spec for a radial tree whose leaves span `total_angle` degrees from `start_angle`.
 ///
 /// When `tracks` is given, each track gets its own band beside the leaves, in list order.
-/// When `value_axis` is given, value bars or the colour ramp sit outside the leaves.
+/// When `value_axis` is given, value bars or the color ramp sit outside the leaves.
 /// Returns an error when `total_angle` is outside `(0, 360]` or `start_angle` is not finite.
 #[allow(clippy::too_many_arguments)]
 pub fn radial_tree_vega(
@@ -212,7 +212,7 @@ fn polar_tree_vega(
             total_rad,
             parent_points: &leaf_parent_points(&polar_nodes, tree_nodes),
             connector: sweep.connector,
-            colour: &options.theme.wedge,
+            color: &options.theme.wedge,
         },
     );
     insert_wedges(&mut spec, wedges);
@@ -262,7 +262,7 @@ fn polar_tree_vega(
             axis,
             band,
             &options,
-            category_bar_colour(tree_nodes, &options.theme.default_bar),
+            category_bar_color(tree_nodes, &options.theme.default_bar),
         )
         .insert_into(&mut spec, "");
     }
@@ -437,8 +437,8 @@ struct WedgeInputs<'a> {
     parent_points: &'a HashMap<String, (f64, f64)>,
     /// Connector used to draw each leaf's branch.
     connector: Connector,
-    /// Fill colour of the wedges.
-    colour: &'a str,
+    /// Fill color of the wedges.
+    color: &'a str,
 }
 
 /// Tapered wedges for the collapsed leaves of a polar layout, each apexing where its branch leaves the parent.
@@ -465,7 +465,7 @@ fn polar_wedge_rows(polar_nodes: &[LayoutNode], inputs: &WedgeInputs) -> Vec<Val
             let apex = arm_start(parent, end, centre, inputs.connector)?;
             let (dx, dy) = (node.x - centre.0, node.y - centre.1);
             let path = polar_wedge_path(centre, apex, dx.hypot(dy), dy.atan2(dx), half);
-            Some(json!({ "d": path, "colour": inputs.colour }))
+            Some(json!({ "d": path, "color": inputs.color }))
         })
         .collect()
 }
@@ -497,7 +497,7 @@ fn polar_tip_marks(
                     centre.1 + label_radius * angle.sin(),
                 );
                 let leader = leader_path(tip, anchor);
-                leaders.push(json!({ "d": leader, "colour": options.theme.leader }));
+                leaders.push(json!({ "d": leader, "color": options.theme.leader }));
                 anchor
             } else {
                 (
@@ -1185,6 +1185,8 @@ mod tests {
                 size_px,
                 credits: CreditMode::Footer,
                 rotate: false,
+                color: None,
+                tip_color_by: None,
             })];
             polar_track_arc_px(&nodes, (1200.0, 1200.0), 330.0, None, &options, &tracks, 0).unwrap()
         };

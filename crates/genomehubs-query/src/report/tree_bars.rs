@@ -1,4 +1,4 @@
-//! Tip value bars, whiskers, the colour ramp, and gridlines for a tree's value band.
+//! Tip value bars, whiskers, the color ramp, and gridlines for a tree's value band.
 //!
 //! A tip's value sets how far its bar extends into the value band, measured from the
 //! band's inner edge. [`BandShape`] describes the band: a straight band for rectangular
@@ -9,13 +9,13 @@ use std::f64::consts::{PI, TAU};
 use serde_json::{json, Map, Value};
 
 use super::plot_spec::AxisMeta;
-use super::tree_category::{insert_layer, node_colour};
+use super::tree_category::{insert_layer, node_color};
 use super::tree_dot::{band_centre, dot_mark, dot_row, max_radius_px, radius_px};
 use super::tree_layout::{
     Band, BandKind, CollapsedValues, ErrorBarWidth, TipBandOrder, TreeBands, TreeRenderOptions,
     ValueDisplay,
 };
-use super::tree_ramp::{append_ramp_legend, ramp_scale, scale_fraction, RampColours};
+use super::tree_ramp::{append_ramp_legend, ramp_scale, scale_fraction, RampColors};
 use super::tree_theme::TreeTheme;
 
 /// Gap between the tips and the first band beside them, in pixels.
@@ -24,7 +24,7 @@ const TIP_GAP_PX: f64 = 10.0;
 const AXIS_LABEL_GAP_PX: f64 = 10.0;
 /// Share of the plot extent reserved for value bars and arcs.
 const BAR_BAND_FRACTION: f64 = 0.2;
-/// Share of the plot extent reserved for the colour ramp.
+/// Share of the plot extent reserved for the color ramp.
 const RAMP_BAND_FRACTION: f64 = 0.06;
 const WHISKER_WIDTH_PX: f64 = 1.0;
 /// Whisker end-cap half-length as a share of the bar thickness, with a floor of one pixel.
@@ -740,7 +740,7 @@ impl ValueBand {
         }
     }
 
-    /// Mark that draws the rows of `data_name` made by [`Self::region_path`] in their `colour`.
+    /// Mark that draws the rows of `data_name` made by [`Self::region_path`] in their `color`.
     pub(super) fn region_mark(&self, data_name: &str) -> Value {
         match self.shape {
             BandShape::Linear { .. } => path_mark(data_name),
@@ -774,23 +774,23 @@ impl ValueBand {
 /// Vega data rows and marks for a tree's value band.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct ValueMarks {
-    /// One row per gridline with `path`, `colour`, and `width`.
+    /// One row per gridline with `path`, `color`, and `width`.
     grid: Vec<Value>,
-    /// One row per arc wedge with `path` and `colour`, drawn beneath the bars.
+    /// One row per arc wedge with `path` and `color`, drawn beneath the bars.
     arcs: Vec<Value>,
-    /// One row per bar, tile, or whisker with `path`, `colour`, and `width`.
+    /// One row per bar, tile, or whisker with `path`, `color`, and `width`.
     bars: Vec<Value>,
-    /// One row per dot with `x`, `y`, `size`, and `colour`, drawn above the bars.
+    /// One row per dot with `x`, `y`, `size`, and `color`, drawn above the bars.
     dots: Vec<Value>,
     /// One row per tick label with `x`, `y`, `label`, `align`, `baseline`, and `angle`.
     ticks: Vec<Value>,
     /// Font size in pixels of the tick labels.
     tick_font_px: f64,
-    /// Colour of the tick labels.
-    tick_colour: String,
+    /// Color of the tick labels.
+    tick_color: String,
     /// Whether the gridlines are dashed.
     grid_dash: bool,
-    /// One row per shaded area with `path` and `colour`, drawn beneath the gridlines.
+    /// One row per shaded area with `path` and `color`, drawn beneath the gridlines.
     shade: Vec<Value>,
 }
 
@@ -818,19 +818,19 @@ impl ValueMarks {
             spec,
             &ticks,
             self.ticks,
-            tick_mark(&ticks, self.tick_font_px, &self.tick_colour),
+            tick_mark(&ticks, self.tick_font_px, &self.tick_color),
             usize::MAX,
         );
     }
 }
 
-/// Colour of a value mark: the tip's category colour, or `default_bar` for tips without one.
-pub(super) fn category_bar_colour<'a>(
+/// Color of a value mark: the tip's category color, or `default_bar` for tips without one.
+pub(super) fn category_bar_color<'a>(
     tree_nodes: &'a Map<String, Value>,
     default_bar: &'a str,
 ) -> impl Fn(&str) -> String + 'a {
     move |taxon_id| {
-        node_colour(tree_nodes, taxon_id)
+        node_color(tree_nodes, taxon_id)
             .unwrap_or(default_bar)
             .to_string()
     }
@@ -838,15 +838,15 @@ pub(super) fn category_bar_colour<'a>(
 
 /// Build the value marks for `tips`, given as `(taxon_id, tip position)` pairs.
 ///
-/// Tips without a numeric value for `axis.field` get no bar. `colour_of` gives each tip's bar
-/// colour. Returns no marks when `options.value_display` is `Off` or the band has no room for a bar.
+/// Tips without a numeric value for `axis.field` get no bar. `color_of` gives each tip's bar
+/// color. Returns no marks when `options.value_display` is `Off` or the band has no room for a bar.
 pub(super) fn value_marks(
     tree_nodes: &Map<String, Value>,
     tips: &[(&str, (f64, f64))],
     axis: &AxisMeta,
     band: ValueBand,
     options: &TreeRenderOptions,
-    colour_of: impl Fn(&str) -> String,
+    color_of: impl Fn(&str) -> String,
 ) -> ValueMarks {
     value_marks_styled(
         tree_nodes,
@@ -855,7 +855,7 @@ pub(super) fn value_marks(
         band,
         options,
         AxisStyle::DEFAULT,
-        colour_of,
+        color_of,
     )
 }
 
@@ -867,21 +867,21 @@ pub(super) fn value_marks_styled(
     band: ValueBand,
     options: &TreeRenderOptions,
     axis_style: AxisStyle,
-    colour_of: impl Fn(&str) -> String,
+    color_of: impl Fn(&str) -> String,
 ) -> ValueMarks {
     if options.value_display == ValueDisplay::Off || band.length_px() <= 0.0 {
         return ValueMarks::default();
     }
     let mut marks = axis_layers(axis, band, options, axis_style);
     for (taxon_id, tip) in tips {
-        let colour = colour_of(taxon_id);
+        let color = color_of(taxon_id);
         let band = tip_band(band, taxon_id, options);
         let key = solid_key(tree_nodes, taxon_id, options);
         if options.value_display == ValueDisplay::Ramp {
             if let Some(fraction) = key_fraction(tree_nodes, taxon_id, axis, key) {
                 marks
                     .bars
-                    .push(tile_row(band, *tip, &options.ramp.colour_at(fraction)));
+                    .push(tile_row(band, *tip, &options.ramp.color_at(fraction)));
             }
             continue;
         }
@@ -890,7 +890,7 @@ pub(super) fn value_marks_styled(
             _ => None,
         };
         if let Some(range) = range {
-            collapsed_range_marks(range, band, *tip, &colour, options, &mut marks);
+            collapsed_range_marks(range, band, *tip, &color, options, &mut marks);
             if options.value_display != ValueDisplay::Dot
                 && options.error_bar_width.draws_whiskers()
             {
@@ -909,7 +909,7 @@ pub(super) fn value_marks_styled(
         let Some(fraction) = key_fraction(tree_nodes, taxon_id, axis, key) else {
             continue;
         };
-        push_value_mark(&mut marks, band, *tip, fraction, &colour, options);
+        push_value_mark(&mut marks, band, *tip, fraction, &color, options);
         if options.value_display != ValueDisplay::Dot && options.error_bar_width.draws_whiskers() {
             marks.bars.extend(whisker_row(
                 tree_nodes,
@@ -983,7 +983,7 @@ fn push_value_mark(
     band: ValueBand,
     tip: (f64, f64),
     fraction: f64,
-    colour: &str,
+    color: &str,
     options: &TreeRenderOptions,
 ) {
     match options.value_display {
@@ -991,16 +991,16 @@ fn push_value_mark(
             let radius = radius_px(fraction, max_radius_px(band, options.dot_overlap()));
             marks
                 .dots
-                .push(dot_row(band_centre(band, tip), radius, colour));
+                .push(dot_row(band_centre(band, tip), radius, color));
         }
         ValueDisplay::Arc if band.is_radial() => {
             marks
                 .arcs
-                .extend(arc_row(band, tip, visible_fraction(fraction, band), colour));
+                .extend(arc_row(band, tip, visible_fraction(fraction, band), color));
         }
         _ => marks
             .bars
-            .push(bar_row(band, tip, visible_fraction(fraction, band), colour)),
+            .push(bar_row(band, tip, visible_fraction(fraction, band), color)),
     }
 }
 
@@ -1042,21 +1042,21 @@ fn collapsed_range_marks(
     range: (f64, f64),
     band: ValueBand,
     tip: (f64, f64),
-    colour: &str,
+    color: &str,
     options: &TreeRenderOptions,
     marks: &mut ValueMarks,
 ) {
     let (low, high) = range;
-    let faded = with_alpha(colour, COLLAPSED_RANGE_ALPHA);
+    let faded = with_alpha(color, COLLAPSED_RANGE_ALPHA);
     push_value_mark(marks, band, tip, high, &faded, options);
-    push_value_mark(marks, band, tip, low, colour, options);
+    push_value_mark(marks, band, tip, low, color, options);
 }
-/// `colour` as `#rrggbb` with `alpha` appended. Any explicit alpha in `colour` is replaced.
-/// Non-hex colour names are returned unchanged.
-fn with_alpha(colour: &str, alpha: u8) -> String {
-    match colour.strip_prefix('#') {
+/// `color` as `#rrggbb` with `alpha` appended. Any explicit alpha in `color` is replaced.
+/// Non-hex color names are returned unchanged.
+fn with_alpha(color: &str, alpha: u8) -> String {
+    match color.strip_prefix('#') {
         Some(hex) if matches!(hex.len(), 6 | 8) => format!("#{}{alpha:02x}", &hex[..6]),
-        _ => colour.to_string(),
+        _ => color.to_string(),
     }
 }
 
@@ -1125,22 +1125,22 @@ pub(super) fn axis_marks(
             Vec::new()
         },
         tick_font_px: font_px,
-        tick_colour: options.theme.tick.clone(),
+        tick_color: options.theme.tick.clone(),
         ..ValueMarks::default()
     }
 }
 
 /// Shaded row for the `invert` style: the whole axis from its min to its max, out to the gridline ends.
-fn shade_row(band: ValueBand, font_px: f64, colour: &str) -> Value {
+fn shade_row(band: ValueBand, font_px: f64, color: &str) -> Value {
     json!({
         "path": band.shape.area_path(band.offset(0.0), band.offset(1.0), band.gridline_reach_px(font_px)),
-        "colour": colour,
+        "color": color,
     })
 }
 
 /// Gridline rows for every tick value that can be placed on the axis; none when `style` is `Off`.
 ///
-/// Each row is stroked `width_px` wide in the theme's gridline colour.
+/// Each row is stroked `width_px` wide in the theme's gridline color.
 fn grid_rows(
     axis: &AxisMeta,
     band: ValueBand,
@@ -1152,7 +1152,7 @@ fn grid_rows(
     if style == GridlineStyle::Off {
         return Vec::new();
     }
-    let colour = if style == GridlineStyle::Invert {
+    let color = if style == GridlineStyle::Invert {
         theme.invert_grid.as_str()
     } else {
         theme.grid.as_str()
@@ -1163,7 +1163,7 @@ fn grid_rows(
         .map(|fraction| {
             json!({
                 "path": band.shape.grid_path(band.offset(fraction), band.gridline_reach_px(font_px)),
-                "colour": colour,
+                "color": color,
                 "width": width_px,
             })
         })
@@ -1214,27 +1214,27 @@ fn visible_fraction(fraction: f64, band: ValueBand) -> f64 {
 }
 
 /// Bar row from the band start to `fraction` of full scale.
-fn bar_row(band: ValueBand, tip: (f64, f64), fraction: f64, colour: &str) -> Value {
+fn bar_row(band: ValueBand, tip: (f64, f64), fraction: f64, color: &str) -> Value {
     json!({
         "path": band.span_path(tip, 0.0, fraction),
-        "colour": colour,
+        "color": color,
         "width": band.thickness_px,
     })
 }
 
 /// Arc wedge row from the band start to `fraction` of full scale; `None` for a linear band.
-fn arc_row(band: ValueBand, tip: (f64, f64), fraction: f64, colour: &str) -> Option<Value> {
+fn arc_row(band: ValueBand, tip: (f64, f64), fraction: f64, color: &str) -> Option<Value> {
     Some(json!({
         "path": band.wedge_path(tip, fraction)?,
-        "colour": colour,
+        "color": color,
     }))
 }
 
-/// Colour tile spanning the full band length at `tip`.
-fn tile_row(band: ValueBand, tip: (f64, f64), colour: &str) -> Value {
+/// Color tile spanning the full band length at `tip`.
+fn tile_row(band: ValueBand, tip: (f64, f64), color: &str) -> Value {
     json!({
         "path": band.span_path(tip, 0.0, 1.0),
-        "colour": colour,
+        "color": color,
         "width": band.thickness_px,
     })
 }
@@ -1249,7 +1249,7 @@ fn whisker_row(
     band: ValueBand,
     tip: (f64, f64),
     width: ErrorBarWidth,
-    colour: &str,
+    color: &str,
 ) -> Option<Value> {
     let low = value_fraction(leaf_number(tree_nodes, taxon_id, &axis.field, "min")?, axis)?;
     let high = value_fraction(leaf_number(tree_nodes, taxon_id, &axis.field, "max")?, axis)?;
@@ -1263,7 +1263,7 @@ fn whisker_row(
         ),
         None => span,
     };
-    Some(json!({"path": path, "colour": colour, "width": WHISKER_WIDTH_PX}))
+    Some(json!({"path": path, "color": color, "width": WHISKER_WIDTH_PX}))
 }
 
 /// Half the length in pixels of each min and max cap, or `None` when the whisker has no caps.
@@ -1282,14 +1282,14 @@ pub(super) fn segment(from: (f64, f64), to: (f64, f64)) -> String {
     format!("M{:.2},{:.2}L{:.2},{:.2}", from.0, from.1, to.0, to.1)
 }
 
-/// Path mark that strokes each row's `path` in its `colour` and `width`.
+/// Path mark that strokes each row's `path` in its `color` and `width`.
 pub(super) fn path_mark(data_name: &str) -> Value {
     json!({
         "type": "path",
         "from": {"data": data_name},
         "encode": {"enter": {
             "path": {"field": "path"},
-            "stroke": {"field": "colour"},
+            "stroke": {"field": "color"},
             "strokeWidth": {"field": "width"},
             "strokeCap": {"value": "butt"},
         }},
@@ -1305,26 +1305,26 @@ fn grid_mark(data_name: &str, dashed: bool) -> Value {
     mark
 }
 
-/// Filled path mark for each row's `path` in its `colour`, with no stroke.
+/// Filled path mark for each row's `path` in its `color`, with no stroke.
 pub(super) fn fill_mark(data_name: &str) -> Value {
     json!({
         "type": "path",
         "from": {"data": data_name},
         "encode": {"enter": {
             "path": {"field": "path"},
-            "fill": {"field": "colour"},
+            "fill": {"field": "color"},
         }},
     })
 }
 
-/// Add a sequential colour scale named `scale_name` for the value ramp, and a legend titled with the axis label.
+/// Add a sequential color scale named `scale_name` for the value ramp, and a legend titled with the axis label.
 ///
-/// The scale follows `axis.scale` and `axis.domain`, coloured by `ramp`. Scales without a
-/// colour ramp are skipped.
+/// The scale follows `axis.scale` and `axis.domain`, colored by `ramp`. Scales without a
+/// color ramp are skipped.
 pub(super) fn add_ramp_legend(
     spec: &mut Value,
     axis: &AxisMeta,
-    ramp: RampColours,
+    ramp: RampColors,
     scale_name: &str,
 ) {
     let title = axis.label.clone().unwrap_or_else(|| axis.field.clone());
@@ -1334,7 +1334,7 @@ pub(super) fn add_ramp_legend(
 }
 
 /// Text mark that draws each tick row's `label` at its anchor, from the rows named `data_name`.
-fn tick_mark(data_name: &str, font_px: f64, colour: &str) -> Value {
+fn tick_mark(data_name: &str, font_px: f64, color: &str) -> Value {
     json!({
         "type": "text",
         "from": {"data": data_name},
@@ -1346,7 +1346,7 @@ fn tick_mark(data_name: &str, font_px: f64, colour: &str) -> Value {
             "baseline": {"field": "baseline"},
             "angle": {"field": "angle"},
             "fontSize": {"value": font_px},
-            "fill": {"value": colour},
+            "fill": {"value": color},
         }},
     })
 }
@@ -1357,12 +1357,12 @@ mod tests {
     use crate::report::display::TickLabelPlacement;
     use crate::report::tree_layout::TipAlignment;
 
-    /// Light theme colours that the tests compare against.
-    const DEFAULT_BAR_COLOUR: &str = "#4e79a7";
-    const WHISKER_COLOUR: &str = "#333333";
-    const GRID_COLOUR: &str = "#d0d0d0";
-    const INVERT_GRID_COLOUR: &str = "#ffffff";
-    const INVERT_SHADE_COLOUR: &str = "#eeeeee";
+    /// Light theme colors that the tests compare against.
+    const DEFAULT_BAR_COLOR: &str = "#4e79a7";
+    const WHISKER_COLOR: &str = "#333333";
+    const GRID_COLOR: &str = "#d0d0d0";
+    const INVERT_GRID_COLOR: &str = "#ffffff";
+    const INVERT_SHADE_COLOR: &str = "#eeeeee";
 
     fn axis(scale: &str, domain: [f64; 2]) -> AxisMeta {
         AxisMeta {
@@ -1580,11 +1580,11 @@ mod tests {
             &axis("linear", [0.0, 100.0]),
             linear_band(),
             &options(ValueDisplay::Bar, true),
-            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
+            category_bar_color(&nodes, DEFAULT_BAR_COLOR),
         );
         assert_eq!(marks.bars.len(), 1);
         assert_eq!(marks.bars[0]["width"], 6.0);
-        assert_eq!(marks.bars[0]["colour"], DEFAULT_BAR_COLOUR);
+        assert_eq!(marks.bars[0]["color"], DEFAULT_BAR_COLOR);
     }
 
     #[test]
@@ -1596,7 +1596,7 @@ mod tests {
             &axis("linear", [0.0, 100.0]),
             linear_band(),
             &options(ValueDisplay::Bar, true),
-            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
+            category_bar_color(&nodes, DEFAULT_BAR_COLOR),
         );
         // Band length is 120; a full-scale value runs from the tip at x=100 to x=220.
         assert_eq!(marks.bars[0]["path"], "M100.00,10.00L220.00,10.00");
@@ -1614,7 +1614,7 @@ mod tests {
             &meta,
             linear_band(),
             &options(ValueDisplay::Bar, false),
-            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
+            category_bar_color(&nodes, DEFAULT_BAR_COLOR),
         );
         let hidden = value_marks(
             &nodes,
@@ -1622,15 +1622,15 @@ mod tests {
             &meta,
             linear_band(),
             &options(ValueDisplay::Bar, true),
-            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
+            category_bar_color(&nodes, DEFAULT_BAR_COLOR),
         );
         assert_eq!(shown.bars.len(), 2);
         assert_eq!(hidden.bars.len(), 1);
-        assert_eq!(shown.bars[1]["colour"], WHISKER_COLOUR);
+        assert_eq!(shown.bars[1]["color"], WHISKER_COLOR);
     }
 
     #[test]
-    fn ramp_mode_draws_full_length_tiles_coloured_by_value_without_whiskers() {
+    fn ramp_mode_draws_full_length_tiles_colored_by_value_without_whiskers() {
         let nodes = tree(json!({"a": {"fields": {"genome_size": {
             "display_value": 100.0, "min": 20.0, "max": 80.0
         }}}}));
@@ -1640,10 +1640,10 @@ mod tests {
             &axis("linear", [0.0, 100.0]),
             linear_band(),
             &options(ValueDisplay::Ramp, false),
-            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
+            category_bar_color(&nodes, DEFAULT_BAR_COLOR),
         );
         assert_eq!(marks.bars.len(), 1);
-        assert_eq!(marks.bars[0]["colour"], "#08306b");
+        assert_eq!(marks.bars[0]["color"], "#08306b");
         assert_eq!(marks.bars[0]["path"], "M100.00,10.00L220.00,10.00");
     }
 
@@ -1656,7 +1656,7 @@ mod tests {
             &axis("linear", [0.0, 100.0]),
             linear_band(),
             &options(ValueDisplay::Off, false),
-            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
+            category_bar_color(&nodes, DEFAULT_BAR_COLOR),
         );
         assert_eq!(marks, ValueMarks::default());
     }
@@ -1672,7 +1672,7 @@ mod tests {
             &meta,
             linear_band(),
             &options(ValueDisplay::Bar, false),
-            category_bar_colour(&tree(json!({})), DEFAULT_BAR_COLOUR),
+            category_bar_color(&tree(json!({})), DEFAULT_BAR_COLOR),
         );
         assert_eq!(marks.grid.len(), 3);
         assert_eq!(marks.ticks.len(), 3);
@@ -1696,7 +1696,7 @@ mod tests {
             linear_band(),
             &options(ValueDisplay::Bar, false),
             style,
-            |_| DEFAULT_BAR_COLOUR.to_string(),
+            |_| DEFAULT_BAR_COLOR.to_string(),
         )
     }
 
@@ -1719,7 +1719,7 @@ mod tests {
         });
         assert_eq!(marks.grid.len(), 3);
         assert!(marks.grid_dash);
-        assert_eq!(marks.grid[0]["colour"], GRID_COLOUR);
+        assert_eq!(marks.grid[0]["color"], GRID_COLOR);
     }
 
     #[test]
@@ -1731,9 +1731,9 @@ mod tests {
         assert!(marks
             .grid
             .iter()
-            .all(|row| row["colour"] == INVERT_GRID_COLOUR));
+            .all(|row| row["color"] == INVERT_GRID_COLOR));
         assert_eq!(marks.shade.len(), 1);
-        assert_eq!(marks.shade[0]["colour"], INVERT_SHADE_COLOUR);
+        assert_eq!(marks.shade[0]["color"], INVERT_SHADE_COLOR);
         assert!(!marks.grid_dash);
     }
 
@@ -1767,7 +1767,7 @@ mod tests {
                 gridlines: GridlineStyle::Invert,
                 ticks: true,
             },
-            |_| DEFAULT_BAR_COLOUR.to_string(),
+            |_| DEFAULT_BAR_COLOR.to_string(),
         );
         let path = marks.shade[0]["path"].as_str().unwrap();
         assert_eq!(marks.shade.len(), 1);
@@ -2025,7 +2025,7 @@ mod tests {
             &meta,
             linear_band(),
             &options(ValueDisplay::Bar, true),
-            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
+            category_bar_color(&nodes, DEFAULT_BAR_COLOR),
         );
         let mut spec = json!({"data": [], "marks": [{"type": "symbol"}]});
         marks.insert_into(&mut spec, "");
@@ -2127,7 +2127,7 @@ mod tests {
             &axis("linear", [0.0, 100.0]),
             radial_band(),
             &options(ValueDisplay::Arc, true),
-            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
+            category_bar_color(&nodes, DEFAULT_BAR_COLOR),
         );
         assert_eq!(marks.arcs.len(), 1);
         assert!(marks.bars.is_empty());
@@ -2143,7 +2143,7 @@ mod tests {
             &axis("linear", [0.0, 100.0]),
             linear_band(),
             &options(ValueDisplay::Arc, true),
-            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
+            category_bar_color(&nodes, DEFAULT_BAR_COLOR),
         );
         assert!(marks.arcs.is_empty());
         assert_eq!(marks.bars.len(), 1);
@@ -2219,7 +2219,7 @@ mod tests {
             &meta,
             linear_band(),
             &options(ValueDisplay::Dot, true),
-            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
+            category_bar_color(&nodes, DEFAULT_BAR_COLOR),
         );
         assert!(marks.grid.is_empty());
         assert!(marks.ticks.is_empty());
@@ -2240,8 +2240,8 @@ mod tests {
             |_| "#336699".to_string(),
         );
         assert_eq!(marks.bars.len(), 2);
-        assert_eq!(marks.bars[0]["colour"], "#33669959");
-        assert_eq!(marks.bars[1]["colour"], "#336699");
+        assert_eq!(marks.bars[0]["color"], "#33669959");
+        assert_eq!(marks.bars[1]["color"], "#336699");
         assert!(marks.dots.is_empty());
     }
 
@@ -2260,8 +2260,8 @@ mod tests {
             |_| "#336699".to_string(),
         );
         assert_eq!(marks.dots.len(), 2);
-        assert_eq!(marks.dots[0]["colour"], "#33669959");
-        assert_eq!(marks.dots[1]["colour"], "#336699");
+        assert_eq!(marks.dots[0]["color"], "#33669959");
+        assert_eq!(marks.dots[1]["color"], "#336699");
         assert!(marks.bars.is_empty());
     }
 
@@ -2280,7 +2280,7 @@ mod tests {
             |_| "#336699".to_string(),
         );
         assert_eq!(marks.bars.len(), 1);
-        assert_eq!(marks.bars[0]["colour"], "#336699");
+        assert_eq!(marks.bars[0]["color"], "#336699");
     }
 
     #[test]
@@ -2297,7 +2297,7 @@ mod tests {
             |_| "#336699".to_string(),
         );
         assert_eq!(marks.bars.len(), 1);
-        assert_eq!(marks.bars[0]["colour"], "#336699");
+        assert_eq!(marks.bars[0]["color"], "#336699");
         assert!(marks.dots.is_empty());
     }
 
@@ -2320,7 +2320,7 @@ mod tests {
             &meta,
             linear_band(),
             &options(ValueDisplay::Ramp, true),
-            category_bar_colour(&nodes, DEFAULT_BAR_COLOUR),
+            category_bar_color(&nodes, DEFAULT_BAR_COLOR),
         );
         assert!(marks.grid.is_empty());
         assert!(marks.ticks.is_empty());
@@ -2500,7 +2500,7 @@ mod tests {
         add_ramp_legend(
             &mut spec,
             &axis("log10", [1.0, 100.0]),
-            RampColours::default(),
+            RampColors::default(),
             RAMP_SCALE,
         );
         assert_eq!(spec["scales"][0]["name"], RAMP_SCALE);
@@ -2514,7 +2514,7 @@ mod tests {
         add_ramp_legend(
             &mut spec,
             &axis("proportion", [0.0, 1.0]),
-            RampColours::default(),
+            RampColors::default(),
             RAMP_SCALE,
         );
         assert!(spec["scales"].as_array().unwrap().is_empty());

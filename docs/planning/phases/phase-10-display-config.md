@@ -14,7 +14,7 @@ how the result should be presented.
 This separates two orthogonal concerns:
 
 - `report` — **what** data to aggregate and in what shape (histogram, scatter, etc.)
-- `display` — **how** to present that data (title, dimensions, colours, labels)
+- `display` — **how** to present that data (title, dimensions, colors, labels)
 
 `display` is optional everywhere. The server parses it, attaches a `DisplaySpec` to
 the response, and returns it unchanged. Rendering is always client-side.
@@ -460,12 +460,12 @@ Sourced from: `zScale`, `stacked`, `reversed`, `highlightArea`, `yOpts` (index 4
 /// Set via `display.scatter` in the API request.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ScatterOptions {
-    /// Z-axis (heatmap density cell colour) scale.
+    /// Z-axis (heatmap density cell color) scale.
     /// One of `"linear"`, `"log10"`, `"proportion"`, `"sqrt"`.
     /// Default: `"linear"`.
     pub z_scale: Option<String>,
 
-    /// Stack mode — colour cells by category proportion rather than raw count.
+    /// Stack mode — color cells by category proportion rather than raw count.
     /// Default: `false`.
     pub stacked: Option<bool>,
 
@@ -558,7 +558,7 @@ pub struct TreeOptions {
     /// `"circ"` (circular), `"radial"`.
     pub tree_style: Option<String>,
 
-    /// Hide source colour bars on tree nodes.
+    /// Hide source color bars on tree nodes.
     /// Default: `false`.
     pub hide_source_colors: Option<bool>,
 

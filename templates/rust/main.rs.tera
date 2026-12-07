@@ -94,7 +94,7 @@ enum Commands {
         #[arg(long = "max-features", default_value_t = 10_000)]
         max_features: usize,
 
-        /// Category field for colour coding (e.g. `busco_status`, `merian_unit`).
+        /// Category field for color coding (e.g. `busco_status`, `merian_unit`).
         #[arg(long)]
         cat: Option<String>,
 
@@ -160,7 +160,7 @@ enum Commands {
         #[arg(long, value_parser = ["oxford", "ribbon", "painting"], default_value = "oxford")]
         report: String,
 
-        /// Category field for colour coding (reads from feature `status` column if omitted).
+        /// Category field for color coding (reads from feature `status` column if omitted).
         #[arg(long)]
         cat: Option<String>,
 
@@ -540,7 +540,7 @@ enum {{ index.name | capitalize }}Commands {
         #[arg(long)]
         y: Option<String>,
 
-        /// Category field for colour splits.
+        /// Category field for color splits.
         #[arg(long)]
         cat: Option<String>,
 

@@ -65,6 +65,8 @@ pub struct PhylopicCache {
     pub build_at_fetch: HashMap<String, u32>,
     /// Taxon IDs confirmed to have no image, mapped to the build they were checked under.
     pub misses: HashMap<String, u32>,
+    /// PNG rasters keyed by `(taxon_id, size bucket, colour variant)`, with the build each was rendered under.
+    pub rasters: HashMap<(String, u32, String), (u32, Vec<u8>)>,
 }
 
 impl PhylopicCache {
@@ -97,6 +99,20 @@ impl PhylopicCache {
         let build = self.current_build;
         self.build_at_fetch.insert(taxon_id.clone(), build);
         self.entries.insert(taxon_id, record);
+    }
+
+    /// Return a cached PNG for `taxon_id` at `bucket` px and colour `variant` if it was rendered under the current build.
+    pub fn get_raster(&self, taxon_id: &str, bucket: u32, variant: &str) -> Option<&[u8]> {
+        let key = (taxon_id.to_string(), bucket, variant.to_string());
+        let (build, png) = self.rasters.get(&key)?;
+        (*build == self.current_build).then_some(png.as_slice())
+    }
+
+    /// Store a PNG raster for `taxon_id` at `bucket` px and colour `variant`, tagged with the current build.
+    pub fn insert_raster(&mut self, taxon_id: String, bucket: u32, variant: String, png: Vec<u8>) {
+        let build = self.current_build;
+        self.rasters
+            .insert((taxon_id, bucket, variant), (build, png));
     }
 }
 
@@ -1047,6 +1063,30 @@ mod tests {
         assert!(
             (ratio_from_raster_url("https://example.com/image.jpg") - 1.0).abs() < f32::EPSILON
         );
+    }
+
+    #[test]
+    fn raster_cache_is_per_size_variant_and_invalidated_by_build() {
+        let mut cache = PhylopicCache {
+            current_build: 538,
+            ..PhylopicCache::default()
+        };
+        cache.insert_raster(
+            "9606".to_string(),
+            256,
+            "#000000".to_string(),
+            vec![1, 2, 3],
+        );
+
+        assert_eq!(
+            cache.get_raster("9606", 256, "#000000"),
+            Some([1, 2, 3].as_slice())
+        );
+        assert!(cache.get_raster("9606", 128, "#000000").is_none());
+        assert!(cache.get_raster("9606", 256, "#ffffff").is_none());
+
+        cache.current_build = 539;
+        assert!(cache.get_raster("9606", 256, "#000000").is_none());
     }
 
     #[test]

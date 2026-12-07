@@ -230,11 +230,11 @@ pub fn resolve_leaf_weights(
     leaf_weights(tips, scale, max_multiple)
 }
 
-/// Vega row for a wedge with its apex at `(x, y)`, filled with `colour`.
-pub fn wedge_row(x: f64, y: f64, half_height: f64, length: f64, colour: &str) -> Value {
+/// Vega row for a wedge with its apex at `(x, y)`, filled with `color`.
+pub fn wedge_row(x: f64, y: f64, half_height: f64, length: f64, color: &str) -> Value {
     json!({
         "d": wedge_path(x, y, half_height, length),
-        "colour": colour
+        "color": color
     })
 }
 
@@ -249,7 +249,7 @@ pub fn insert_wedges(spec: &mut Value, rows: Vec<Value>) {
             "from": {"data": "wedges"},
             "encode": {"enter": {
                 "path": {"field": "d"},
-                "fill": {"field": "colour"},
+                "fill": {"field": "color"},
                 "stroke": {"value": "none"}
             }}
         }));

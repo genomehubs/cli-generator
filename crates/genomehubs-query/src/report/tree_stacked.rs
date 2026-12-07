@@ -34,15 +34,15 @@ const STACKED_SCALE: &str = "stackedTrackScale";
 /// Vega scale name prefix of the size legend; the track's index is appended.
 const STACKED_SIZE_SCALE: &str = "stackedTrackSizeScale";
 
-/// One field of a stacked track, with its legend label and fill colour.
+/// One field of a stacked track, with its legend label and fill color.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StackedSegment {
     /// Field whose numeric `display_value` sets the segment length.
     pub(super) field: String,
     /// Legend text for the segment.
     pub(super) label: String,
-    /// Fill colour of the segment.
-    pub(super) colour: String,
+    /// Fill color of the segment.
+    pub(super) color: String,
 }
 
 /// What a tip's segments are divided by to fill the band.
@@ -90,9 +90,9 @@ pub struct StackedTrack {
 /// Read one stacked track entry: a `fields` list, optional `width_px`, `total`, and `max_total`.
 ///
 /// `fields` is required and must be a non-empty list. Each entry is either a field name
-/// (shorthand, coloured from `palette` by position) or an object with a `field`, and
-/// optionally a `label` (default: the field name) and a `colour`. `name` and `color` are
-/// accepted as aliases of `field` and `colour`. `palette` must not be empty.
+/// (shorthand, colored from `palette` by position) or an object with a `field`, and
+/// optionally a `label` (default: the field name) and a `color`. `name` and `color` are
+/// accepted as aliases of `field` and `color`. `palette` must not be empty.
 /// `total` (a positive fixed denominator) and `max_total` (`true` for the largest tip sum)
 /// cannot be combined; by default each tip's own sum is the denominator.
 pub(super) fn parse_stacked_track(
@@ -114,7 +114,7 @@ pub(super) fn parse_stacked_track(
     })
 }
 
-/// Read the `fields` list into segments, each with its position's default colour.
+/// Read the `fields` list into segments, each with its position's default color.
 fn parse_segments(config: &Value, palette: &[String]) -> Result<Vec<StackedSegment>, String> {
     let fields = config
         .get("fields")
@@ -128,18 +128,18 @@ fn parse_segments(config: &Value, palette: &[String]) -> Result<Vec<StackedSegme
         .collect()
 }
 
-/// Read one entry of `fields`: a field name, or an object with `field`, `label`, and `colour`.
-fn parse_segment(entry: &Value, default_colour: &str) -> Result<StackedSegment, String> {
-    let (field, label, colour) = match entry {
-        Value::String(field) => (field.as_str(), field.as_str(), default_colour),
+/// Read one entry of `fields`: a field name, or an object with `field`, `label`, and `color`.
+fn parse_segment(entry: &Value, default_color: &str) -> Result<StackedSegment, String> {
+    let (field, label, color) = match entry {
+        Value::String(field) => (field.as_str(), field.as_str(), default_color),
         _ => {
             let field = entry_field(entry).unwrap_or("");
             let label = entry.get("label").and_then(Value::as_str).unwrap_or(field);
-            let colour = ["colour", "color"]
+            let color = ["color", "colour"]
                 .iter()
                 .find_map(|key| entry.get(key).and_then(Value::as_str))
-                .unwrap_or(default_colour);
-            (field, label, colour)
+                .unwrap_or(default_color);
+            (field, label, color)
         }
     };
     if field.is_empty() {
@@ -148,7 +148,7 @@ fn parse_segment(entry: &Value, default_colour: &str) -> Result<StackedSegment, 
     Ok(StackedSegment {
         field: field.to_string(),
         label: label.to_string(),
-        colour: colour.to_string(),
+        color: color.to_string(),
     })
 }
 
@@ -478,7 +478,7 @@ fn bar_rows(
             (to > from).then(|| {
                 json!({
                     "path": band.region_path(tip, from * band.band_px, to * band.band_px),
-                    "colour": segment.colour,
+                    "color": segment.color,
                     "width": band.thickness_px,
                 })
             })
@@ -519,7 +519,7 @@ fn wedge_rows(
             let to = cumulative / tip_total;
             json!({
                 "path": wedge_path(centre, inner, outer, share_angle(from), share_angle(to)),
-                "colour": segment.colour,
+                "color": segment.color,
             })
         })
         .collect()
@@ -548,7 +548,7 @@ fn ring_rows(
         .map(|(segment, value)| {
             cumulative += value;
             let ring_radius = radius_px(radius.fraction(cumulative), max_radius);
-            dot_row(centre, ring_radius, &segment.colour)
+            dot_row(centre, ring_radius, &segment.color)
         })
         .collect();
     rings.reverse();
@@ -588,7 +588,7 @@ fn segment_value(tree_nodes: &Map<String, Value>, taxon_id: &str, field: &str) -
         .unwrap_or(0.0)
 }
 
-/// Add an ordinal colour scale and a bottom legend with one entry per segment.
+/// Add an ordinal color scale and a bottom legend with one entry per segment.
 fn add_stacked_legend(spec: &mut Value, track: &StackedTrack, index: usize) {
     let scale_name = format!("{STACKED_SCALE}{index}");
     let labels: Vec<&str> = track
@@ -596,10 +596,10 @@ fn add_stacked_legend(spec: &mut Value, track: &StackedTrack, index: usize) {
         .iter()
         .map(|segment| segment.label.as_str())
         .collect();
-    let colours: Vec<&str> = track
+    let colors: Vec<&str> = track
         .segments
         .iter()
-        .map(|segment| segment.colour.as_str())
+        .map(|segment| segment.color.as_str())
         .collect();
     append_to(
         spec,
@@ -608,7 +608,7 @@ fn add_stacked_legend(spec: &mut Value, track: &StackedTrack, index: usize) {
             "name": &scale_name,
             "type": "ordinal",
             "domain": labels,
-            "range": colours,
+            "range": colors,
         }),
     );
     append_to(
@@ -674,7 +674,7 @@ mod tests {
     const PALETTE: [&str; 2] = ["#aaaaaa", "#bbbbbb"];
 
     fn palette() -> Vec<String> {
-        PALETTE.iter().map(|colour| colour.to_string()).collect()
+        PALETTE.iter().map(|color| color.to_string()).collect()
     }
 
     fn parse(config: Value) -> Result<StackedTrack, String> {
@@ -687,12 +687,12 @@ mod tests {
                 StackedSegment {
                     field: "x".to_string(),
                     label: "X".to_string(),
-                    colour: "#111111".to_string(),
+                    color: "#111111".to_string(),
                 },
                 StackedSegment {
                     field: "y".to_string(),
                     label: "Y".to_string(),
-                    colour: "#222222".to_string(),
+                    color: "#222222".to_string(),
                 },
             ],
             width_px: 12.0,
@@ -744,18 +744,18 @@ mod tests {
 
     #[test]
     fn parse_accepts_field_names_as_shorthand() {
-        let track = parse(json!({"fields": ["x", {"field": "y", "colour": "#000000"}]})).unwrap();
+        let track = parse(json!({"fields": ["x", {"field": "y", "color": "#000000"}]})).unwrap();
         let labels: Vec<&str> = track.segments.iter().map(|s| s.label.as_str()).collect();
-        let colours: Vec<&str> = track.segments.iter().map(|s| s.colour.as_str()).collect();
+        let colors: Vec<&str> = track.segments.iter().map(|s| s.color.as_str()).collect();
         assert_eq!(labels, ["x", "y"]);
-        assert_eq!(colours, ["#aaaaaa", "#000000"]);
+        assert_eq!(colors, ["#aaaaaa", "#000000"]);
     }
 
     #[test]
-    fn parse_accepts_name_and_color_aliases_for_field_and_colour() {
+    fn parse_accepts_name_and_color_aliases_for_field_and_color() {
         let track = parse(json!({"fields": [{"name": "x", "color": "#000000"}]})).unwrap();
         assert_eq!(track.segments[0].field, "x");
-        assert_eq!(track.segments[0].colour, "#000000");
+        assert_eq!(track.segments[0].color, "#000000");
     }
 
     #[test]
@@ -767,20 +767,20 @@ mod tests {
     }
 
     #[test]
-    fn parse_defaults_labels_to_field_and_colours_by_position_cycling() {
+    fn parse_defaults_labels_to_field_and_colors_by_position_cycling() {
         let track = parse(json!({
             "fields": [
                 {"field": "x"},
-                {"field": "y", "label": "Why", "colour": "#000000"},
+                {"field": "y", "label": "Why", "color": "#000000"},
                 {"field": "z"}
             ]
         }))
         .unwrap();
 
         let labels: Vec<&str> = track.segments.iter().map(|s| s.label.as_str()).collect();
-        let colours: Vec<&str> = track.segments.iter().map(|s| s.colour.as_str()).collect();
+        let colors: Vec<&str> = track.segments.iter().map(|s| s.color.as_str()).collect();
         assert_eq!(labels, ["x", "Why", "z"]);
-        assert_eq!(colours, ["#aaaaaa", "#000000", "#aaaaaa"]);
+        assert_eq!(colors, ["#aaaaaa", "#000000", "#aaaaaa"]);
         assert_eq!(track.width_px, DEFAULT_TRACK_WIDTH_PX);
         assert_eq!(track.total, StackedTotal::PerTip);
     }
@@ -824,9 +824,9 @@ mod tests {
         let rows = rows(&spec);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["path"], "M100.00,10.00L103.00,10.00");
-        assert_eq!(rows[0]["colour"], "#111111");
+        assert_eq!(rows[0]["color"], "#111111");
         assert_eq!(rows[1]["path"], "M103.00,10.00L112.00,10.00");
-        assert_eq!(rows[1]["colour"], "#222222");
+        assert_eq!(rows[1]["color"], "#222222");
         assert_eq!(rows[0]["width"], 6.0);
     }
 
@@ -894,7 +894,7 @@ mod tests {
         let rows = rows(&spec);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["path"], "M100.00,30.00L112.00,30.00");
-        assert_eq!(rows[0]["colour"], "#222222");
+        assert_eq!(rows[0]["color"], "#222222");
     }
 
     #[test]
@@ -1116,7 +1116,7 @@ mod tests {
             .as_str()
             .unwrap()
             .ends_with("L106.00,10.00Z"));
-        assert_eq!(rows[1]["colour"], "#222222");
+        assert_eq!(rows[1]["color"], "#222222");
         assert_eq!(spec["marks"][0]["type"], "path");
     }
 
@@ -1163,7 +1163,7 @@ mod tests {
         assert_eq!(spec["marks"][0]["type"], "symbol");
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["size"], 36.0);
-        assert_eq!(rows[0]["colour"], "#222222");
+        assert_eq!(rows[0]["color"], "#222222");
         assert_eq!(rows[1]["size"], 16.0);
     }
 

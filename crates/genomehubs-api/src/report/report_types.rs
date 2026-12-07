@@ -1226,7 +1226,7 @@ pub async fn run_tree_report(
     report_data["collapsedGroups"] = Value::Array(collapsed_groups);
 
     // Include catBounds in the response when a cat axis was resolved.
-    // `labels` are colour keys (taxon IDs for ranks); `names` maps each key to its display name.
+    // `labels` are color keys (taxon IDs for ranks); `names` maps each key to its display name.
     if let (Some(cat_spec), Some((_, rank_cats))) = (&cat_spec_opt, &rank_cat) {
         let keys = rank_cats.ordered_keys();
         report_data["catBounds"] = json!({
@@ -2036,7 +2036,7 @@ fn rank_track_fields(state: &Arc<AppState>, tracks: Option<&Value>) -> Vec<Strin
         .collect()
 }
 
-/// Label each node under `lca_id` with the colour key of its `rank` ancestor, as `catLabels[rank]`.
+/// Label each node under `lca_id` with the color key of its `rank` ancestor, as `catLabels[rank]`.
 ///
 /// A node at `rank` takes its key from `cats` (the taxon ID, or the first member of its alias
 /// group). Its descendants inherit that key. Nodes above `rank` get no label, and so do nodes
@@ -2270,7 +2270,7 @@ fn extract_tree_field(
                 field_data.insert(key.to_string(), v);
             }
         }
-        // display_value: the summary sub-field the UI should use for colouring/sizing
+        // display_value: the summary sub-field the UI should use for coloring/sizing
         let display_value = match summary {
             AxisSummary::Value => raw_value.clone(),
             AxisSummary::Min => attr_stat(attr, "min", spec.value_type),
@@ -3382,8 +3382,8 @@ fn propagate_cat_to_rank(
 
 /// Category keys and display names for the named tree nodes at one rank.
 ///
-/// Keys are taxon IDs, so two nodes that share a name still get separate colours. An alias
-/// group takes the key of its first member found in the tree, so its members share one colour.
+/// Keys are taxon IDs, so two nodes that share a name still get separate colors. An alias
+/// group takes the key of its first member found in the tree, so its members share one color.
 #[derive(Debug, Default)]
 struct RankCats {
     /// Taxon ID of each named node at the rank, mapped to its `(key, label)`.
@@ -3397,7 +3397,7 @@ struct RankCats {
 }
 
 impl RankCats {
-    /// The colour key of the node `taxon_id`, when it is a named node at the rank.
+    /// The color key of the node `taxon_id`, when it is a named node at the rank.
     fn key_of(&self, taxon_id: &str) -> Option<&str> {
         self.by_taxon.get(taxon_id).map(|(key, _)| key.as_str())
     }
@@ -3515,7 +3515,7 @@ fn bin_rank_categories(
     }
 }
 
-/// Total tips per colour key: the `count` of each named node at the rank, summed per key.
+/// Total tips per color key: the `count` of each named node at the rank, summed per key.
 fn key_tip_totals(
     cats: &RankCats,
     tree_nodes: &std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
@@ -3589,7 +3589,7 @@ fn alias_group_keys(
     (member_keys, listed)
 }
 
-/// Assigns each named node at `cat_rank` its colour key from `cats`, then propagates it down.
+/// Assigns each named node at `cat_rank` its color key from `cats`, then propagates it down.
 ///
 /// Nodes above `cat_rank` and nodes without a scientific name stay uncategorised.
 fn apply_rank_categories(

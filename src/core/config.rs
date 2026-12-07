@@ -506,7 +506,7 @@ pub struct ReportSpec {
     /// Secondary y-axis field (scatter, tree).
     #[serde(default)]
     pub y: Option<String>,
-    /// Category/colour field.
+    /// Category/color field.
     #[serde(default)]
     pub cat: Option<String>,
 }

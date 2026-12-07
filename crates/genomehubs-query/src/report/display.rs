@@ -5,7 +5,7 @@
 //!
 //! Per-report-type options live in the typed sub-structs (`histogram`, `scatter`,
 //! `tree`, etc.) embedded in [`DisplaySpec`]. Universal options (title, size,
-//! legend, colour) are top-level fields.
+//! legend, color) are top-level fields.
 
 use serde::{Deserialize, Serialize};
 
@@ -114,10 +114,10 @@ pub struct HistogramOptions {
 /// Set via `display.scatter` in the API request.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ScatterOptions {
-    /// Z-axis (heatmap density cell colour) scale.
+    /// Z-axis (heatmap density cell color) scale.
     /// One of `"linear"` (default), `"log10"`, `"proportion"`, `"sqrt"`.
     pub z_scale: Option<String>,
-    /// Stack mode — colour heatmap cells by category proportion.
+    /// Stack mode — color heatmap cells by category proportion.
     pub stacked: Option<bool>,
     /// Reverse the Y axis (high values at bottom).
     pub reversed: Option<bool>,
@@ -213,11 +213,11 @@ pub struct TreeOptions {
     pub internal_font_size: Option<f64>,
     /// Draw internal node names whole, even when they overhang their branch. Default: `false`, which truncates them to fit.
     pub internal_full_names: Option<bool>,
-    /// Colour theme: a preset name (`"light"` or `"dark"`) or an object with a `preset` and per-role hex overrides. Default: `"light"`.
+    /// Color theme: a preset name (`"light"` or `"dark"`) or an object with a `preset` and per-role hex overrides. Default: `"light"`.
     pub theme: Option<serde_json::Value>,
-    /// How the category axis is drawn: `"fill"` (ring arcs only, default for `"ring"`), `"dot"` (dot on each node, default elsewhere), `"branch"` (branch coloured by its node's category), or `"box"` (box around each clade sharing a category). `"fill"` is only valid for `"ring"`; the other modes are only valid for the other styles.
+    /// How the category axis is drawn: `"fill"` (ring arcs only, default for `"ring"`), `"dot"` (dot on each node, default elsewhere), `"branch"` (branch colored by its node's category), or `"box"` (box around each clade sharing a category). `"fill"` is only valid for `"ring"`; the other modes are only valid for the other styles.
     pub category_display: Option<String>,
-    /// Value band beside the tips: `"bar"` (default, a bar per tip with error whiskers), `"arc"` (a wedge per tip with error whiskers; circular layouts only), `"ramp"` (a colour tile per tip on a light-to-dark scale with a legend), or `"none"` (no value band). Applies to `"rect"`, `"circ"`, `"radial"`, and `"ring"`; `"arc"` falls back to `"bar"` on `"rect"`.
+    /// Value band beside the tips: `"bar"` (default, a bar per tip with error whiskers), `"arc"` (a wedge per tip with error whiskers; circular layouts only), `"ramp"` (a color tile per tip on a light-to-dark scale with a legend), or `"none"` (no value band). Applies to `"rect"`, `"circ"`, `"radial"`, and `"ring"`; `"arc"` falls back to `"bar"` on `"rect"`.
     pub value_display: Option<String>,
     /// Order of the tip-side bands, listed from the tips outward: `["label", "value"]` (default, labels at the tips) or `["value", "label"]` (values at the tips, labels in a column beyond them). Applies to `"rect"`, `"circ"`, and `"radial"`.
     pub band_order: Option<Vec<String>>,
@@ -225,7 +225,7 @@ pub struct TreeOptions {
     pub tracks: Option<serde_json::Value>,
     /// Maximum width of tip labels in pixels; longer labels are truncated with an ellipsis. `0` hides tip labels. Default: fitted to the layout, up to half the canvas for `"rect"` and a quarter of the radius for circular layouts.
     pub tip_label_width: Option<f64>,
-    /// Hide source colour bars on tree nodes.
+    /// Hide source color bars on tree nodes.
     pub hide_source_colors: Option<bool>,
     /// Hide error bars on value bars; same as `error_bar_width: 0`.
     pub hide_error_bars: Option<bool>,
@@ -233,7 +233,7 @@ pub struct TreeOptions {
     pub error_bar_width: Option<f64>,
     /// Gap in pixels between adjacent bars or arcs; `0` fills the row, `1` leaves a one-pixel gap. Default: fill 60% of the row.
     pub bar_gap_px: Option<f64>,
-    /// Two-colour ramp for value ramp tiles and heatmaps: an object with `colours`, an array of two hex colours (low, high).
+    /// Two-color ramp for value ramp tiles and heatmaps: an object with `colors`, an array of two hex colors (low, high).
     pub ramp: Option<serde_json::Value>,
     /// Hide ancestral value bars (show only direct/descendant values).
     pub hide_ancestral_bars: Option<bool>,
@@ -292,7 +292,7 @@ pub struct DisplaySpec {
     /// Legend position (default: `right`).
     #[serde(default)]
     pub legend: LegendPosition,
-    /// Compact (small coloured squares) legend mode.
+    /// Compact (small colored squares) legend mode.
     ///
     /// `None` = auto-select: compact when plot width < `compact_width`.
     pub compact_legend: Option<bool>,
@@ -315,9 +315,9 @@ pub struct DisplaySpec {
     pub marker_size: Option<f32>,
     /// d3 number format string (e.g. `".2s"`). Defaults to automatic.
     pub number_format: Option<String>,
-    /// Named colour scheme (e.g. `"tableau10"`) or array of hex colours.
+    /// Named color scheme (e.g. `"tableau10"`) or array of hex colors.
     pub color_scheme: Option<serde_json::Value>,
-    /// Named colour palette (e.g. `"plasma"`, `"viridis"`).
+    /// Named color palette (e.g. `"plasma"`, `"viridis"`).
     /// Overrides `color_scheme` for continuous scales.
     pub color_palette: Option<String>,
     /// Line width in pixels.

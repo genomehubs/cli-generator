@@ -1598,7 +1598,7 @@ class QueryBuilder:
             window_size: Regional binning in base-pairs.  ``None`` returns individual positions.
             reorient: Auto-orient comparison sequences (default ``True``).
             max_features: Hard cap on features fetched (default 10 000).
-            cat: Optional category field for colour (e.g. ``"busco_status"``).
+            cat: Optional category field for color (e.g. ``"busco_status"``).
             cat_opts: Category axis options in the standard axis DSL.  List category
                 values explicitly, e.g. ``"complete,fragmented,missing;;5"``.
             filter: List of attribute filter dicts.  Each dict must have ``field``,
@@ -1680,7 +1680,7 @@ class QueryBuilder:
             window_size: Regional binning in base-pairs.
             reorient: Auto-orient comparison sequences (default ``True``).
             max_features: Hard cap on features fetched (default 10 000).
-            cat: Optional category field for colour.
+            cat: Optional category field for color.
             cat_opts: Category axis options in the standard axis DSL.
             filter: Attribute filter list (see :meth:`positional`).
             regions: Region config dict (see :meth:`positional`).
@@ -1736,7 +1736,7 @@ class QueryBuilder:
             window_size: Regional binning in base-pairs.
             reorient: Auto-orient comparison sequences (default ``True``).
             max_features: Hard cap on features fetched (default 10 000).
-            cat: Optional category field for colour.
+            cat: Optional category field for color.
             cat_opts: Category axis options in the standard axis DSL.
             filter: Attribute filter list (see :meth:`positional`).
             regions: Region config dict (see :meth:`positional`).
@@ -1790,7 +1790,7 @@ class QueryBuilder:
             feature_type: Optional ``primary_type`` filter.
             window_size: Regional binning in base-pairs.
             max_features: Hard cap on features fetched (default 10 000).
-            cat: Optional category field for colour (e.g. ``"busco_status"``).
+            cat: Optional category field for color (e.g. ``"busco_status"``).
             cat_opts: Category axis options in the standard axis DSL.
             filter: Attribute filter list (see :meth:`positional`).
             regions: Region config dict (see :meth:`positional`).
@@ -1859,7 +1859,7 @@ class QueryBuilder:
             remote_assemblies:         Optional list of API assembly IDs to fetch
                                        remotely and use as the reference.
             reorient:                  Auto-orient comparison sequences (default ``True``).
-            cat:                       Category field for colour coding.
+            cat:                       Category field for color coding.
             window_size:               Regional binning in bp (``None`` for individual
                                        positions).
             max_connections_per_group: Cap on M:N connections (``0`` → default 25).

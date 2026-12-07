@@ -2,7 +2,7 @@
 //!
 //! [`PlotSpec`] wraps processed report data alongside all display metadata
 //! needed to render a plot without re-querying the API. It is produced by
-//! `crates/genomehubs-api/src/report/spec_builder.rs` and returned in the
+//! `crates/genomehubs-query/src/report/plot_builder.rs` and returned in the
 //! API response `plot_spec` field when requested.
 //!
 //! Rust defines the data shape and resolved axis metadata; each platform
@@ -121,7 +121,7 @@ pub struct SeriesMeta {
     pub key: String,
     /// Human-readable series label for legends.
     pub label: String,
-    /// Hex colour string assigned by the theme (e.g. `"#4c78a8"`).
+    /// Hex color string assigned by the theme (e.g. `"#4c78a8"`).
     pub color: Option<String>,
 }
 
@@ -131,7 +131,7 @@ pub struct SeriesMeta {
 ///
 /// Contains processed data and all metadata needed to render the plot on any
 /// platform. Produced by
-/// `crates/genomehubs-api/src/report/spec_builder::build_plot_spec` and
+/// `plot_builder::build_plot_spec` and
 /// returned in the API response `plot_spec` field when the request includes
 /// a `display` field (Phase 10) or sets `include_plot_spec: true` in `params`.
 ///

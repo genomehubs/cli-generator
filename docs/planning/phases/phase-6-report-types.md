@@ -464,7 +464,7 @@ When `status_filter` is absent:
 
 **Cat axis for tree (v2 parity + v3 extension):**
 
-Tree `cat` uses the **same `resolve_axis_spec` + `compute_bounds` pipeline as histogram** `cat`. The bounds result (`cat_bounds`) is returned in the response as `catBounds` so the UI can render a colour legend.
+Tree `cat` uses the **same `resolve_axis_spec` + `compute_bounds` pipeline as histogram** `cat`. The bounds result (`cat_bounds`) is returned in the response as `catBounds` so the UI can render a color legend.
 
 ```yaml
 report: tree
@@ -477,7 +477,7 @@ cat_rank: order
 
 Each node's `cat` value is set from its own attribute data for the cat field (same extraction path as `extract_tree_field`). The cat label is the string label from `cat_bounds.cat_labels` — the same bucket label the histogram would use.
 
-`cat_rank` is an optional propagation control: after all nodes have been labelled from their own data, any node that still has no `cat` value inherits the label from its nearest _ancestor_ whose `taxon_rank` matches `cat_rank`. This ensures internal nodes at the specified rank and above are always labelled, making the colour visible throughout the tree.
+`cat_rank` is an optional propagation control: after all nodes have been labelled from their own data, any node that still has no `cat` value inherits the label from its nearest _ancestor_ whose `taxon_rank` matches `cat_rank`. This ensures internal nodes at the specified rank and above are always labelled, making the color visible throughout the tree.
 
 ```rust
 // After per-node cat extraction:
@@ -855,7 +855,7 @@ def tree(
     and one key per entry in `fields` containing that field's value.
     If cat is set, each element also has a `cat` key with the label for that
     field (same bucket labels as histogram cat). The response also includes
-    a `catBounds` object for building a colour legend.
+    a `catBounds` object for building a color legend.
     cat_rank controls how far up the tree cat labels are propagated.
     """
     from . import parse_tree_json as _parse

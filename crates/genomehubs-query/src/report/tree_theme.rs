@@ -1,20 +1,20 @@
-//! Colour theme for tree reports.
+//! Color theme for tree reports.
 //!
-//! Every tree colour that a track does not set comes from one [`TreeTheme`]. A theme starts from a
+//! Every tree color that a track does not set comes from one [`TreeTheme`]. A theme starts from a
 //! preset (`"light"` or `"dark"`), and any role can be overridden. The `display.tree.theme` config
-//! sets the base, and a top-level `style` on the input overrides it. Explicit per-track colours
+//! sets the base, and a top-level `style` on the input overrides it. Explicit per-track colors
 //! still win over the theme.
 
 use serde_json::Value;
 
-use super::palette::is_hex_colour;
+use super::palette::is_hex_color;
 
 /// Key that names the preset inside a theme object.
 const PRESET_KEY: &str = "preset";
 /// Preset used when no theme is given.
 const DEFAULT_PRESET: &str = "light";
 
-/// Colour of each role that a tree report draws.
+/// Color of each role that a tree report draws.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TreeTheme {
     /// Canvas background, written to the spec's top-level `background`.
@@ -31,7 +31,7 @@ pub struct TreeTheme {
     pub invert_shade: String,
     /// Whisker lines of error bars.
     pub whisker: String,
-    /// Bars drawn without a colour of their own.
+    /// Bars drawn without a color of their own.
     pub default_bar: String,
     /// Binary track cells where the value is present.
     pub present: String,
@@ -39,11 +39,11 @@ pub struct TreeTheme {
     pub absent: String,
     /// Credit text for image attributions.
     pub credit: String,
-    /// Fill of ring sectors that have no category colour.
+    /// Fill of ring sectors that have no category color.
     pub ring_fill: String,
     /// Sector borders and labels on the ring.
     pub ring_light: String,
-    /// Branches and links of categories that are not coloured.
+    /// Branches and links of categories that are not colored.
     pub tree_lines: String,
     /// Leader lines from the tips to the value axis.
     pub leader: String,
@@ -51,6 +51,8 @@ pub struct TreeTheme {
     pub silhouette: String,
     /// Fill of wedges that stand for collapsed clades.
     pub wedge: String,
+    /// Whether rotated PhyloPic markup has its greyscale paints inverted, leaving other colors alone.
+    pub invert_greyscale_paint: bool,
 }
 
 impl Default for TreeTheme {
@@ -61,7 +63,7 @@ impl Default for TreeTheme {
 }
 
 impl TreeTheme {
-    /// The `light` preset: the colours that tree reports have always used.
+    /// The `light` preset: the colors that tree reports have always used.
     pub fn light() -> Self {
         Self {
             background: "#ffffff".into(),
@@ -81,6 +83,7 @@ impl TreeTheme {
             leader: "#999999".into(),
             silhouette: "#000000".into(),
             wedge: "#9b9ca1".into(),
+            invert_greyscale_paint: false,
         }
     }
 
@@ -104,6 +107,7 @@ impl TreeTheme {
             leader: "#888888".into(),
             silhouette: "#ffffff".into(),
             wedge: "#6b6d72".into(),
+            invert_greyscale_paint: true,
         }
     }
 
@@ -118,9 +122,9 @@ impl TreeTheme {
         }
     }
 
-    /// Mutable access to the colour of `role`, or `None` when the role name is unknown.
+    /// Mutable access to the color of `role`, or `None` when the role name is unknown.
     fn role_mut(&mut self, role: &str) -> Option<&mut String> {
-        let colour = match role {
+        let color = match role {
             "background" => &mut self.background,
             "text" => &mut self.text,
             "tick" => &mut self.tick,
@@ -140,16 +144,16 @@ impl TreeTheme {
             "wedge" => &mut self.wedge,
             _ => return None,
         };
-        Some(colour)
+        Some(color)
     }
 }
 
 /// Read the theme from `config` (`display.tree.theme`) and `style` (top-level `style`).
 ///
-/// Each value is a preset name, or an object with an optional `preset` and colour overrides keyed
+/// Each value is a preset name, or an object with an optional `preset` and color overrides keyed
 /// by role. The preset comes from `style` first, then `config`, and otherwise `light`. Overrides
 /// apply in order, so `style` wins over `config`. Unknown presets, unknown roles, and values that
-/// are not hex colours are errors.
+/// are not hex colors are errors.
 pub fn resolve(config: Option<&Value>, style: Option<&Value>) -> Result<TreeTheme, String> {
     let layers: Vec<&Value> = [config, style]
         .into_iter()
@@ -184,7 +188,7 @@ fn layer_preset(layer: &Value) -> Result<Option<String>, String> {
     }
 }
 
-/// Apply the colour overrides in `layer` to `theme`. String layers carry no overrides.
+/// Apply the color overrides in `layer` to `theme`. String layers carry no overrides.
 fn apply_overrides(theme: &mut TreeTheme, layer: &Value) -> Result<(), String> {
     let Value::Object(fields) = layer else {
         return Ok(());
@@ -193,16 +197,16 @@ fn apply_overrides(theme: &mut TreeTheme, layer: &Value) -> Result<(), String> {
         .iter()
         .filter(|(role, _)| role.as_str() != PRESET_KEY)
     {
-        let colour = value
+        let color = value
             .as_str()
-            .filter(|text| is_hex_colour(text))
+            .filter(|text| is_hex_color(text))
             .ok_or_else(|| {
-                format!("theme role \"{role}\" must be a hex colour such as \"#1e1e1e\"")
+                format!("theme role \"{role}\" must be a hex color such as \"#1e1e1e\"")
             })?;
         let slot = theme
             .role_mut(role)
             .ok_or_else(|| format!("unknown theme role \"{role}\""))?;
-        *slot = colour.to_string();
+        *slot = color.to_string();
     }
     Ok(())
 }
@@ -212,8 +216,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Every colour in the theme, in field order.
-    fn all_colours(theme: &TreeTheme) -> Vec<&str> {
+    /// Every color in the theme, in field order.
+    fn all_colors(theme: &TreeTheme) -> Vec<&str> {
         vec![
             &theme.background,
             &theme.text,
@@ -244,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn light_preset_keeps_the_colours_tree_reports_used() {
+    fn light_preset_keeps_the_colors_tree_reports_used() {
         let theme = TreeTheme::light();
         assert_eq!(theme.default_bar, "#4e79a7");
         assert_eq!(theme.grid, "#d0d0d0");
@@ -261,10 +265,10 @@ mod tests {
     }
 
     #[test]
-    fn presets_use_hex_colours_for_every_role() {
+    fn presets_use_hex_colors_for_every_role() {
         for theme in [TreeTheme::light(), TreeTheme::dark()] {
-            for colour in all_colours(&theme) {
-                assert!(is_hex_colour(colour), "not a hex colour: {colour}");
+            for color in all_colors(&theme) {
+                assert!(is_hex_color(color), "not a hex color: {color}");
             }
         }
     }
@@ -323,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn non_hex_colour_is_an_error() {
+    fn non_hex_color_is_an_error() {
         let config = json!({"grid": "grey"});
         assert!(resolve(Some(&config), None).unwrap_err().contains("grid"));
     }

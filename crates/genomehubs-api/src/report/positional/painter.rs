@@ -1,7 +1,7 @@
 //! Painting-mode output shaping.
 //!
 //! For `report: painting`, a single assembly is shown as a set of
-//! chromosomal segments each carrying a category colour.  Segments come
+//! chromosomal segments each carrying a category color.  Segments come
 //! directly from windowed points (or individual positions when
 //! `window_size` is null).
 

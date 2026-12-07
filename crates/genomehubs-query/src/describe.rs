@@ -283,7 +283,7 @@ pub fn describe_report_yaml(report_yaml: &str) -> String {
             let y_label = y.as_deref().unwrap_or("y");
             let mut phrase = format!("a scatter plot of {} vs {}", x_label, y_label);
             if let Some(c) = &cat {
-                phrase.push_str(&format!(", coloured by {}", c));
+                phrase.push_str(&format!(", colored by {}", c));
             }
             phrase
         }

@@ -1255,7 +1255,7 @@ class QueryBuilder {
    * @param {number|null} [opts.windowSize] - Regional binning in bp
    * @param {boolean} [opts.reorient=true] - Auto-orient comparison sequences
    * @param {number} [opts.maxFeatures=10000] - Hard cap on features fetched
-   * @param {string|null} [opts.cat] - Category field for colour
+   * @param {string|null} [opts.cat] - Category field for color
    * @param {string|null} [opts.catOpts] - Category axis options
    * @param {Array|null} [opts.filter] - Attribute filter list
    * @param {object|null} [opts.regions] - Region config (cat, bounds, min_features, max_expansion)
@@ -1357,7 +1357,7 @@ class QueryBuilder {
    * @param {object}   [opts]
    * @param {Array}    [opts.remoteAssemblies]   - Optional API assembly IDs (reference)
    * @param {boolean}  [opts.reorient=true]      - Auto-orient comparison sequences
-   * @param {string}   [opts.cat]                - Category field for colour coding
+   * @param {string}   [opts.cat]                - Category field for color coding
    * @param {number}   [opts.windowSize]         - Bin size in bp (0 for none)
    * @param {number}   [opts.maxConnectionsPerGroup=0] - M:N cap (0 → default 25)
    * @returns {Promise<object>} - Report object in the same format as positional()
