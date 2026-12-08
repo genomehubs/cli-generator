@@ -75,6 +75,25 @@ impl<'de> Deserialize<'de> for ReportRequest {
     }
 }
 
+/// Lift the keys of a nested `report:` mapping to the top level of a report config.
+///
+/// Configs written as `report: {report: tree, axes: [...]}` keep their keys in a
+/// section, so the report type would otherwise be missed. Flat configs are returned unchanged.
+fn flatten_report_section(mut config: serde_yaml::Value) -> serde_yaml::Value {
+    let Some(mapping) = config.as_mapping_mut() else {
+        return config;
+    };
+    if !matches!(mapping.get("report"), Some(serde_yaml::Value::Mapping(_))) {
+        return config;
+    }
+    if let Some(serde_yaml::Value::Mapping(section)) = mapping.remove("report") {
+        for (key, value) in section {
+            mapping.insert(key, value);
+        }
+    }
+    config
+}
+
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct ReportResponse {
     pub status: ApiStatus,
@@ -122,7 +141,7 @@ pub async fn post_report(
 
     // Parse report YAML
     let report_config: serde_yaml::Value = match serde_yaml::from_str(&req.report_yaml) {
-        Ok(v) => v,
+        Ok(v) => flatten_report_section(v),
         Err(e) => bail!(format!("invalid report_yaml: {e}")),
     };
 
@@ -325,4 +344,32 @@ fn build_report_query(
     body.get("query")
         .cloned()
         .ok_or_else(|| "query builder produced no query clause".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::flatten_report_section;
+
+    fn parse(text: &str) -> serde_yaml::Value {
+        serde_yaml::from_str(text).expect("valid yaml")
+    }
+
+    #[test]
+    fn nested_report_section_is_lifted_to_top_level() {
+        let config = flatten_report_section(parse(
+            "report:\n  report: tree\n  axes:\n    - position: y\n      field: genome_size\n",
+        ));
+        assert_eq!(config.get("report").and_then(|v| v.as_str()), Some("tree"));
+        assert!(config.get("axes").is_some());
+    }
+
+    #[test]
+    fn flat_report_config_is_unchanged() {
+        let config = flatten_report_section(parse("report: tree\ncount_rank: species\n"));
+        assert_eq!(config.get("report").and_then(|v| v.as_str()), Some("tree"));
+        assert_eq!(
+            config.get("count_rank").and_then(|v| v.as_str()),
+            Some("species")
+        );
+    }
 }

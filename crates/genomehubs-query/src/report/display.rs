@@ -205,8 +205,12 @@ pub struct TreeOptions {
     pub gridline_width_px: Option<f64>,
     /// Multiplier on every tree font size: labels, tick labels, legend, ring labels, and the credit footer. Applied after `font_size`, `font_scale`, and the fitted default, so one value rescales all text. Default: `1`.
     pub text_scale: Option<f64>,
-    /// Stroke width in pixels of the branch lines (not the dotted tip leaders). Default: `1`. `0` hides the branches.
+    /// Stroke width in pixels of the branch lines (not the tip leaders). Default: `1`. `0` hides the branches.
     pub line_thickness_px: Option<f64>,
+    /// Stroke width in pixels of the dotted tip leaders that join each tip to its label. Default: `1`. `0` hides the leaders.
+    pub leader_width_px: Option<f64>,
+    /// Dash pattern of the tip leaders as a list of dash and gap lengths in pixels, like SVG `stroke-dasharray`. Default: `[2, 3]`. `[]` draws solid leaders. Leader colour is the `leader` role in `theme`.
+    pub leader_dasharray: Option<Vec<f64>>,
     /// Draw the scientific name of each internal node along its branch, ending at the node. Works for `"rect"`, `"circ"`, and `"radial"`; `"ring"` always names internal nodes. Default: `false`.
     pub internal_labels: Option<bool>,
     /// Font size in pixels for internal node names, times `text_scale`. Default: the tip label size.
@@ -315,10 +319,13 @@ pub struct DisplaySpec {
     pub marker_size: Option<f32>,
     /// d3 number format string (e.g. `".2s"`). Defaults to automatic.
     pub number_format: Option<String>,
-    /// Named color scheme (e.g. `"tableau10"`) or array of hex colors.
+    /// Report-wide color palette: a built-in name (ColorBrewer, viridis family, or
+    /// `category10`) or an array of `#rrggbb` hex colors. Qualitative palettes cycle
+    /// for categories; sequential and diverging palettes are sampled evenly for ramps.
+    pub palette: Option<serde_json::Value>,
+    /// Deprecated alias for `palette`. Used only when `palette` is absent.
     pub color_scheme: Option<serde_json::Value>,
-    /// Named color palette (e.g. `"plasma"`, `"viridis"`).
-    /// Overrides `color_scheme` for continuous scales.
+    /// Deprecated alias for `palette`. Used only when `palette` and `color_scheme` are absent.
     pub color_palette: Option<String>,
     /// Line width in pixels.
     pub line_width: Option<f32>,

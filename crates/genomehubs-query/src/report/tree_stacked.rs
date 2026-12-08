@@ -15,6 +15,7 @@ use serde_json::{json, Map, Value};
 
 use super::axis::ValueType;
 use super::display::TickLabelPlacement;
+use super::palette::Palette;
 use super::plot_spec::AxisMeta;
 use super::tree_bars::{axis_marks, fill_mark, leaf_number, AxisStyle, ValueBand};
 use super::tree_category::{append_to, insert_layer};
@@ -97,7 +98,7 @@ pub struct StackedTrack {
 /// cannot be combined; by default each tip's own sum is the denominator.
 pub(super) fn parse_stacked_track(
     config: &Value,
-    palette: &[String],
+    palette: &Palette,
 ) -> Result<StackedTrack, String> {
     let display = parse_display(config)?;
     let scale = parse_radius_scale(config)?;
@@ -115,16 +116,17 @@ pub(super) fn parse_stacked_track(
 }
 
 /// Read the `fields` list into segments, each with its position's default color.
-fn parse_segments(config: &Value, palette: &[String]) -> Result<Vec<StackedSegment>, String> {
+fn parse_segments(config: &Value, palette: &Palette) -> Result<Vec<StackedSegment>, String> {
     let fields = config
         .get("fields")
         .and_then(Value::as_array)
         .filter(|fields| !fields.is_empty())
         .ok_or("stacked track needs a non-empty \"fields\" list")?;
+    let colors = palette.colors(fields.len());
     fields
         .iter()
         .enumerate()
-        .map(|(index, entry)| parse_segment(entry, &palette[index % palette.len()]))
+        .map(|(index, entry)| parse_segment(entry, &colors[index]))
         .collect()
 }
 
@@ -673,8 +675,8 @@ mod tests {
 
     const PALETTE: [&str; 2] = ["#aaaaaa", "#bbbbbb"];
 
-    fn palette() -> Vec<String> {
-        PALETTE.iter().map(|color| color.to_string()).collect()
+    fn palette() -> Palette {
+        Palette::parse(Some(&serde_json::json!(PALETTE))).unwrap()
     }
 
     fn parse(config: Value) -> Result<StackedTrack, String> {

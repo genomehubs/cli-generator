@@ -835,11 +835,9 @@ pub async fn run_tree_report(
         .and_then(|v| v.as_str())
         .map(str::to_string);
     let count_bands = parse_count_bands(tracks, &state.cache)?;
-    if count_rank.is_none() && (tracks_use_descendant_count(tracks) || !count_bands.is_empty()) {
-        return Err(format!(
-            "value tracks that draw descendant counts ('{DESCENDANT_COUNT_FIELD}' or a '{COUNT_FILTER_KEY}' band) need 'count_rank' in the report config"
-        ));
-    }
+    let band_ranks = band_count_ranks(&count_bands, count_rank.as_deref())?;
+    let descendant_ranks = parse_descendant_count_ranks(tracks, count_rank.as_deref())?;
+    let fetch_ranks = count_fetch_ranks(count_rank.as_deref(), &band_ranks, &descendant_ranks);
 
     let y_inputs = parse_tree_y_axes(report_config)?;
     let y_field: Option<String> = y_inputs.first().map(|input| input.field.clone());
@@ -914,14 +912,6 @@ pub async fn run_tree_report(
         .get("collapse_monotypic")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let preserve_ranks: Vec<String> = {
-        let mut ranks = vec!["species".to_string()];
-        if let Some(extra) = report_config.get("preserve_rank").and_then(|v| v.as_str()) {
-            ranks.extend(extra.split(',').map(|s| s.trim().to_string()));
-        }
-        ranks
-    };
-
     let leaf_target = tree_leaf_target(report_config, MAX_TREE_NODES);
     let include_ancestral = show_ancestral_values(report_config);
 
@@ -933,10 +923,10 @@ pub async fn run_tree_report(
         return Ok((0, lca_took, json!({ "lca": null, "treeNodes": {} })));
     }
 
-    // Monotypic collapse and the status filter need every hit, so they keep the full-fetch path.
-    // Otherwise the tree is planned: from one lean lineage scan when the result is small, and
-    // from batched top-down fetches when it is large.
-    let can_plan = !collapse_monotypic && status_filter_str.is_none();
+    // The status filter needs every hit, so it keeps the full-fetch path. Otherwise the tree is
+    // planned: from one lean lineage scan when the result is small, and from batched top-down
+    // fetches when it is large. Monotypic collapse runs afterwards on the planned subset.
+    let can_plan = status_filter_str.is_none();
     let use_lean = can_plan && total_hits <= state.tree_lean_max_hits;
 
     if !can_plan && total_hits > MAX_TREE_NODES as u64 {
@@ -1118,53 +1108,48 @@ pub async fn run_tree_report(
 
     // --- Step 5: Collapse monotypic nodes ---
     if collapse_monotypic {
+        let cat_rank_field = cat_field.as_deref().filter(|_| cat_is_rank);
+        let preserve_ranks =
+            monotypic_preserve_ranks(report_config, cat_rank_field, &rank_fields, tracks);
         collapse_monotypic_nodes(&mut tree_nodes, &lca_id, &preserve_ranks);
     }
 
     // --- Step 6: Descendant rank counts (optional) ---
-    // One extra ES query using nested lineage → reverse_nested to count how many
-    // taxa at `count_rank` descend from each tree node.
-    if let Some(ref rank) = count_rank {
+    // One ES query per distinct rank: the report-level rank plus any track-level ranks.
+    // Each query counts, for every tree node, the taxa at that rank beneath it.
+    if !fetch_ranks.is_empty() {
         // Speed-up: restrict descendant count aggregation to the set of tree
         // node IDs we've already collected so ES only computes counts for
-        // those ancestors. This is much faster than enumerating all
-        // ancestors under the LCA when the tree is small or moderate-sized.
+        // those ancestors. Fall back to the composite path when the set is large.
         let candidate_ids: Vec<String> = tree_nodes.keys().cloned().collect();
-        // Use fast-path only when candidate set is reasonably small to avoid
-        // building a huge `terms` filter; fallback to composite when > 10k.
         let candidate_slice: Option<&[String]> = if candidate_ids.len() <= 10_000 {
             Some(candidate_ids.as_slice())
         } else {
             None
         };
-        let descendant_counts = fetch_descendant_counts(
-            &state.client,
-            &state.es_base,
-            index,
-            &lca_id,
-            &CountScope {
-                rank,
-                base_query: None,
-            },
-            candidate_slice,
-            &count_bands,
-        )
-        .await?;
-        took_total += descendant_counts.took;
-        for (taxon_id, count) in descendant_counts.counts {
-            if let Some(node) = tree_nodes.get_mut(&taxon_id) {
-                node.insert("descendant_count".to_string(), json!(count));
-            }
-        }
-        for (taxon_id, band_totals) in descendant_counts.band_counts {
-            if let Some(node) = tree_nodes.get_mut(&taxon_id) {
-                let band_values: serde_json::Map<String, Value> = count_bands
-                    .iter()
-                    .zip(band_totals)
-                    .map(|(band, total)| (band.field.clone(), json!(total)))
-                    .collect();
-                node.insert(COUNT_BANDS_KEY.to_string(), Value::Object(band_values));
-            }
+        for rank in &fetch_ranks {
+            let bands_for_rank = bands_at_rank(&count_bands, &band_ranks, rank);
+            let descendant_counts = fetch_descendant_counts(
+                &state.client,
+                &state.es_base,
+                index,
+                &lca_id,
+                &CountScope {
+                    rank,
+                    base_query: None,
+                },
+                candidate_slice,
+                &bands_for_rank,
+            )
+            .await?;
+            took_total += descendant_counts.took;
+            let node_field = descendant_count_field(rank, count_rank.as_deref());
+            apply_rank_counts(
+                &mut tree_nodes,
+                &node_field,
+                descendant_counts,
+                &bands_for_rank,
+            );
         }
     }
 
@@ -1203,6 +1188,9 @@ pub async fn run_tree_report(
         &cats,
     )
     .await?;
+    if phylopic_track_rank(tracks).is_some() {
+        took_total += apply_representatives(state, index, &mut tree_nodes, &plan).await?;
+    }
     let collapsed_groups = apply_collapse_plan(&mut tree_nodes, &plan);
     let lca = json!({
         "taxon_id": lca_id,
@@ -1697,7 +1685,7 @@ async fn resolve_tree_field_specs(
 ) -> Vec<AxisSpec> {
     let mut specs = Vec::with_capacity(inputs.len());
     for input in inputs {
-        let is_count_field = input.field == DESCENDANT_COUNT_FIELD
+        let is_count_field = is_descendant_count_field(&input.field)
             || count_bands.iter().any(|band| band.field == input.field);
         let inferred = if is_count_field {
             ValueType::Numeric
@@ -2324,27 +2312,151 @@ fn raw_attr_value(attr: &Value, value_type: ValueType) -> Option<Value> {
 /// Node field that carries each node's `count_rank` descendant count for value tracks.
 const DESCENDANT_COUNT_FIELD: &str = "descendant_count";
 
-/// Whether any tree track draws the `descendant_count` field.
-fn tracks_use_descendant_count(tracks: Option<&Value>) -> bool {
-    tracks.is_some_and(|tracks| {
-        tree_track::track_field_names(tracks)
-            .iter()
-            .any(|field| field == DESCENDANT_COUNT_FIELD)
-    })
+/// Whether `field` names a node descendant count: the report rank's field or one for another rank.
+fn is_descendant_count_field(field: &str) -> bool {
+    field == DESCENDANT_COUNT_FIELD || field.starts_with("descendant_count_")
+}
+
+/// Node field holding the descendant counts at `rank`. The report-level rank keeps the bare name.
+fn descendant_count_field(rank: &str, report_rank: Option<&str>) -> String {
+    if report_rank == Some(rank) {
+        DESCENDANT_COUNT_FIELD.to_string()
+    } else {
+        format!("{DESCENDANT_COUNT_FIELD}_{rank}")
+    }
 }
 
 /// Track key that turns a value track into a count band (one attribute condition or existence check).
 const COUNT_FILTER_KEY: &str = "count_filter";
 
+/// Track or stacked field key that sets the rank a count is taken at, overriding the report-level rank.
+const COUNT_RANK_KEY: &str = "count_rank";
+
 /// Node key holding each node's count band totals until they are copied into `fields`.
 const COUNT_BANDS_KEY: &str = "count_bands";
 
-/// A value track's count band: descendants at `count_rank` that match one filter.
+/// A count band: descendants at a rank that match one filter.
+#[derive(Clone)]
 pub(crate) struct CountBand {
     /// Track field the band is drawn from; also the node field name.
     pub(crate) field: String,
     /// Root-level ES clause for the band filter.
     pub(crate) clause: Value,
+    /// Rank set on the track or stacked field, or `None` to use the report-level `count_rank`.
+    pub(crate) own_rank: Option<String>,
+}
+
+/// Read a track's or stacked field's own `count_rank`, if it sets one.
+fn parse_own_count_rank(entry: &Value) -> Result<Option<String>, String> {
+    let Some(value) = entry.get(COUNT_RANK_KEY) else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .filter(|rank| !rank.is_empty())
+        .map(|rank| Some(rank.to_string()))
+        .ok_or_else(|| format!("'{COUNT_RANK_KEY}' must be a non-empty string"))
+}
+
+/// The rank a count is taken at: the track's own `count_rank`, else the report-level one.
+fn effective_count_rank(
+    own_rank: Option<&str>,
+    report_rank: Option<&str>,
+    label: &str,
+) -> Result<String, String> {
+    own_rank.or(report_rank).map(str::to_string).ok_or_else(|| {
+        format!("'{label}' needs '{COUNT_RANK_KEY}' on the track or in the report config")
+    })
+}
+
+/// The effective rank of each band, in `bands` order.
+fn band_count_ranks(bands: &[CountBand], report_rank: Option<&str>) -> Result<Vec<String>, String> {
+    bands
+        .iter()
+        .map(|band| effective_count_rank(band.own_rank.as_deref(), report_rank, &band.field))
+        .collect()
+}
+
+/// Ranks of the value tracks that draw a descendant count field, one per such track.
+///
+/// A track's field must be the node field its rank produces, so the name always matches the data.
+fn parse_descendant_count_ranks(
+    tracks: Option<&Value>,
+    report_rank: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let Some(entries) = tracks.and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut ranks = Vec::new();
+    for entry in entries {
+        let field = entry.get("field").and_then(Value::as_str).unwrap_or("");
+        let draws_count = entry.get("kind").and_then(Value::as_str) == Some("value")
+            && is_descendant_count_field(field)
+            && entry.get(COUNT_FILTER_KEY).is_none();
+        if !draws_count {
+            continue;
+        }
+        let own_rank = parse_own_count_rank(entry)?;
+        let rank = effective_count_rank(own_rank.as_deref(), report_rank, field)?;
+        let expected = descendant_count_field(&rank, report_rank);
+        if field != expected {
+            return Err(format!(
+                "track field '{field}' counts '{rank}' descendants, so name it '{expected}'"
+            ));
+        }
+        ranks.push(rank);
+    }
+    Ok(ranks)
+}
+
+/// Distinct ranks to count, in first-seen order: the report-level rank first, then each track's rank.
+fn count_fetch_ranks(
+    report_rank: Option<&str>,
+    band_ranks: &[String],
+    descendant_ranks: &[String],
+) -> Vec<String> {
+    let mut ranks: Vec<String> = report_rank.map(str::to_string).into_iter().collect();
+    for rank in band_ranks.iter().chain(descendant_ranks) {
+        if !ranks.contains(rank) {
+            ranks.push(rank.clone());
+        }
+    }
+    ranks
+}
+
+/// The bands counted at `rank`, in `bands` order.
+fn bands_at_rank(bands: &[CountBand], band_ranks: &[String], rank: &str) -> Vec<CountBand> {
+    bands
+        .iter()
+        .zip(band_ranks)
+        .filter(|(_, band_rank)| band_rank.as_str() == rank)
+        .map(|(band, _)| band.clone())
+        .collect()
+}
+
+/// Write one rank's node counts and band totals onto the tree nodes.
+fn apply_rank_counts(
+    tree_nodes: &mut std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
+    node_field: &str,
+    counts: DescendantCounts,
+    bands: &[CountBand],
+) {
+    for (taxon_id, count) in counts.counts {
+        if let Some(node) = tree_nodes.get_mut(&taxon_id) {
+            node.insert(node_field.to_string(), json!(count));
+        }
+    }
+    for (taxon_id, band_totals) in counts.band_counts {
+        let Some(node) = tree_nodes.get_mut(&taxon_id) else {
+            continue;
+        };
+        let node_bands = node.entry(COUNT_BANDS_KEY).or_insert_with(|| json!({}));
+        if let Some(totals) = node_bands.as_object_mut() {
+            for (band, total) in bands.iter().zip(band_totals) {
+                totals.insert(band.field.clone(), json!(total));
+            }
+        }
+    }
 }
 
 /// Compile each `count_filter` in `tracks` into a count band, in track order.
@@ -2379,6 +2491,9 @@ fn parse_track_count_bands(entry: &Value, cache: &CacheRef) -> Result<Vec<CountB
         _ if entry.get(COUNT_FILTER_KEY).is_some() => Err(format!(
             "'{COUNT_FILTER_KEY}' applies only to value tracks and stacked fields, not '{kind}' tracks"
         )),
+        _ if entry.get(COUNT_RANK_KEY).is_some() => Err(format!(
+            "'{COUNT_RANK_KEY}' applies only to value tracks and stacked fields, not '{kind}' tracks"
+        )),
         _ => Ok(Vec::new()),
     }
 }
@@ -2390,30 +2505,52 @@ fn parse_stacked_count_bands(entry: &Value, cache: &CacheRef) -> Result<Vec<Coun
             "'{COUNT_FILTER_KEY}' goes on each stacked field, not on the stacked track"
         ));
     }
+    let track_rank = parse_own_count_rank(entry)?;
     let Some(fields) = entry.get("fields").and_then(Value::as_array) else {
         return Ok(Vec::new());
     };
     let mut bands = Vec::new();
     for field in fields {
-        if let Some(band) = parse_count_band(field, cache)? {
+        let segment = inherit_count_rank(field, track_rank.as_deref());
+        if let Some(band) = parse_count_band(&segment, cache)? {
             bands.push(band);
         }
     }
     Ok(bands)
 }
 
+/// Give a stacked segment with a `count_filter` the track's `count_rank`, unless it sets its own.
+fn inherit_count_rank(segment: &Value, track_rank: Option<&str>) -> Value {
+    let needs_rank =
+        segment.get(COUNT_FILTER_KEY).is_some() && segment.get(COUNT_RANK_KEY).is_none();
+    match (track_rank, needs_rank) {
+        (Some(rank), true) => {
+            let mut inherited = segment.clone();
+            inherited[COUNT_RANK_KEY] = json!(rank);
+            inherited
+        }
+        _ => segment.clone(),
+    }
+}
+
 /// Compile one `count_filter` into a band named by the entry's `field`, or `None` when it has no filter.
 ///
 /// The filter may join conditions with AND. Each condition becomes one clause, and the clauses are combined.
 fn parse_count_band(entry: &Value, cache: &CacheRef) -> Result<Option<CountBand>, String> {
-    let Some(filter) = entry.get(COUNT_FILTER_KEY) else {
-        return Ok(None);
-    };
     let field = entry
         .get("field")
         .or_else(|| entry.get("name"))
         .and_then(Value::as_str)
         .unwrap_or("");
+    let own_rank = parse_own_count_rank(entry)?;
+    let Some(filter) = entry.get(COUNT_FILTER_KEY) else {
+        if own_rank.is_some() && !is_descendant_count_field(field) {
+            return Err(format!(
+                "'{COUNT_RANK_KEY}' for '{field}' needs a '{COUNT_FILTER_KEY}' or a descendant count field"
+            ));
+        }
+        return Ok(None);
+    };
     validate_count_band_field(field, cache)?;
     let expr = filter
         .as_str()
@@ -2425,14 +2562,15 @@ fn parse_count_band(entry: &Value, cache: &CacheRef) -> Result<Option<CountBand>
     Ok(Some(CountBand {
         field: field.to_string(),
         clause,
+        own_rank,
     }))
 }
 
 /// Reject a count band label that is reserved, not a plain identifier, or named like an attribute or rank.
 fn validate_count_band_field(field: &str, cache: &CacheRef) -> Result<(), String> {
-    if field == DESCENDANT_COUNT_FIELD {
+    if is_descendant_count_field(field) {
         return Err(format!(
-            "count band field must not be '{DESCENDANT_COUNT_FIELD}', which is the unfiltered count"
+            "count band field must not start with '{DESCENDANT_COUNT_FIELD}', which names the unfiltered counts"
         ));
     }
     let is_identifier = field
@@ -2562,16 +2700,22 @@ fn child_summary_fields(
         entry.enum_order = get_attribute_enum(&binning.field, cache).ok().flatten();
     }
     for spec in tree_field_specs {
-        let Some(numeric_path) = get_attribute_type(&spec.field, cache)
+        let attribute_type = get_attribute_type(&spec.field, cache);
+        let numeric_path = attribute_type
             .as_deref()
-            .and_then(tree_collapsed::numeric_value_path)
-        else {
+            .and_then(tree_collapsed::numeric_value_path);
+        let categorical = attribute_type.as_deref() == Some("keyword");
+        if numeric_path.is_none() && !categorical {
             continue;
-        };
+        }
         let entry = fields
             .entry(spec.field.clone())
             .or_insert_with(|| ChildField::new(&spec.field));
-        entry.numeric_path = Some(numeric_path);
+        if categorical {
+            entry.categorical = true;
+            entry.enum_order = get_attribute_enum(&spec.field, cache).ok().flatten();
+        }
+        entry.numeric_path = numeric_path;
     }
     fields.into_values().collect()
 }
@@ -2598,6 +2742,27 @@ async fn apply_collapsed_summaries(
     Ok(took)
 }
 
+/// Give each collapsed tip with children a few representative taxa for PhyloPic lookup. Returns the ES time in ms.
+async fn apply_representatives(
+    state: &AppState,
+    index: &str,
+    tree_nodes: &mut std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
+    plan: &CollapsePlan,
+) -> Result<u64, String> {
+    let collapsed_ids = collapsed_tip_ids(plan);
+    let (representatives, took) =
+        tree_collapsed::fetch_representatives(state, index, &collapsed_ids).await?;
+    for tip_id in &collapsed_ids {
+        let Some(taxa) = representatives.get(tip_id) else {
+            continue;
+        };
+        if let Some(tip) = tree_nodes.get_mut(tip_id) {
+            tip.insert("representatives".to_string(), json!(taxa));
+        }
+    }
+    Ok(took)
+}
+
 /// Replace a collapsed tip's own category and values with those summarised from its children.
 ///
 /// Its own `cat`, `catLabels` and value fields describe one species, not the clade, so they are
@@ -2612,8 +2777,9 @@ fn set_collapsed_summary(
     tree_field_specs: &[AxisSpec],
 ) {
     tip.remove("cat");
-    tip.remove("catLabels");
     tip.remove("catMixed");
+    let mut labels = retained_rank_labels(tip, cats);
+    tip.remove("catLabels");
     let child_doc = json!({
         "attributes": summaries
             .iter()
@@ -2630,14 +2796,11 @@ fn set_collapsed_summary(
     {
         tip.insert("cat".to_string(), json!(label));
     }
-    let labels: serde_json::Map<String, Value> = cats
-        .tracks
-        .iter()
-        .filter_map(|binning| {
-            let label = resolve_binned_cat_label(&child_doc, binning)?;
-            Some((binning.field.clone(), json!(label)))
-        })
-        .collect();
+    for binning in &cats.tracks {
+        if let Some(label) = resolve_binned_cat_label(&child_doc, binning) {
+            labels.insert(binning.field.clone(), json!(label));
+        }
+    }
     if !labels.is_empty() {
         tip.insert("catLabels".to_string(), Value::Object(labels));
     }
@@ -2659,12 +2822,22 @@ fn set_collapsed_summary(
     }
 }
 
-/// The collapsed field object for one numeric summary, or `None` when it has no numeric values.
+/// The collapsed field object for one summary, or `None` when it has nothing to show.
+///
+/// A categorical summary gives `display_value` the child value, so a binary track marks the tip
+/// present. A numeric summary gives the value range and extent.
 fn collapsed_field_entry(summary: &ChildSummary) -> Option<Value> {
-    if summary.value_range.is_none() && summary.extent.is_none() {
+    let category_value = summary
+        .category
+        .as_ref()
+        .map(|category| category.value.clone());
+    if summary.value_range.is_none() && summary.extent.is_none() && category_value.is_none() {
         return None;
     }
     let mut entry = serde_json::Map::new();
+    if let Some(value) = category_value {
+        entry.insert("display_value".to_string(), json!(value));
+    }
     if let Some((value_min, value_max)) = summary.value_range {
         entry.insert("value_min".to_string(), json!(value_min));
         entry.insert("value_max".to_string(), json!(value_max));
@@ -2678,6 +2851,26 @@ fn collapsed_field_entry(summary: &ChildSummary) -> Option<Value> {
         entry.insert("max".to_string(), json!(max));
     }
     Some(Value::Object(entry))
+}
+
+/// The tip's `catLabels` entries for rank fields, which monotypic and tip collapse must keep.
+///
+/// Attribute-bound labels are dropped because they are rebuilt from the children's summaries.
+fn retained_rank_labels(
+    tip: &serde_json::Map<String, Value>,
+    cats: &CatBindings,
+) -> serde_json::Map<String, Value> {
+    let attribute_fields: Vec<&str> = cats.tracks.iter().map(|b| b.field.as_str()).collect();
+    tip.get("catLabels")
+        .and_then(Value::as_object)
+        .map(|labels| {
+            labels
+                .iter()
+                .filter(|(field, _)| !attribute_fields.contains(&field.as_str()))
+                .map(|(field, label)| (field.clone(), label.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The `catMixed` flags of a collapsed tip: each categorical binning whose children hold several values.
@@ -2849,7 +3042,7 @@ fn attribute_field_specs(specs: &[AxisSpec], count_bands: &[CountBand]) -> Vec<A
     specs
         .iter()
         .filter(|spec| {
-            spec.field != DESCENDANT_COUNT_FIELD
+            !is_descendant_count_field(&spec.field)
                 && !count_bands.iter().any(|band| band.field == spec.field)
         })
         .cloned()
@@ -2860,10 +3053,11 @@ fn insert_descendant_count_fields(
     tree_nodes: &mut std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
 ) {
     for node in tree_nodes.values_mut() {
-        let mut counts: Vec<(String, Value)> = Vec::new();
-        if let Some(count) = node.get(DESCENDANT_COUNT_FIELD).cloned() {
-            counts.push((DESCENDANT_COUNT_FIELD.to_string(), count));
-        }
+        let mut counts: Vec<(String, Value)> = node
+            .iter()
+            .filter(|(key, _)| is_descendant_count_field(key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
         if let Some(Value::Object(band_values)) = node.remove(COUNT_BANDS_KEY) {
             counts.extend(band_values);
         }
@@ -3604,6 +3798,37 @@ fn apply_rank_categories(
         }
     }
     propagate_cat_to_rank(tree_nodes, lca_id, cat_rank);
+}
+
+/// Ranks that monotypic collapse must keep: species, `preserve_rank`, and every rank a category
+/// or phylopic track reads, so their labels and images survive on the nodes that carry them.
+fn monotypic_preserve_ranks(
+    report_config: &serde_yaml::Value,
+    cat_rank_field: Option<&str>,
+    rank_fields: &[String],
+    tracks: Option<&Value>,
+) -> Vec<String> {
+    let mut ranks = vec!["species".to_string()];
+    if let Some(extra) = report_config.get("preserve_rank").and_then(|v| v.as_str()) {
+        ranks.extend(extra.split(',').map(|s| s.trim().to_string()));
+    }
+    ranks.extend(cat_rank_field.map(str::to_string));
+    ranks.extend(rank_fields.iter().cloned());
+    ranks.extend(phylopic_track_rank(tracks));
+    ranks.sort();
+    ranks.dedup();
+    ranks
+}
+
+/// The `rank` of the tree's phylopic track, when it has one.
+fn phylopic_track_rank(tracks: Option<&Value>) -> Option<String> {
+    tracks?
+        .as_array()?
+        .iter()
+        .find(|entry| entry.get("kind").and_then(Value::as_str) == Some("phylopic"))?
+        .get("rank")?
+        .as_str()
+        .map(str::to_string)
 }
 
 /// Remove monotypic internal nodes (nodes with exactly one child whose rank
@@ -5036,6 +5261,27 @@ mod tests {
     }
 
     #[test]
+    fn parse_count_bands_stacked_segments_inherit_track_count_rank() {
+        let tracks = json!([{
+            "kind": "stacked",
+            "count_rank": "genus",
+            "fields": [
+                {"field": "chromosome_genus", "count_filter": "assembly_level=Chromosome"},
+                {"field": "own_species", "count_filter": "assembly_level=Scaffold", "count_rank": "species"}
+            ]
+        }]);
+        let bands = parse_count_bands(Some(&tracks), &count_band_cache()).expect("parses");
+        assert_eq!(bands[0].own_rank.as_deref(), Some("genus"));
+        assert_eq!(bands[1].own_rank.as_deref(), Some("species"));
+    }
+
+    #[test]
+    fn parse_count_bands_rejects_count_rank_on_non_count_track() {
+        let tracks = json!([{"kind": "category", "field": "order", "count_rank": "genus"}]);
+        assert!(parse_count_bands(Some(&tracks), &count_band_cache()).is_err());
+    }
+
+    #[test]
     fn parse_count_bands_reads_stacked_field_filters() {
         let tracks = json!([{
             "kind": "stacked",
@@ -5110,6 +5356,7 @@ mod tests {
         let bands = vec![CountBand {
             field: "chromosome_species".to_string(),
             clause: json!({"match_all": {}}),
+            own_rank: None,
         }];
         let aggs = ancestor_count_aggs(&bands);
         assert_eq!(aggs["reverse_nested"], json!({}));
@@ -5154,10 +5401,55 @@ mod tests {
     }
 
     #[test]
-    fn tracks_use_descendant_count_detects_the_count_field() {
-        let tracks = json!([{"kind": "value", "field": "descendant_count"}]);
-        assert!(tracks_use_descendant_count(Some(&tracks)));
-        assert!(!tracks_use_descendant_count(None));
+    fn parse_descendant_count_ranks_reads_per_track_rank() {
+        let tracks = json!([
+            {"kind": "value", "field": "descendant_count", "count_rank": "species"},
+            {"kind": "value", "field": "descendant_count_genus", "count_rank": "genus"}
+        ]);
+        assert_eq!(
+            parse_descendant_count_ranks(Some(&tracks), Some("species")).expect("ranks"),
+            vec!["species".to_string(), "genus".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_descendant_count_ranks_rejects_field_name_mismatch() {
+        let tracks = json!([{"kind": "value", "field": "descendant_count", "count_rank": "genus"}]);
+        let error = parse_descendant_count_ranks(Some(&tracks), Some("species")).unwrap_err();
+        assert!(error.contains("descendant_count_genus"), "{error}");
+    }
+
+    #[test]
+    fn parse_descendant_count_ranks_needs_a_rank_for_non_report_fields() {
+        let tracks = json!([{"kind": "value", "field": "descendant_count_genus"}]);
+        assert!(parse_descendant_count_ranks(Some(&tracks), None).is_err());
+    }
+
+    #[test]
+    fn count_fetch_ranks_puts_report_rank_first_and_dedupes() {
+        let ranks = count_fetch_ranks(
+            Some("species"),
+            &["genus".to_string(), "species".to_string()],
+            &["genus".to_string(), "family".to_string()],
+        );
+        assert_eq!(ranks, vec!["species", "genus", "family"]);
+    }
+
+    #[test]
+    fn insert_descendant_count_fields_copies_per_rank_count() {
+        let mut tree_nodes = std::collections::BTreeMap::new();
+        tree_nodes.insert(
+            "1".to_string(),
+            json!({"descendant_count_genus": 12})
+                .as_object()
+                .cloned()
+                .expect("object"),
+        );
+        insert_descendant_count_fields(&mut tree_nodes);
+        assert_eq!(
+            tree_nodes["1"]["fields"]["descendant_count_genus"]["display_value"],
+            json!(12)
+        );
     }
 
     #[test]
@@ -5674,5 +5966,60 @@ mod tests {
         assert!(tip.get("catLabels").is_none());
         assert_eq!(tip["catMixed"]["assembly_level"], true);
         assert_eq!(tip["fields"]["count_band"], 3);
+    }
+
+    #[test]
+    fn set_collapsed_summary_keeps_rank_labels_and_sets_keyword_display_value() {
+        let cats = CatBindings {
+            axis: None,
+            tracks: vec![CatBinning {
+                field: "assembly_level".to_string(),
+                labels: vec!["Chromosome".to_string()],
+                groups: vec![],
+                show_other: false,
+            }],
+        };
+        let mut tip = tree_node_json(10, &[]);
+        tip.insert(
+            "catLabels".to_string(),
+            json!({ "genus": "Canis", "assembly_level": "stale" }),
+        );
+        let summaries = std::collections::HashMap::from([(
+            "assembly_level".to_string(),
+            ChildSummary {
+                category: Some(CategorySummary {
+                    value: "Chromosome".to_string(),
+                    mixed: false,
+                }),
+                value_range: None,
+                extent: None,
+            },
+        )]);
+
+        set_collapsed_summary(&mut tip, &summaries, &cats, &[]);
+
+        assert_eq!(tip["catLabels"]["genus"], "Canis");
+        assert_eq!(tip["catLabels"]["assembly_level"], "Chromosome");
+        assert_eq!(
+            tip["fields"]["assembly_level"]["display_value"],
+            "Chromosome"
+        );
+    }
+
+    #[test]
+    fn monotypic_preserve_ranks_includes_category_phylopic_and_field_ranks() {
+        let config: serde_yaml::Value =
+            serde_yaml::from_str("preserve_rank: family, genus").unwrap();
+        let tracks = json!([
+            {"kind": "phylopic", "rank": "order"},
+            {"kind": "binary", "field": "assembly_level"}
+        ]);
+        let ranks = monotypic_preserve_ranks(
+            &config,
+            Some("class"),
+            &["genus".to_string(), "species".to_string()],
+            Some(&tracks),
+        );
+        assert_eq!(ranks, vec!["class", "family", "genus", "order", "species"]);
     }
 }

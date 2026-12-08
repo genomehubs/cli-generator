@@ -22,7 +22,8 @@ use super::tree_layout::{
 };
 use super::tree_stacked::{largest_tip_total, stacked_axis};
 use super::tree_track::{
-    add_tracks, draws_axis, legacy_value_axis, track_widths, TrackInputs, TreeTrack,
+    add_tracks, draws_axis, label_colors, legacy_value_axis, track_widths, LabelAlign, TrackInputs,
+    TreeTrack,
 };
 use super::tree_wedge::{
     insert_wedges, leaf_positions, resolve_leaf_weights, tip_slot_px, wedge_half_heights,
@@ -188,8 +189,17 @@ pub fn rect_tree_vega(
         tip_slots,
         ..options
     };
-    let cap_px = label_cap_px(options.tip_label_width, plot_width, AUTO_LABEL_SHARE);
+    let cap_px = label_cap_px(options.tip_label_width_px(), plot_width, AUTO_LABEL_SHARE);
     let labels = fit_tip_labels(tree_nodes, &leaves, font_size, cap_px);
+    let labels = TipLabels {
+        colors: label_colors(
+            options.label_slot.as_ref(),
+            tree_nodes,
+            &leaves,
+            &options.theme.text,
+        ),
+        ..labels
+    };
     // Ticks sit below the lowest tip, so the tree reserves their space instead of the band.
     let band_options = TreeRenderOptions {
         reserve_axis_labels: false,
@@ -222,12 +232,18 @@ pub fn rect_tree_vega(
         plot_width,
         &bands,
         options.labels_in_column(),
+        options
+            .label_slot
+            .as_ref()
+            .is_some_and(|slot| slot.align == Some(LabelAlign::Right)),
         &labels,
         &options.theme.leader,
     );
     let sizes = SpecSizes {
         font_px: font_size,
         line_px: options.line_thickness(),
+        leader_px: options.leader_width(),
+        leader_dash: options.leader_dash(),
     };
     let mut spec = tree_vega_spec(links, leaders, tips, width, height, title, sizes);
     if options.internal_labels {
@@ -431,10 +447,12 @@ fn rect_tip_marks(
     plot_width: f64,
     bands: &TreeBands,
     in_column: bool,
+    right_aligned: bool,
     labels: &TipLabels,
     leader_color: &str,
 ) -> (Vec<Value>, Vec<Value>) {
     let label_x = label_column_x(plot_width, bands);
+    let right_x = label_x + bands.px(BandKind::Label) - LABEL_OFFSET_PX;
     let mut leaders: Vec<Value> = Vec::new();
     let tips: Vec<Value> = rect_nodes
         .iter()
@@ -442,38 +460,55 @@ fn rect_tip_marks(
         .filter_map(|node| {
             let text = labels.text.get(&node.taxon_id)?;
             let tip_x = node.x;
-            let x = if in_column {
+            let (x, align) = if in_column {
                 let leader = leader_path((tip_x, node.y), (label_x, node.y));
                 leaders.push(json!({ "d": leader, "color": leader_color }));
-                label_x
+                if right_aligned {
+                    (right_x, "right")
+                } else {
+                    (label_x, "left")
+                }
             } else {
-                tip_x + LABEL_OFFSET_PX
+                (tip_x + LABEL_OFFSET_PX, "left")
             };
-            Some(json!({
+            let mut row = json!({
                 "x": x,
                 "y": node.y,
                 "label": text,
                 "angle": 0,
-                "align": "left"
-            }))
+                "align": align
+            });
+            attach_label_color(&mut row, labels, &node.taxon_id);
+            Some(row)
         })
         .collect();
     (tips, leaders)
 }
 
+/// Add a `color` to a tip's text row when a label track colours the labels.
+pub(super) fn attach_label_color(row: &mut Value, labels: &TipLabels, taxon_id: &str) {
+    if let Some(color) = labels.colors.get(taxon_id) {
+        row["color"] = json!(color);
+    }
+}
+
 /// Pixel sizes shared by the marks of a tree spec.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct SpecSizes {
     /// Tip label font size in pixels.
     pub(super) font_px: f64,
     /// Stroke width in pixels of the branch links.
     pub(super) line_px: f64,
+    /// Stroke width in pixels of the tip leaders.
+    pub(super) leader_px: f64,
+    /// Dash pattern in pixels of the tip leaders; empty draws them solid.
+    pub(super) leader_dash: Vec<f64>,
 }
 
 /// Build a Vega v6 spec from link, leader, and tip label data in pixel coordinates.
 ///
 /// Each tip carries its anchor, rotation in degrees, and alignment, so the text
-/// mark only maps fields to channels. Branch links use `sizes.line_px`; leaders stay one pixel.
+/// mark only maps fields to channels. Branch links use `sizes.line_px`; leaders use `sizes.leader_px` and `sizes.leader_dash`.
 pub(super) fn tree_vega_spec(
     links: Vec<Value>,
     leaders: Vec<Value>,
@@ -483,6 +518,7 @@ pub(super) fn tree_vega_spec(
     title: Option<&str>,
     sizes: SpecSizes,
 ) -> Value {
+    let tips_have_color = tips.iter().any(|tip| tip.get("color").is_some());
     let mut spec = json!({
         "$schema": "https://vega.github.io/schema/vega/v6.json",
         "width": width,
@@ -509,8 +545,8 @@ pub(super) fn tree_vega_spec(
                 "encode": {"enter": {
                     "path": {"field": "d"},
                     "stroke": {"field": "color"},
-                    "strokeWidth": {"value": 1},
-                    "strokeDash": {"value": [2, 3]}
+                    "strokeWidth": {"value": sizes.leader_px},
+                    "strokeDash": {"value": sizes.leader_dash}
                 }}
             },
             {
@@ -531,6 +567,14 @@ pub(super) fn tree_vega_spec(
     });
     if let Some(text) = title {
         spec["title"] = json!({"text": text});
+    }
+    if tips_have_color {
+        if let Some(text_mark) = spec["marks"]
+            .as_array_mut()
+            .and_then(|marks| marks.last_mut())
+        {
+            text_mark["encode"]["enter"]["fill"] = json!({"field": "color"});
+        }
     }
     spec
 }
@@ -919,6 +963,8 @@ pub(super) struct TipLabels {
     pub(super) text: HashMap<String, String>,
     /// Width in pixels of the widest label kept, or zero when none are kept.
     pub(super) widest_px: f64,
+    /// Text colour for each leaf, set only when a label track names a `tip_color_by` category.
+    pub(super) colors: HashMap<String, String>,
 }
 
 /// Truncate each leaf's label to `cap_px` at `font_px`, keeping those that fit.
@@ -939,7 +985,11 @@ pub(super) fn fit_tip_labels(
         widest_px = widest_px.max(label_width_px(&fitted, font_px));
         text.insert(taxon_id.to_string(), fitted);
     }
-    TipLabels { text, widest_px }
+    TipLabels {
+        text,
+        widest_px,
+        colors: HashMap::new(),
+    }
 }
 
 #[cfg(test)]
@@ -956,6 +1006,8 @@ mod tests {
         let sizes = SpecSizes {
             font_px: 10.0,
             line_px: 1.0,
+            leader_px: 1.0,
+            leader_dash: vec![2.0, 3.0],
         };
         let spec = tree_vega_spec(Vec::new(), leaders, Vec::new(), WIDTH, WIDTH, None, sizes);
         let leader_mark = spec["marks"]
@@ -968,10 +1020,12 @@ mod tests {
     }
 
     #[test]
-    fn tree_vega_spec_applies_line_thickness_to_links_only() {
+    fn tree_vega_spec_applies_line_thickness_to_links_and_leader_style_to_leaders() {
         let sizes = SpecSizes {
             font_px: 10.0,
             line_px: 2.5,
+            leader_px: 0.5,
+            leader_dash: vec![4.0, 1.0],
         };
         let spec = tree_vega_spec(
             Vec::new(),
@@ -983,16 +1037,17 @@ mod tests {
             sizes,
         );
         let marks = spec["marks"].as_array().unwrap();
-        let stroke_of = |data: &str| {
+        let mark_of = |data: &str| {
             marks
                 .iter()
                 .find(|mark| mark["from"]["data"] == data)
-                .unwrap()["encode"]["enter"]["strokeWidth"]["value"]
+                .unwrap()["encode"]["enter"]
                 .clone()
         };
 
-        assert_eq!(stroke_of("links"), json!(2.5));
-        assert_eq!(stroke_of("leaders"), json!(1));
+        assert_eq!(mark_of("links")["strokeWidth"]["value"], json!(2.5));
+        assert_eq!(mark_of("leaders")["strokeWidth"]["value"], json!(0.5));
+        assert_eq!(mark_of("leaders")["strokeDash"]["value"], json!([4.0, 1.0]));
     }
 
     #[test]

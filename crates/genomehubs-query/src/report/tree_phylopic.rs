@@ -46,6 +46,12 @@ const CREDIT_PREFIX: &str = "Silhouettes via PhyloPic: ";
 const CREDIT_INSET_PX: f64 = 4.0;
 /// Font size in pixels of the credit footer before `text_scale` is applied.
 const CREDIT_FONT_PX: f64 = 9.0;
+
+/// Line spacing of wrapped credit text, as a multiple of its font size.
+const CREDIT_LINE_SPACING: f64 = 1.25;
+
+/// Estimated average glyph width of credit text, as a multiple of its font size.
+const CREDIT_GLYPH_EM: f64 = 0.6;
 /// Licence value used when PhyloPic gives no licence that maps to an SPDX identifier.
 const UNKNOWN_LICENCE: &str = "unknown";
 /// Licence that needs no credit line, as an SPDX identifier.
@@ -138,6 +144,11 @@ impl RingSpacing {
 
 /// Read a `phylopic` track entry: a required `rank` and an optional positive `size_px`.
 pub(super) fn parse_phylopic_track(entry: &Value) -> Result<PhylopicTrack, String> {
+    if entry.get("palette").is_some() {
+        return Err(
+            "a phylopic track does not take a palette; set color, or use tip_color_by with a category track's palette".to_string(),
+        );
+    }
     let rank = entry
         .get("rank")
         .and_then(Value::as_str)
@@ -217,7 +228,7 @@ fn parse_credit_mode(entry: &Value) -> Result<CreditMode, String> {
     }
 }
 
-/// Every taxon of `rank` in `tree_nodes`, with its fraction of the outer ring from `0` to `1`.
+/// Every taxon of `rank` in `tree_nodes`, and every collapsed tip with representatives, with its fraction of the outer ring from `0` to `1`.
 ///
 /// Fractions come from the same leaf spacing the layouts use, so they match where images are drawn.
 /// Candidates are sorted by taxon id.
@@ -233,11 +244,25 @@ pub fn ring_candidates(
     });
     let mut candidates: Vec<(String, f64)> = fractions
         .into_iter()
-        .filter(|(taxon_id, _)| node_has_rank(tree_nodes, taxon_id, rank))
+        .filter(|(taxon_id, _)| is_phylopic_candidate(tree_nodes, taxon_id, rank))
         .map(|(taxon_id, fraction)| (taxon_id.to_string(), fraction))
         .collect();
     candidates.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(candidates)
+}
+
+/// Whether the node `taxon_id` can carry a PhyloPic: it has the rank, or it is a collapsed tip with representatives to try.
+fn is_phylopic_candidate(tree_nodes: &Map<String, Value>, taxon_id: &str, rank: &str) -> bool {
+    node_has_rank(tree_nodes, taxon_id, rank) || has_representatives(tree_nodes, taxon_id)
+}
+
+/// Whether the node `taxon_id` lists representative taxa to try for a PhyloPic.
+fn has_representatives(tree_nodes: &Map<String, Value>, taxon_id: &str) -> bool {
+    tree_nodes
+        .get(taxon_id)
+        .and_then(|node| node.get("representatives"))
+        .and_then(Value::as_array)
+        .is_some_and(|taxa| !taxa.is_empty())
 }
 
 /// Whether the node `taxon_id` in `tree_nodes` has the rank `rank`.
@@ -589,12 +614,12 @@ fn add_credits(
 /// Grow the canvas by a strip below the tree, and draw the credit `lines` in it.
 ///
 /// The tree keeps its place at the top, so the strip never overlaps the tips or their labels.
+/// The credits wrap to the canvas width, and each wrapped row is drawn in the strip.
 fn add_footer(spec: &mut Value, lines: &BTreeSet<String>, credit_px: f64, color: &str) {
     let Some(tree_height) = spec.get("height").and_then(Value::as_f64) else {
         return;
     };
-    let canvas_height = tree_height + credit_px + 2.0 * CREDIT_INSET_PX;
-    spec["height"] = json!(canvas_height);
+    let width_px = spec.get("width").and_then(Value::as_f64);
     let text = format!(
         "{CREDIT_PREFIX}{}",
         lines
@@ -603,8 +628,20 @@ fn add_footer(spec: &mut Value, lines: &BTreeSet<String>, credit_px: f64, color:
             .collect::<Vec<_>>()
             .join("; ")
     );
-    let footer =
-        vec![json!({"x": CREDIT_INSET_PX, "y": canvas_height - CREDIT_INSET_PX, "text": text})];
+    let line_px = credit_px * CREDIT_LINE_SPACING;
+    let rows = wrap_credit_text(&text, width_px, credit_px);
+    spec["height"] = json!(tree_height + rows.len() as f64 * line_px + 2.0 * CREDIT_INSET_PX);
+    let footer: Vec<Value> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(row, line)| {
+            json!({
+                "x": CREDIT_INSET_PX,
+                "y": tree_height + CREDIT_INSET_PX + row as f64 * line_px,
+                "text": line
+            })
+        })
+        .collect();
     insert_layer(
         spec,
         DATA_CREDITS,
@@ -612,6 +649,43 @@ fn add_footer(spec: &mut Value, lines: &BTreeSet<String>, credit_px: f64, color:
         credit_mark(credit_px, color),
         usize::MAX,
     );
+}
+
+/// Largest number of glyphs that fit on one credit line of `width_px`, estimated from an average glyph width.
+///
+/// Returns `None` when there is no width to fit.
+fn credit_max_glyphs(width_px: Option<f64>, font_px: f64) -> Option<usize> {
+    let width = width_px?;
+    let usable_px = (width - 2.0 * CREDIT_INSET_PX).max(font_px);
+    Some((usable_px / (font_px * CREDIT_GLYPH_EM)).floor().max(1.0) as usize)
+}
+
+/// Split `text` into lines no wider than `width_px`, estimated from an average glyph width, breaking at spaces.
+///
+/// Without a width the text stays on one line. A word longer than a line is kept whole.
+fn wrap_credit_text(text: &str, width_px: Option<f64>, font_px: f64) -> Vec<String> {
+    let Some(max_glyphs) = credit_max_glyphs(width_px, font_px) else {
+        return vec![text.to_string()];
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let current_glyphs = current.chars().count();
+        let needed_glyphs = if current.is_empty() {
+            word.chars().count()
+        } else {
+            current_glyphs + 1 + word.chars().count()
+        };
+        if !current.is_empty() && needed_glyphs > max_glyphs {
+            lines.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    lines.push(current);
+    lines
 }
 
 /// Write the credit `lines` as rows of the `phylopicCredits` data, for a legend the caller draws.
@@ -993,7 +1067,7 @@ fn image_mark(data_name: &str) -> Value {
     })
 }
 
-/// Vega mark that draws the credit footer line.
+/// Vega mark that draws the credit footer rows.
 fn credit_mark(font_px: f64, color: &str) -> Value {
     json!({
         "type": "text",
@@ -1002,7 +1076,7 @@ fn credit_mark(font_px: f64, color: &str) -> Value {
             "x": {"field": "x"},
             "y": {"field": "y"},
             "text": {"field": "text"},
-            "baseline": {"value": "bottom"},
+            "baseline": {"value": "top"},
             "fontSize": {"value": font_px},
             "fill": {"value": color}
         }}
@@ -1019,6 +1093,49 @@ mod tests {
     fn credit_mark_fills_text_with_the_given_color() {
         let mark = credit_mark(9.0, "#abcdef");
         assert_eq!(mark["encode"]["enter"]["fill"]["value"], "#abcdef");
+        assert!(mark["encode"]["enter"].get("lineBreak").is_none());
+        assert!(mark["encode"]["enter"].get("limit").is_none());
+    }
+
+    #[test]
+    fn add_footer_draws_every_wrapped_credit_row() {
+        let mut spec = json!({"width": 300.0, "height": 100.0, "data": [], "marks": []});
+        let lines: BTreeSet<String> = (0..20)
+            .map(|n| format!("Contributor {n} (CC BY 4.0)"))
+            .collect();
+        add_footer(&mut spec, &lines, 9.0, "#000000");
+        let rows = spec["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|set| set["name"] == DATA_CREDITS)
+            .unwrap()["values"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(rows.len() > 1);
+        let line_px = 9.0 * CREDIT_LINE_SPACING;
+        for (row, value) in rows.iter().enumerate() {
+            let expected_y = 100.0 + CREDIT_INSET_PX + row as f64 * line_px;
+            assert!((value["y"].as_f64().unwrap() - expected_y).abs() < 1e-9);
+        }
+        let grown = 100.0 + rows.len() as f64 * line_px + 2.0 * CREDIT_INSET_PX;
+        assert!((spec["height"].as_f64().unwrap() - grown).abs() < 1e-9);
+    }
+
+    #[test]
+    fn wrap_credit_text_counts_the_rows_reserved_for_long_credits() {
+        let text = format!(
+            "Silhouettes via PhyloPic: {}",
+            "Contributor Name (CC BY 4.0); ".repeat(20).trim_end()
+        );
+        assert_eq!(wrap_credit_text(&text, None, 9.0), vec![text.clone()]);
+        assert_eq!(wrap_credit_text("short", Some(800.0), 9.0), vec!["short"]);
+        let lines = wrap_credit_text(&text, Some(300.0), 9.0);
+        assert!(lines.len() > 1);
+        let max_glyphs = credit_max_glyphs(Some(300.0), 9.0).unwrap();
+        assert!(lines.iter().all(|line| line.chars().count() <= max_glyphs));
+        assert_eq!(lines.join(" "), text);
     }
 
     /// Candidates at fractions `0.0, 0.1, ..., 0.9`, named `t0`, `t1`, ...
@@ -1087,6 +1204,13 @@ mod tests {
         let legacy = json!({"rank": "genus", "silhouette_color": "#F00"});
         let error = parse_phylopic_track(&legacy).unwrap_err();
         assert!(error.to_string().contains("renamed to color"));
+    }
+
+    #[test]
+    fn parse_phylopic_track_rejects_palette_key() {
+        let with_palette = json!({"rank": "genus", "palette": "viridis"});
+        let error = parse_phylopic_track(&with_palette).unwrap_err();
+        assert!(error.contains("does not take a palette"), "{error}");
     }
 
     #[test]
@@ -1279,6 +1403,24 @@ mod tests {
     }
 
     #[test]
+    fn ring_candidates_include_collapsed_tips_with_representatives_above_the_rank() {
+        let tree_nodes = json!({
+            "root": {"taxon_rank": "order", "scientific_name": "Carnivora", "children": {"f": {}, "g": {}, "c": {}}},
+            "f": {"taxon_rank": "family", "collapsed": true, "representatives": ["101"], "children": {}},
+            "g": {"taxon_rank": "family", "collapsed": true, "children": {}},
+            "c": {"taxon_rank": "genus", "scientific_name": "Canis", "children": {}},
+        });
+        let candidates = ring_candidates(
+            tree_nodes.as_object().unwrap(),
+            RingSpacing::Linear,
+            "genus",
+        )
+        .unwrap();
+        let ids: Vec<&str> = candidates.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["c", "f"]);
+    }
+
+    #[test]
     fn add_phylopics_draws_images_and_credit_footer() {
         let image = PhylopicImage {
             url: "https://images.phylopic.org/x.svg".to_string(),
@@ -1327,8 +1469,8 @@ mod tests {
             footer,
             "Silhouettes via PhyloPic: unknown contributor (CC0 1.0)"
         );
-        assert_eq!(spec["height"], json!(117.0));
-        assert_eq!(spec["data"][1]["values"][0]["y"], json!(113.0));
+        assert_eq!(spec["height"], json!(119.25));
+        assert_eq!(spec["data"][1]["values"][0]["y"], json!(104.0));
     }
 
     #[test]
@@ -1790,8 +1932,8 @@ mod tests {
     #[test]
     fn footer_credits_grow_the_canvas_below_the_tree() {
         let spec = credit_spec("CC0-1.0", CreditMode::Footer);
-        assert_eq!(spec["height"], json!(117.0));
-        assert_eq!(spec["data"][1]["values"][0]["y"], json!(113.0));
+        assert_eq!(spec["height"], json!(119.25));
+        assert_eq!(spec["data"][1]["values"][0]["y"], json!(104.0));
         assert_eq!(spec["marks"].as_array().unwrap().len(), 2);
     }
 
@@ -1807,7 +1949,7 @@ mod tests {
     #[test]
     fn required_credits_keep_images_that_need_credit() {
         let spec = credit_spec("CC BY 4.0", CreditMode::Required);
-        assert_eq!(spec["height"], json!(117.0));
+        assert_eq!(spec["height"], json!(119.25));
         let footer = spec["data"][1]["values"][0]["text"].as_str().unwrap();
         assert_eq!(footer, "Silhouettes via PhyloPic: Ada (CC BY 4.0)");
     }

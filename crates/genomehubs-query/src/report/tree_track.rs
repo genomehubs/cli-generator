@@ -11,20 +11,24 @@
 //! color as one cell. A phylopic track draws a silhouette on each node of a rank (see
 //! `tree_phylopic`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{json, Map, Value};
 
+use super::palette::Palette;
 use super::plot_spec::AxisMeta;
 use super::tree_bar_track::{
-    add_category_track, add_value_track, category_track_width, parse_category_track,
-    parse_value_track, value_track_width, CategoryTrack, TickSpec, ValueTrack,
+    add_category_track, add_value_track, category_track_width, parse_category_id,
+    parse_category_track, parse_value_track, value_track_width, CategoryTrack, TickSpec,
+    ValueTrack,
 };
 use super::tree_bars::{shows_gridlines, ValueBand};
+use super::tree_category::field_color;
 use super::tree_category::{append_to, insert_layer};
 use super::tree_dot::{band_centre, dot_mark, dot_row, max_radius_px};
 use super::tree_heatmap::{add_heatmap, parse_heatmap_track, HeatmapTrack};
 use super::tree_layout::{parse_bar_gap_px, TreeRenderOptions};
+use super::tree_phylopic::normalise_hex_color;
 use super::tree_phylopic::{add_phylopics, parse_phylopic_track, PhylopicTrack};
 use super::tree_ramp::colors_setting;
 use super::tree_stacked::{add_stacked, parse_stacked_track, StackedDisplay, StackedTrack};
@@ -87,11 +91,12 @@ pub struct BinaryTrack {
 /// Read the `tracks` tree option: a list of track objects, listed from the tips outward.
 ///
 /// Returns no tracks when `tracks` is absent or null. Each entry needs a `kind` of `"binary"`,
-/// `"stacked"`, `"heatmap"`, `"value"`, or `"category"`. `palette` supplies default colors for
-/// stacked fields, and the palette color of a value or category track is chosen by its position.
+/// `"stacked"`, `"heatmap"`, `"value"`, or `"category"`. `palette` supplies default colors; an
+/// entry may name its own `palette`, and the color of a value or category track is chosen by its
+/// position in the list.
 pub(super) fn parse_tree_tracks(
     tree: &Value,
-    palette: &[String],
+    palette: &Palette,
     theme: &TreeTheme,
 ) -> Result<Vec<TreeTrack>, String> {
     let Some(entries) = tree.get("tracks").filter(|tracks| !tracks.is_null()) else {
@@ -100,10 +105,17 @@ pub(super) fn parse_tree_tracks(
     let entries = entries
         .as_array()
         .ok_or("tracks must be a list of track objects")?;
-    let mut tracks: Vec<TreeTrack> = entries
+    let entries: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| !is_label_entry(entry))
+        .collect();
+    let tracks: Vec<TreeTrack> = entries
         .iter()
         .enumerate()
-        .map(|(index, entry)| parse_track(entry, index, palette, theme))
+        .map(|(index, entry)| {
+            let track_palette = track_palette(entry, palette)?;
+            parse_track(entry, index, entries.len(), &track_palette, theme)
+        })
         .collect::<Result<_, _>>()?;
     let phylopic_count = tracks
         .iter()
@@ -112,55 +124,238 @@ pub(super) fn parse_tree_tracks(
     if phylopic_count > 1 {
         return Err("only one phylopic track is supported per tree".to_string());
     }
-    resolve_tip_color_by(&mut tracks)?;
+    resolve_tip_color_by(&tracks)?;
     Ok(tracks)
 }
 
-/// The `(id, field)` of each category track, in list order; rejects a repeated id.
-fn category_ids_and_fields(tracks: &[TreeTrack]) -> Result<Vec<(String, String)>, String> {
-    let mut ids_and_fields: Vec<(String, String)> = Vec::new();
+/// Where a `"label"` track sits among the tips and how it draws tip names.
+///
+/// The label band sits outward of the `tracks_before` tip tracks listed before it, and the value
+/// band sits just inward of the label (see `tree_bands`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LabelSlot {
+    /// Tip tracks listed before the label, which sit between the tips and the label.
+    pub tracks_before: usize,
+    /// Label band width in pixels; `None` fits the band to the longest kept label.
+    pub width_px: Option<f64>,
+    /// Text alignment within the band for `"rect"` layouts; `None` keeps left.
+    pub align: Option<LabelAlign>,
+    /// Font size in pixels for tip labels; `None` keeps the layout's size.
+    pub font_size_px: Option<f64>,
+    /// Id of the category track whose color fills each tip's label; `None` keeps the default text color.
+    pub tip_color_by: Option<String>,
+}
+
+/// Text alignment of a label track's names within its band.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LabelAlign {
+    /// Names start at the band's inner edge.
+    Left,
+    /// Names end at the band's outer edge.
+    Right,
+}
+
+/// Whether `entry` is a `"label"` track, which [`parse_label_slot`] reads instead of a tip track.
+fn is_label_entry(entry: &Value) -> bool {
+    entry.get("kind").and_then(Value::as_str) == Some("label")
+}
+
+/// Read the optional `"label"` track of `tree`: where it sits among the tracks and how it draws tip names.
+///
+/// At most one is allowed. Its `tip_color_by` must name the id of a category track.
+pub(super) fn parse_label_slot(tree: &Value) -> Result<Option<LabelSlot>, String> {
+    let Some(entries) = tree.get("tracks").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let mut slot: Option<LabelSlot> = None;
+    let mut tip_tracks_seen = 0;
+    for entry in entries {
+        if !is_label_entry(entry) {
+            tip_tracks_seen += 1;
+            continue;
+        }
+        if slot.is_some() {
+            return Err("only one label track is supported per tree".to_string());
+        }
+        slot = Some(parse_label_entry(entry, tip_tracks_seen)?);
+    }
+    let Some(slot) = slot else {
+        return Ok(None);
+    };
+    check_label_color_by(entries, &slot)?;
+    Ok(Some(slot))
+}
+
+/// Read one `"label"` entry, which follows `tracks_before` tip tracks.
+fn parse_label_entry(entry: &Value, tracks_before: usize) -> Result<LabelSlot, String> {
+    let align = match entry.get("align") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) if name == "left" => Some(LabelAlign::Left),
+        Some(Value::String(name)) if name == "right" => Some(LabelAlign::Right),
+        Some(other) => {
+            return Err(format!(
+                "label align must be \"left\" or \"right\", got {other}"
+            ))
+        }
+    };
+    let tip_color_by = match entry.get("tip_color_by") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+        Some(other) => {
+            return Err(format!(
+                "label tip_color_by must be the id of a category track, got {other}"
+            ))
+        }
+    };
+    Ok(LabelSlot {
+        tracks_before,
+        width_px: optional_positive(entry, "width_px")?,
+        align,
+        font_size_px: optional_positive(entry, "font_size_px")?,
+        tip_color_by,
+    })
+}
+
+/// A positive number under `key`, or `None` when it is absent or null.
+fn optional_positive(entry: &Value, key: &str) -> Result<Option<f64>, String> {
+    match entry.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_f64()
+            .filter(|number| number.is_finite() && *number > 0.0)
+            .map(Some)
+            .ok_or_else(|| format!("label {key} must be a positive number, got {value}")),
+    }
+}
+
+/// Reject a label `tip_color_by` that names no category track, so a typo fails loudly.
+fn check_label_color_by(entries: &[Value], slot: &LabelSlot) -> Result<(), String> {
+    let Some(id) = slot.tip_color_by.as_deref() else {
+        return Ok(());
+    };
+    let known = raw_category_ids(entries)?;
+    if known.iter().any(|known_id| known_id == id) {
+        return Ok(());
+    }
+    Err(format!(
+        "label tip_color_by \"{id}\" must be the id of a category track"
+    ))
+}
+
+/// The id of each category entry in the raw `entries`, in list order.
+fn raw_category_ids(entries: &[Value]) -> Result<Vec<String>, String> {
+    entries
+        .iter()
+        .filter(|entry| entry.get("kind").and_then(Value::as_str) == Some("category"))
+        .map(|entry| {
+            let field = entry_field(entry)
+                .filter(|field| !field.is_empty())
+                .ok_or("category track needs a non-empty \"field\"")?;
+            parse_category_id(entry, field)
+        })
+        .collect()
+}
+
+/// Each leaf's category color for the label track's `tip_color_by` id, keyed by taxon id.
+///
+/// Every leaf is listed: one without a category color takes `text_color`.
+pub(super) fn label_tip_colors(
+    tree_nodes: &Map<String, Value>,
+    leaves: &[&str],
+    id: &str,
+    text_color: &str,
+) -> HashMap<String, String> {
+    leaves
+        .iter()
+        .map(|taxon_id| {
+            let color = field_color(tree_nodes, taxon_id, id)
+                .and_then(normalise_hex_color)
+                .unwrap_or_else(|| text_color.to_string());
+            ((*taxon_id).to_string(), color)
+        })
+        .collect()
+}
+
+/// Label colour for each leaf when a label track sets `tip_color_by`; empty otherwise.
+pub(super) fn label_colors(
+    slot: Option<&LabelSlot>,
+    tree_nodes: &Map<String, Value>,
+    leaves: &[&str],
+    text_color: &str,
+) -> HashMap<String, String> {
+    match slot.and_then(|slot| slot.tip_color_by.as_deref()) {
+        Some(id) => label_tip_colors(tree_nodes, leaves, id, text_color),
+        None => HashMap::new(),
+    }
+}
+
+/// The id of each category track, in list order; rejects a repeated id.
+fn category_ids(tracks: &[TreeTrack]) -> Result<Vec<String>, String> {
+    let mut ids: Vec<String> = Vec::new();
     for track in tracks {
         let TreeTrack::Category(category) = track else {
             continue;
         };
-        if ids_and_fields.iter().any(|(id, _)| *id == category.id) {
+        if ids.contains(&category.id) {
             return Err(format!(
                 "category track id \"{}\" is used by more than one category track",
                 category.id
             ));
         }
-        ids_and_fields.push((category.id.clone(), category.field.clone()));
+        ids.push(category.id.clone());
     }
-    Ok(ids_and_fields)
+    Ok(ids)
 }
 
-/// Point each phylopic `tip_color_by` at the field of the category track whose id it names.
+/// A category track's `(id, field, palette)` read from the raw `tree` config, in list order.
 ///
-/// Rejects a `tip_color_by` that names no category id, so a typo fails loudly.
-fn resolve_tip_color_by(tracks: &mut [TreeTrack]) -> Result<(), String> {
-    let ids_and_fields = category_ids_and_fields(tracks)?;
-    for track in tracks.iter_mut() {
+/// Each category track colors its cells from its own palette, stored under its `id`, so two
+/// tracks on one field keep separate colors. The fields and ids here match the parsed tracks.
+pub(super) fn category_track_palettes(
+    tree: &Value,
+    report: &Palette,
+) -> Result<Vec<(String, String, Palette)>, String> {
+    let Some(entries) = tree.get("tracks").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    entries
+        .iter()
+        .filter(|entry| entry.get("kind").and_then(Value::as_str) == Some("category"))
+        .map(|entry| {
+            let field = entry_field(entry)
+                .filter(|field| !field.is_empty())
+                .ok_or("category track needs a non-empty \"field\"")?;
+            let id = parse_category_id(entry, field)?;
+            Ok((id, field.to_string(), track_palette(entry, report)?))
+        })
+        .collect()
+}
+
+/// Check that each phylopic `tip_color_by` names the id of a category track, so a typo fails loudly.
+fn resolve_tip_color_by(tracks: &[TreeTrack]) -> Result<(), String> {
+    let ids = category_ids(tracks)?;
+    for track in tracks {
         let TreeTrack::Phylopic(phylopic) = track else {
             continue;
         };
         let Some(id) = phylopic.tip_color_by.as_deref() else {
             continue;
         };
-        let Some((_, field)) = ids_and_fields.iter().find(|(known, _)| known == id) else {
+        if !ids.iter().any(|known| known == id) {
             return Err(format!(
                 "phylopic tip_color_by \"{id}\" must be the id of a category track"
             ));
-        };
-        phylopic.tip_color_by = Some(field.clone());
+        }
     }
     Ok(())
 }
 
-/// Read one entry of `tracks` at position `index`, dispatching on its `kind`.
+/// Read one entry of `tracks` at position `index` of `count`, dispatching on its `kind`.
 fn parse_track(
     entry: &Value,
     index: usize,
-    palette: &[String],
+    count: usize,
+    palette: &Palette,
     theme: &TreeTheme,
 ) -> Result<TreeTrack, String> {
     if let Some(kind) = entry
@@ -171,17 +366,13 @@ fn parse_track(
         reject_value_only_keys(entry, kind)?;
     }
     match entry.get("kind").and_then(Value::as_str) {
-        Some("binary") => parse_binary_track(entry, theme).map(TreeTrack::Binary),
+        Some("binary") => parse_binary_track(entry, palette, theme).map(TreeTrack::Binary),
         Some("stacked") => parse_stacked_track(entry, palette).map(TreeTrack::Stacked),
-        Some("heatmap") => parse_heatmap_track(entry).map(TreeTrack::Heatmap),
-        Some("value") => {
-            parse_value_track(entry, &palette_color(palette, index, &theme.default_bar))
-                .map(|track| TreeTrack::Value(Box::new(track)))
-        }
-        Some("category") => {
-            parse_category_track(entry, &palette_color(palette, index, &theme.default_bar))
-                .map(TreeTrack::Category)
-        }
+        Some("heatmap") => parse_heatmap_track(entry, palette).map(TreeTrack::Heatmap),
+        Some("value") => parse_value_track(entry, &palette_color(palette, index, count))
+            .map(|track| TreeTrack::Value(Box::new(track))),
+        Some("category") => parse_category_track(entry, &palette_color(palette, index, count))
+            .map(TreeTrack::Category),
         Some("phylopic") => parse_phylopic_track(entry).map(TreeTrack::Phylopic),
         Some(other) => Err(format!(
             "unknown track kind \"{other}\", expected \"binary\", \"stacked\", \"heatmap\", \"value\", \"category\", or \"phylopic\""
@@ -208,12 +399,17 @@ fn reject_value_only_keys(entry: &Value, kind: &str) -> Result<(), String> {
     }
 }
 
-/// Palette color for the track at `index`, cycling through `palette`, or `fallback` when empty.
-fn palette_color(palette: &[String], index: usize, fallback: &str) -> String {
-    if palette.is_empty() {
-        return fallback.to_string();
+/// The palette for one track: its own `palette` key when present, otherwise the report palette.
+fn track_palette(entry: &Value, report: &Palette) -> Result<Palette, String> {
+    match entry.get("palette") {
+        None => Ok(report.clone()),
+        Some(setting) => Palette::parse(Some(setting)),
     }
-    palette[index % palette.len()].clone()
+}
+
+/// Palette color for the track at `index` of `count`, spread evenly across the palette.
+fn palette_color(palette: &Palette, index: usize, count: usize) -> String {
+    palette.colors(count)[index].clone()
 }
 
 /// Attribute names read by a `tracks` list, in list order with repeats.
@@ -266,11 +462,18 @@ pub(super) fn entry_field(entry: &Value) -> Option<&str> {
 }
 
 /// Read a binary track: a required `field`, optional `colors` as `[present, absent]`, and `width_px`.
-pub(super) fn parse_binary_track(config: &Value, theme: &TreeTheme) -> Result<BinaryTrack, String> {
+///
+/// Without `colors`, a track that names its own `palette` uses that palette's first two colors;
+/// otherwise the theme's present and absent colors apply.
+pub(super) fn parse_binary_track(
+    config: &Value,
+    palette: &Palette,
+    theme: &TreeTheme,
+) -> Result<BinaryTrack, String> {
     let field = entry_field(config)
         .filter(|field| !field.is_empty())
         .ok_or("binary track needs a non-empty \"field\"")?;
-    let (present_color, absent_color) = parse_colors(config, theme)?;
+    let (present_color, absent_color) = parse_colors(config, palette, theme)?;
     Ok(BinaryTrack {
         field: field.to_string(),
         width_px: parse_width_px(config, "binary track")?,
@@ -293,12 +496,18 @@ fn parse_binary_display(config: &Value) -> Result<BinaryDisplay, String> {
     }
 }
 
-/// Read `colors` as a list of exactly two color strings, defaulting to the theme's present and absent colors.
+/// Read `colors` as a list of exactly two color strings.
 ///
-/// The legacy `colours` key is still accepted.
-fn parse_colors(config: &Value, theme: &TreeTheme) -> Result<(String, String), String> {
+/// Without `colors`, a track with its own `palette` takes that palette's first two colors, and
+/// other tracks take the theme's present and absent colors. The legacy `colours` key is still
+/// accepted.
+fn parse_colors(
+    config: &Value,
+    palette: &Palette,
+    theme: &TreeTheme,
+) -> Result<(String, String), String> {
     let Some(colors) = colors_setting(config).filter(|colors| !colors.is_null()) else {
-        return Ok((theme.present.clone(), theme.absent.clone()));
+        return Ok(default_binary_colors(config, palette, theme));
     };
     let pair = colors.as_array().and_then(|list| match list.as_slice() {
         [present, absent] => Some((present.as_str()?, absent.as_str()?)),
@@ -306,6 +515,18 @@ fn parse_colors(config: &Value, theme: &TreeTheme) -> Result<(String, String), S
     });
     pair.map(|(present, absent)| (present.to_string(), absent.to_string()))
         .ok_or_else(|| "binary track colors must be a list of two color strings".to_string())
+}
+
+/// The present and absent colors of a binary track that gives no `colors`.
+fn default_binary_colors(config: &Value, palette: &Palette, theme: &TreeTheme) -> (String, String) {
+    let names_palette = config
+        .get("palette")
+        .is_some_and(|setting| !setting.is_null());
+    if !names_palette {
+        return (theme.present.clone(), theme.absent.clone());
+    }
+    let pair = palette.colors(2);
+    (pair[0].clone(), pair[1].clone())
 }
 
 /// Read a track's `width_px`, which defaults to `DEFAULT_TRACK_WIDTH_PX` and must be positive.
@@ -615,8 +836,8 @@ mod tests {
         }
     }
 
-    fn palette() -> Vec<String> {
-        vec!["#aaaaaa".to_string()]
+    fn palette() -> Palette {
+        Palette::parse(Some(&json!(["#aaaaaa"]))).unwrap()
     }
 
     fn parse(tree: Value) -> Result<Vec<TreeTrack>, String> {
@@ -717,19 +938,25 @@ mod tests {
 
     #[test]
     fn parse_binary_track_requires_a_non_empty_field() {
-        assert!(parse_binary_track(&json!({"width_px": 8}), &TreeTheme::light()).is_err());
-        assert!(parse_binary_track(&json!({"field": ""}), &TreeTheme::light()).is_err());
+        let palette = Palette::category10();
+        assert!(
+            parse_binary_track(&json!({"width_px": 8}), &palette, &TreeTheme::light()).is_err()
+        );
+        assert!(parse_binary_track(&json!({"field": ""}), &palette, &TreeTheme::light()).is_err());
     }
 
     #[test]
     fn parse_binary_track_rejects_non_positive_width() {
+        let palette = Palette::category10();
         assert!(parse_binary_track(
             &json!({"field": "genome_size", "width_px": 0}),
+            &palette,
             &TreeTheme::light()
         )
         .is_err());
         assert!(parse_binary_track(
             &json!({"field": "genome_size", "width_px": -3}),
+            &palette,
             &TreeTheme::light()
         )
         .is_err());
@@ -737,8 +964,12 @@ mod tests {
 
     #[test]
     fn parse_binary_track_applies_defaults_when_only_field_is_given() {
-        let parsed =
-            parse_binary_track(&json!({"field": "genome_size"}), &TreeTheme::light()).unwrap();
+        let parsed = parse_binary_track(
+            &json!({"field": "genome_size"}),
+            &Palette::category10(),
+            &TreeTheme::light(),
+        )
+        .unwrap();
         let theme = TreeTheme::light();
         assert_eq!(parsed.field, "genome_size");
         assert_eq!(parsed.width_px, DEFAULT_TRACK_WIDTH_PX);
@@ -750,6 +981,7 @@ mod tests {
     fn parse_binary_track_reads_colors_and_width() {
         let parsed = parse_binary_track(
             &json!({"field": "genome_size", "width_px": 9.5, "colors": ["#000000", "#ffffff"]}),
+            &Palette::category10(),
             &TreeTheme::light(),
         )
         .unwrap();
@@ -761,20 +993,49 @@ mod tests {
     #[test]
     fn parse_binary_track_defaults_follow_the_theme() {
         let dark = TreeTheme::dark();
-        let parsed = parse_binary_track(&json!({"field": "genome_size"}), &dark).unwrap();
+        let parsed = parse_binary_track(
+            &json!({"field": "genome_size"}),
+            &Palette::category10(),
+            &dark,
+        )
+        .unwrap();
         assert_eq!(parsed.present_color, dark.present);
         assert_eq!(parsed.absent_color, dark.absent);
     }
 
     #[test]
+    fn parse_binary_track_with_its_own_palette_uses_the_first_two_colors() {
+        let report = Palette::parse(Some(&json!("viridis"))).unwrap();
+        let parsed = parse_binary_track(
+            &json!({"field": "genome_size", "palette": "set1"}),
+            &Palette::parse(Some(&json!("set1"))).unwrap(),
+            &TreeTheme::light(),
+        )
+        .unwrap();
+        assert_eq!(parsed.present_color, "#e41a1c");
+        assert_eq!(parsed.absent_color, "#377eb8");
+        let explicit = parse_binary_track(
+            &json!({"field": "genome_size", "palette": "set1", "colors": ["#000000", "#ffffff"]}),
+            &report,
+            &TreeTheme::light(),
+        )
+        .unwrap();
+        assert_eq!(explicit.present_color, "#000000");
+        assert_eq!(explicit.absent_color, "#ffffff");
+    }
+
+    #[test]
     fn parse_binary_track_rejects_colors_that_are_not_two_strings() {
+        let palette = Palette::category10();
         assert!(parse_binary_track(
             &json!({"field": "a", "colors": ["#000000"]}),
+            &palette,
             &TreeTheme::light()
         )
         .is_err());
         assert!(parse_binary_track(
             &json!({"field": "a", "colors": [1, 2]}),
+            &palette,
             &TreeTheme::light()
         )
         .is_err());
@@ -1051,7 +1312,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_tree_tracks_resolves_tip_color_by_to_the_category_field() {
+    fn parse_tree_tracks_keeps_tip_color_by_as_the_category_id() {
         let parsed = parse(json!({"tracks": [
             {"kind": "category", "id": "order_band", "field": "order"},
             {"kind": "phylopic", "rank": "genus", "tip_color_by": "order_band"}
@@ -1060,7 +1321,28 @@ mod tests {
         let TreeTrack::Phylopic(phylopic) = &parsed[1] else {
             panic!("expected a phylopic track");
         };
-        assert_eq!(phylopic.tip_color_by.as_deref(), Some("order"));
+        assert_eq!(phylopic.tip_color_by.as_deref(), Some("order_band"));
+    }
+
+    #[test]
+    fn category_track_palettes_use_each_tracks_own_palette_under_its_id() {
+        let tree = json!({"tracks": [
+            {"kind": "category", "id": "order_band", "field": "order", "palette": "viridis"},
+            {"kind": "category", "field": "order"},
+            {"kind": "binary", "field": "assembly"}
+        ]});
+        let report = Palette::parse(None).unwrap();
+        let viridis = Palette::parse(Some(&json!("viridis"))).unwrap();
+
+        let palettes = category_track_palettes(&tree, &report).unwrap();
+
+        assert_eq!(
+            palettes,
+            vec![
+                ("order_band".to_string(), "order".to_string(), viridis),
+                ("order".to_string(), "order".to_string(), report),
+            ]
+        );
     }
 
     #[test]
@@ -1084,6 +1366,31 @@ mod tests {
             {"kind": "phylopic", "rank": "genus", "tip_color_by": "order"}
         ]});
         assert!(parse(field_not_id).is_err());
+    }
+
+    #[test]
+    fn parse_label_slot_reads_its_position_and_options() {
+        let tree = json!({"tracks": [
+            {"kind": "category", "id": "order_band", "field": "order"},
+            {"kind": "label", "width_px": 80, "font_size_px": 9, "align": "right", "tip_color_by": "order_band"},
+            {"kind": "value", "field": "genome_size"}
+        ]});
+        let slot = parse_label_slot(&tree).unwrap().unwrap();
+        assert_eq!(slot.tracks_before, 1);
+        assert_eq!(slot.width_px, Some(80.0));
+        assert_eq!(slot.font_size_px, Some(9.0));
+        assert_eq!(slot.align, Some(LabelAlign::Right));
+        assert_eq!(slot.tip_color_by.as_deref(), Some("order_band"));
+    }
+
+    #[test]
+    fn parse_label_slot_rejects_a_second_label_and_unknown_colour_or_align() {
+        let two_labels = json!({"tracks": [{"kind": "label"}, {"kind": "label"}]});
+        assert!(parse_label_slot(&two_labels).is_err());
+        let unknown_colour = json!({"tracks": [{"kind": "label", "tip_color_by": "order"}]});
+        assert!(parse_label_slot(&unknown_colour).is_err());
+        let bad_align = json!({"tracks": [{"kind": "label", "align": "centre"}]});
+        assert!(parse_label_slot(&bad_align).is_err());
     }
 
     #[test]
@@ -1278,6 +1585,7 @@ mod tests {
     fn span_tracks() -> Vec<TreeTrack> {
         let binary = parse_binary_track(
             &json!({"field": "assembly_span", "width_px": 12.0}),
+            &Palette::category10(),
             &TreeTheme::light(),
         );
         vec![TreeTrack::Binary(binary.unwrap())]

@@ -17,6 +17,10 @@ const PARENT_CHUNK: usize = 100;
 const CATEGORY_VALUE_LIMIT: usize = 100;
 /// Attribute types with a numeric `<type>_value` field.
 const NUMERIC_TYPES: [&str; 5] = ["long", "integer", "float", "double", "half_float"];
+/// Representative taxa kept per collapsed tip for PhyloPic lookup.
+pub(super) const REPRESENTATIVES_PER_TIP: usize = 3;
+/// Direct children, in taxon id order, from which representatives are spread.
+const REPRESENTATIVE_WINDOW: usize = 30;
 
 /// An attribute whose direct children are summarised for each collapsed tip.
 #[derive(Debug, Clone, PartialEq)]
@@ -262,6 +266,81 @@ pub(super) async fn fetch_child_summaries(
     Ok((summaries, took))
 }
 
+/// Build one request that samples the first taxon ids of each `parent`'s direct children.
+pub(super) fn representative_body(parents: &[String]) -> Value {
+    json!({
+        "size": 0,
+        "query": { "terms": { "parent": parents } },
+        "aggs": {
+            "by_parent": {
+                "terms": { "field": "parent", "size": parents.len() },
+                "aggs": {
+                    "sample": {
+                        "top_hits": {
+                            "size": REPRESENTATIVE_WINDOW,
+                            "sort": [{ "taxon_id": "asc" }],
+                            "_source": ["taxon_id"]
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Read each parent's sampled child taxon ids, in the order the request returned them.
+pub(super) fn parse_representatives(response: &Value) -> HashMap<String, Vec<String>> {
+    let buckets = response
+        .pointer("/aggregations/by_parent/buckets")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    buckets
+        .iter()
+        .filter_map(|bucket| {
+            let parent = bucket.get("key")?.as_str()?;
+            let hits = bucket.pointer("/sample/hits/hits")?.as_array()?;
+            let taxa: Vec<String> = hits
+                .iter()
+                .filter_map(|hit| hit.pointer("/_source/taxon_id")?.as_str())
+                .map(str::to_string)
+                .collect();
+            (!taxa.is_empty()).then(|| (parent.to_string(), taxa))
+        })
+        .collect()
+}
+
+/// Pick up to `count` ids evenly spaced through `sorted_ids`, so they span the children's id range.
+pub(super) fn spread_picks(sorted_ids: &[String], count: usize) -> Vec<String> {
+    if sorted_ids.len() <= count {
+        return sorted_ids.to_vec();
+    }
+    (0..count)
+        .map(|index| sorted_ids[index * sorted_ids.len() / count].clone())
+        .collect()
+}
+
+/// Choose representative taxa for each collapsed tip from its direct children, in batched requests.
+///
+/// Returns the representatives keyed by tip id, and the summed ES time in ms.
+pub(super) async fn fetch_representatives(
+    state: &AppState,
+    index: &str,
+    parents: &[String],
+) -> Result<(HashMap<String, Vec<String>>, u64), String> {
+    let mut representatives = HashMap::new();
+    let mut took = 0;
+    for chunk in parents.chunks(PARENT_CHUNK) {
+        let body = representative_body(chunk);
+        let resp = es_client::execute_search(&state.client, &state.es_base, index, &body).await?;
+        took += resp.get("took").and_then(Value::as_u64).unwrap_or(0);
+        for (parent, taxa) in parse_representatives(&resp) {
+            representatives.insert(parent, spread_picks(&taxa, REPRESENTATIVES_PER_TIP));
+        }
+    }
+    Ok((representatives, took))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,5 +443,38 @@ mod tests {
             Some("attributes.float_value")
         );
         assert_eq!(numeric_value_path("date"), None);
+    }
+
+    #[test]
+    fn spread_picks_takes_evenly_spaced_ids_from_the_window() {
+        let ids: Vec<String> = (1..=9).map(|n| n.to_string()).collect();
+        assert_eq!(spread_picks(&ids, 3), vec!["1", "4", "7"]);
+    }
+
+    #[test]
+    fn spread_picks_keeps_all_ids_when_few_children() {
+        let ids = vec!["5".to_string(), "9".to_string()];
+        assert_eq!(spread_picks(&ids, 3), ids);
+    }
+
+    #[test]
+    fn parse_representatives_reads_sampled_taxon_ids_per_parent() {
+        let response = json!({
+            "aggregations": { "by_parent": { "buckets": [{
+                "key": "42",
+                "doc_count": 4,
+                "sample": { "hits": { "hits": [
+                    {"_source": {"taxon_id": "101"}},
+                    {"_source": {"taxon_id": "102"}}
+                ]}}
+            }, {
+                "key": "43",
+                "doc_count": 0,
+                "sample": { "hits": { "hits": [] } }
+            }]}}
+        });
+        let parsed = parse_representatives(&response);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed["42"], vec!["101", "102"]);
     }
 }

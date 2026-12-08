@@ -1,0 +1,417 @@
+# Annotated example: tree report
+#
+# Based on examples/report/tree-query-leps.json, with the report spec added
+# under `report:` so the file is self-contained.
+#
+# Sections:
+#   query   - which taxa to fetch (passed to the search API)
+#   params  - taxonomy and other request parameters
+#   report  - report-level data options (how the tree is built and collapsed)
+#   display - rendering options; `display.tree` controls the tree itself
+#
+# Conventions used below:
+#   [track]    the option can be set on an individual track in display.tree.tracks
+#   [tree]     the option applies to the whole tree and cannot be set per track
+#   Enumerated values are listed as "a" | "b" | ...; the first is the default
+#   where one is stated.
+#
+# Colors: `color` is canonical. `colour` is accepted as a legacy alias on
+# every track kind that takes a color. Hex values are written "#rrggbb".
+
+# ---------------------------------------------------------------------------
+# QUERY: which taxa the tree is built from
+# ---------------------------------------------------------------------------
+query:
+  # Search index. For trees this must be "taxon".
+  index: taxon
+
+  # Root taxa of the tree, by name or ID. Multiple roots are allowed.
+  taxa:
+    - lepidoptera
+
+  # How the taxa filter is applied:
+  #   "tree"  - include the root taxa and all their descendants
+  #   "name"  - only the named taxa
+  taxon_filter_type: tree
+
+  # Lowest rank included in the tree; tips are taxa at this rank.
+  # Examples: "species", "genus", "family", "superfamily".
+  rank: family
+
+# ---------------------------------------------------------------------------
+# PARAMS: request-level settings
+# ---------------------------------------------------------------------------
+params:
+  # Taxonomy used to resolve names and build the hierarchy.
+  #   "ncbi" | "gbif" (as supported by the deployment)
+  taxonomy: ncbi
+
+# ---------------------------------------------------------------------------
+# REPORT: report-level data options
+# ---------------------------------------------------------------------------
+report:
+  # Report type. For this file it must be "tree".
+  report: tree
+
+  # Axes are optional for trees; no `x` axis is required. Only entries with
+  # `position: y` contribute metrics (read by value tracks); other positions
+  # are ignored. Omit `axes` when the tree draws only count and category tracks,
+  # as in this example. Object form only, for example:
+  # axes:
+  #   - position: y
+  #     field: genome_size
+
+  # Default rank at which descendant counts are taken for count-based bands.
+  #   Required when a track draws counts and does not set its own `count_rank`
+  #   (see the per-track `count_rank` option in the tracks section).
+  #   Any rank name, e.g. "species", "genus".
+  #   The report-level rank is read from the node field `descendant_count`.
+  count_rank: species
+
+  # Collapse monotypic nodes (a node with a single child) into their child.
+  #   true  (default for large trees) | false
+  collapse_monotypic: true
+
+  # Maximum number of leaves drawn before large clades are collapsed.
+  #   Integer > 0. Default: 400. Capped at the hard node limit (100,000).
+  #   Clades are expanded largest first until this target is reached.
+  #   Collapsed clades show a summary of their values, see
+  #   display.tree.tracks: `collapsed_values`.
+  # tree_threshold: 400
+
+# ---------------------------------------------------------------------------
+# DISPLAY: rendering options
+# ---------------------------------------------------------------------------
+display:
+  # ---- Canvas --------------------------------------------------------------
+  # Canvas size in pixels. Both are integers; defaults are set by the layout.
+  width: 1800
+  height: 1800
+
+  # Base font size in pixels for text outside the tree (title, legend).
+  font_size: 24
+
+  # ---- Tree ----------------------------------------------------------------
+  tree:
+    # ==== LAYOUT [tree] ======================================================
+
+    # Layout style:
+    #   "rect"   - rectangular, root at left, tips at right (default)
+    #   "circ"   - circular fan, tips arranged around an arc
+    #   "radial" - circular with branches radiating from the centre
+    #   "ring"   - sunburst, one ring per hop from the root; branch lengths ignored
+    tree_style: circ
+
+    # Arc span in degrees for "circ", "radial", and "ring".
+    #   0 < value <= 360. Default: 360.
+    total_angle: 330
+
+    # Angle in degrees of the first tip, clockwise from 3 o'clock.
+    #   Default: -90 (12 o'clock). Only for "circ", "radial", "ring".
+    start_angle: 90
+
+    # Tip placement for "rect", "circ", and "radial":
+    #   "none"       - branch lengths set depth (default)
+    #   "tips"       - ignore branch lengths; all tips align
+    #   "ultrametric"- keep branch lengths; extend terminal branches to align tips
+    #   "labels"     - keep branch lengths; align labels in a column with dotted leaders
+    tip_alignment: labels
+
+    # Rotation of labels for "circ", "radial", "ring":
+    #   "flip"       - left-half labels turned to stay upright (default)
+    #   "continuous" - labels read outward all the way round
+    label_orientation: continuous
+
+    # Order of tip-side bands, from the tips outward:
+    #   ["label", "value"] - labels at the tips (default)
+    #   ["value", "label"] - values at the tips, labels in a column beyond them
+    # Applies to "rect", "circ", and "radial".
+    # band_order: ["label", "value"]
+
+    # ==== LABELS [tree] ======================================================
+
+    # Tip label font size in pixels, shared by every label.
+    #   Set at most one of font_size and font_scale. Default: fitted to layout.
+    font_size: 16
+
+    # Tip label font size as a share of the shorter canvas side.
+    #   Set at most one of font_size and font_scale.
+    # font_scale: 0.01
+
+    # Multiplier on every tree font size (labels, tick labels, legend, ring
+    # labels, credit footer). Applied after font_size/font_scale, so one value
+    # rescales all text. Default: 1.
+    text_scale: 1
+
+    # Font size in pixels for axis tick labels on value and stacked tracks.
+    # Default: 11.
+    axis_font_size: 11
+
+    # Font size in pixels for legend labels. The legend title is one pixel
+    # larger. Default: 11.
+    legend_font_size: 11
+
+    # Maximum width of tip labels in pixels; longer labels are truncated with
+    # an ellipsis. 0 hides tip labels. Default: fitted to layout (up to half
+    # the canvas for "rect"; a quarter of the radius for circular layouts).
+    tip_label_width: 120
+
+    # Draw the scientific name of each internal node along its branch.
+    #   true | false (default). Works for "rect", "circ", "radial"; "ring"
+    #   always names internal nodes.
+    internal_labels: true
+
+    # Font size in pixels for internal node names, times text_scale.
+    # Default: the tip label size.
+    internal_font_size: 14
+
+    # Draw internal node names whole, even when they overhang their branch.
+    #   true | false (default: false, truncates to fit)
+    internal_full_names: true
+
+    # ==== BRANCHES AND GRIDLINES [tree] ======================================
+
+    # Stroke width in pixels of the branch lines (not the dotted tip leaders).
+    #   Default: 1. 0 hides the branches.
+    line_thickness_px: 2
+
+    # Stroke width in pixels of the tip leader lines that join tips to labels.
+    #   Default: 1. Colour comes from the `leader` theme role.
+    leader_width_px: 1
+
+    # Dash pattern of the tip leader lines, as a list of on/off lengths in pixels.
+    #   Default: [2, 3]. [] draws solid lines. Entries must be non-negative and
+    #   at least one must be positive.
+    leader_dasharray: [2, 3]
+
+    # Gridline stroke width in pixels for value and stacked tracks.
+    #   Default: 0.5. 0 draws no visible lines.
+    gridline_width_px: 0.5
+
+    # Hide source color bars on tree nodes.
+    #   true | false (default)
+    hide_source_colors: false
+
+    # Hide ancestral value bars (show only direct and descendant values).
+    #   true | false (default)
+    hide_ancestral_bars: false
+
+    # ==== COLOR THEME [tree] =================================================
+
+    # Color theme. Either a preset name or an object.
+    #   "light" (default) | "dark"
+    #   Object form: { preset: "light" | "dark", <role>: "#rrggbb", ... }
+    #   The per-role keys override individual colors of the preset.
+    theme: light
+
+    # ==== VALUE BAND [tree] ==================================================
+    # The default value band drawn beside the tips. Value tracks (below) draw
+    # their own value band and take their own `display`; this key sets the
+    # default used by the legacy value band only.
+    #
+    # NOTE: the interaction between this key and value tracks should be
+    # confirmed before relying on both at once.
+
+    # Value band style:
+    #   "bar"  - a bar per tip with error whiskers (default)
+    #   "arc"  - a wedge per tip with error whiskers; circular layouts only.
+    #            Falls back to "bar" on "rect".
+    #   "ramp" - a color tile per tip on a light-to-dark scale, with a legend
+    #   "none" - no value band
+    value_display: arc
+
+    # Gap in pixels between adjacent bars or arcs. 0 fills the row; 1 leaves a
+    # one-pixel gap. Default: fill 60% of the row.
+    bar_gap_px: 2
+
+    # Hide error bars on value bars. Same as error_bar_width: 0.
+    #   true | false (default)
+    hide_error_bars: true
+
+    # Length in pixels of the min and max markers on value bar error bars.
+    #   0 draws none, 1 a bare line, unset keeps markers as tall as the bar.
+    # error_bar_width: 0
+
+    # Two-color ramp for "ramp" tiles and heatmaps: an object with `colors`,
+    # or an array of two hex colors (low, high).
+    # ramp:
+    #   colors: ["#ffffff", "#000000"]
+
+    # ==== CATEGORY AXIS [tree] ===============================================
+
+    # How the category axis is drawn:
+    #   "dot"    - dot on each node (default outside "ring")
+    #   "branch" - branch colored by its node's category
+    #   "box"    - box around each clade sharing a category
+    #   "fill"   - ring arcs only (default for "ring")
+    category_display: dot
+
+    # ==== TIP TRACKS =========================================================
+    # Tip tracks are listed from the tips outward. The `kind` of each track
+    # selects which keys it accepts. Keys marked [track] can be set on any
+    # track; keys shown under a kind apply only to that kind.
+    #
+    # Value-only keys (error_bar_width, hide_error_bars) are rejected on
+    # other kinds rather than ignored.
+    tracks:
+      # ---- 1. category ------------------------------------------------------
+      # Colors each tip (or clade) by a categorical field.
+      #   Keys:
+      #     kind        "category"
+      #     field       attribute to group by (required)
+      #     id          [track] optional name used by other tracks (for example
+      #                 phylopic `tip_color_by`). Default: the field name.
+      #                 Use an id when the same field appears in several
+      #                 category tracks, so each reference is unambiguous.
+      #     width_px    [track] width of the track in pixels
+      #     color       [track] "palette" or a hex color
+      #     display     [track] "dot" (default) | "bar" | "arc"
+      #     bin_count   [track] number of categories shown before grouping the rest
+      #     show_other  [track] true | false: group the remainder into "Other"
+      #     collapsed_values [track] how a collapsed clade is summarised:
+      #                 "range" | "mode"
+      - kind: category
+        field: superfamily
+        id: superfamily
+        width_px: 24
+        bin_count: 9
+        show_other: true
+
+      # ---- 2. binary --------------------------------------------------------
+      # A two-state (present/absent) field drawn as a dot or bar.
+      #   Keys:
+      #     kind        "binary"
+      #     field       attribute with a yes/no value (required)
+      #     display     [track] "cell" | "dot"
+      #     colors      [track] two hex colors: [present, absent]. The legacy
+      #                 key `colours` is also accepted.
+      #     width_px    [track] width of the track in pixels
+      #     bar_gap_px  [track] gap between adjacent marks
+      #   A collapsed clade shows "present" if any tip in it has the attribute,
+      #   otherwise "absent".
+      - kind: binary
+        field: assembly_level
+        display: dot
+        colors: ["#000000", "#cccccc"]
+        width_px: 24
+        bar_gap_px: 15
+
+      # ---- 3. phylopic ------------------------------------------------------
+      # A silhouette image per tip, drawn at a rank.
+      #   Keys:
+      #     kind          "phylopic"
+      #     rank          rank whose silhouette is used (for example "superfamily")
+      #     size_px       [track] image size in pixels. Default: 16
+      #     rotate        [track] true | false: rotate silhouettes to the branch
+      #     color         [track] hex color for the silhouette. Use `color` (not
+      #                   the removed `silhouette_color`).
+      #     tip_color_by  [track] id of a category track; tips are colored by
+      #                   that category's color. Must match a category `id`.
+      #                   If it matches no category track, the API returns an error.
+      #                   When set, it takes precedence over `color`.
+      #     credits       [track] attribution handling (see the API docs)
+      #   A collapsed clade has no tips of its own, so the API attaches up to
+      #   3 representative tips (spread across the clade) and draws a silhouette
+      #   from the first of them that has an image.
+      - kind: phylopic
+        rank: superfamily
+        rotate: true
+        size_px: 64
+        tip_color_by: superfamily
+        color: "#cccccc"
+
+      # ---- 3b. label (optional) ---------------------------------------------
+      # Places the tip names at this position in the list. When a label entry
+      # is present, `band_order` is ignored. Only one label entry is allowed.
+      #   Keys:
+      #     kind          "label"
+      #     width_px      label band width in pixels. Replaces the automatic width.
+      #     font_size_px  label font size in pixels. Overrides `font_size`.
+      #     align         "left" (default) | "right". Works on rect and polar trees.
+      #                   On polar trees, "left" keeps the outer label edge
+      #                   jagged and "right" keeps it smooth.
+      #     tip_color_by  [track] id of a category track; names take that
+      #                   category's color. Leaves without a color keep the
+      #                   text color.
+      # - kind: label
+      #   width_px: 260
+      #   font_size_px: 12
+      #   align: right
+      #   tip_color_by: superfamily
+
+      # ---- 4. stacked (Psyche target) ---------------------------------------
+      # A stacked bar where each segment is a count of tips matching a filter.
+      #   Keys:
+      #     kind          "stacked"
+      #     count_rank    [per-track] rank for the counts in this track's
+      #                   segments; overrides the report-level count_rank.
+      #                   Non-report ranks are named descendant_count_<rank>.
+      #     fields        list of segments, each with:
+      #                     field         attribute name (required)
+      #                     count_filter  query for the count (needs count_rank)
+      #                     count_rank    [per-segment] rank for this count;
+      #                                   overrides the track and report rank
+      #                     label         legend label
+      #                     color         segment hex color (also accepts colour)
+      #     width_px      [track] width of the track in pixels
+      #     max_total     [track] true: scale bars to the largest total
+      #     total         [track] field or value used as the total
+      #     display       [track] "bar" | "pie" | "donut" | "dot" (radial only)
+      #     scale         [track] optional radius scale for radial layouts:
+      #                   "linear" | "log10" | "log2" | "sqrt". Optional.
+      - kind: stacked
+        fields:
+          - field: sequenced
+            count_filter: long_list=psyche AND assembly_level>=chromosome
+            label: Sequenced
+            color: "#c90076"
+          - field: all
+            count_filter: long_list=psyche AND assembly_level=!chromosome,!complete genome,null
+            label: Psyche Target
+            color: "#ead1dc"
+        max_total: true
+        width_px: 140
+
+      # ---- 5. stacked (Collected) -------------------------------------------
+      - kind: stacked
+        fields:
+          - field: collected
+            count_filter: long_list=psyche AND sample_collected=DTOL,PSYCHE
+            label: Collected
+            color: "#7900c9"
+          - field: target
+            count_filter: long_list=psyche AND sample_collected=!DTOL,!PSYCHE,null
+            label: Psyche Target
+            color: "#e0d1ea"
+        max_total: true
+        width_px: 140
+
+      # ---- Other track kinds (not used in this example) ---------------------
+      # value    - numeric values per tip, drawn as bar, arc or ramp. Requires a
+      #            y axis in report.axes. Keys:
+      #              display (bar|arc|ramp), width_px, color ("category" |
+      #              "palette" | "#rrggbb"), bar_gap_px, hide_error_bars,
+      #              error_bar_width, collapsed_values (range|midpoint|min|max),
+      #              gridlines, ticks
+      # heatmap  - a grid of numeric fields. Keys: fields (list), width_px,
+      #            scale, min, max, colors (two hex colors)
+      #
+      # Example value track:
+      # - kind: value
+      #   display: arc
+      #   width_px: 80
+      #   color: palette
+      #   collapsed_values: range
+      #   hide_error_bars: true
+
+  # ---- Legend and labels [tree] ----------------------------------------------
+  # Legends are drawn for category, stacked, and ramp tracks.
+  # Tree-level credit and footer options are set by the renderer.
+
+# ---------------------------------------------------------------------------
+# COLLAPSING AND PER-TRACK OVERRIDES: summary
+# ---------------------------------------------------------------------------
+# [tree] options (layout, labels, theme, branches, default value band) apply
+#   once for the whole tree.
+# [track] options can be set on each track entry in display.tree.tracks.
+# The phylopic `tip_color_by` key refers to a category track by its `id`.

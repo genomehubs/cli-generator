@@ -173,8 +173,13 @@ tree and scatter now. Map is deferred to a later phase.
 - Collapsed output: drawn taxon tips gain `collapsed`, `directDescendantCount` and
   `matchCount`. Hidden children are returned in `collapsedGroups` as
   `{parentId, directDescendantCount, matchCount}`.
-- `collapse_monotypic` is a display convenience. It is not replaced by collapsing
-  and may run before or after it.
+- `collapse_monotypic` is a display convenience. It is not replaced by collapsing.
+  It runs after the planned tree is built, on the planned subset, so it no longer
+  forces the full-fetch path. Large trees with `collapse_monotypic: true` therefore
+  stay within `tree_threshold`. Monotypic removal only drops internal nodes, so the
+  leaf count does not grow. A full-tree monotypic pass would be exact but needs the
+  planner to understand single-child chains (deferred). `status_filter` still forces
+  the full fetch.
 - Hit totals come from `track_total_hits: true`. Without it, ES caps the total at
   10 000 and the tree size check is wrong.
 
@@ -477,7 +482,60 @@ Naming (user-confirmed): the key is `color`, with `silhouette_color` rejected as
 legacy key. A category track takes an optional `id` (defaulting to its `field`), which
 must be unique among category tracks. `tip_color_by` names a category `id`, so the same
 field can back several category bands unambiguously. Parsing resolves the id to the
+category track takes an optional `id` (defaulting to its `field`), which
+must be unique among category tracks. `tip_color_by` names a category `id`, so the same
+field can back several category bands unambiguously. Parsing resolves the id to the
 category's field, and rejects an unknown id or a repeated id.
+
+### 20.15 Per-track `count_rank`
+
+*Status: implemented in the API (`report_types.rs`), tests passing.* `count_rank`
+was report-level only. It is now overridable per track, for value tracks and per
+stacked segment (user-confirmed scope).
+
+- **Inheritance.** A value track or stacked segment uses its own `count_rank`, otherwise
+  the stacked track's `count_rank`, otherwise the report-level rank. Missing all three is an error.
+  Segments without a `count_filter` do not inherit it.
+- **Node field naming.** The report-level rank keeps the field `descendant_count`
+  (backward compatible). Other ranks use `descendant_count_<rank>`. A value track must
+  name its field to match its effective rank, otherwise parsing errors with the expected name.
+- **Fetching.** One ES aggregation per distinct rank. The report-level rank is always
+  fetched when set. Other ranks are fetched only when a track uses them.
+- **Rejected.** `count_rank` on any track kind other than value or stacked.
+
+### 20.16 Colour palettes
+
+*Status: implemented, compiles, clippy clean, 1018 genomehubs-query tests pass. Live render
+check of a sequential palette is pending.* One palette model applies to every report
+type and to per-track colours.
+
+- **One key.** `palette` replaces `color_scheme` and `color_palette`. The old names remain
+  as deprecated aliases, used only when `palette` is absent. The value is a registry name or a
+  list of strict `#rrggbb` hex colours (shorthand and alpha forms are rejected).
+- **Registry.** ColorBrewer (35 schemes, largest size of each) and the viridis family
+  (magma, inferno, plasma, viridis, cividis; 9-stop approximations), as static tables in
+  `crates/genomehubs-query/src/report/palette_data.rs`. `category10` is also available.
+- **Categories.** Qualitative palettes give their fixed list, cycling past their length.
+  Sequential and diverging palettes are sampled evenly at `i/(n-1)`.
+- **Values and heatmaps.** A value track or heatmap uses a ramp-capable palette. Qualitative
+  palettes cannot be used as ramps and fall back to the default two-colour ramp. A `colors`
+  array remains valid as a custom ramp and takes precedence.
+- **Priority.** A per-track `color` wins. Otherwise the track's own `palette` applies, and
+  otherwise the report-level `palette`.
+- **Per-track palette.** A track can name its own palette, so it does not need to list
+  every colour. Binary tracks use the palette's first two colours (present, absent) when
+  they give no `colors`. PhyloPic tracks reject `palette` with an error: set `color`, or
+  use `tip_color_by` to take colours from a category track's palette.
+- **Partial custom colours.** When a track gives fewer colours than its categories
+  need, the remaining categories are filled from the track palette, then the report
+  palette.
+- **Consistency.** Tree tracks, tree categories, and arc rings (`vl_arc_rings`) resolve
+  colours from the same `Palette`. The arc ring colour scale uses an explicit `range`
+  instead of the former hard-coded `category10` scheme.
+- **Docs.** `annotated_examples/` use `palette: category10`. The former `tableau10` was
+  rejected by the code and is removed.
+- **R palettes and hcl.** R's `grDevices` palettes are included (see the R palettes entry
+  below). The `hcl.colors` palettes are included as a static table (see the hcl entry below).
 
 ## Suggested order
 
@@ -525,3 +583,116 @@ Tree work comes first. PhyloPic work follows once the tree path is stable.
 - **Raster format.** `/phylopic` returns SVG by default. PNG is an option, cached
   per size bucket (see 20.10). Decided by the user.
 
+### 20.17 Report axes: object form only, optional for trees
+
+- **Object form.** Axes are declared only as `axes: [{position, field, ...}]`.
+  Legacy `x`, `x_opts`, `y`, `cat` and `cat_opts` keys are still accepted by the API
+  for existing request bodies, but annotated examples no longer use them.
+- **Trees need no axis.** Tree reports read only `position: y` entries as metrics and
+  ignore other positions. Omitting `axes` is valid. Histogram and scatter still
+  require `x`.
+- **Nested `report:` section.** Report configs may nest their keys under a `report:`
+  mapping, as the annotated examples and `examples/report/tree-query-leps.json` do.
+  The API lifts that mapping to the top level before reading the report type.
+  Without this, the type was missed and the histogram handler ran, which raised the
+  `'x' axis` error for tree reports.
+
+### 20.18 Per-track category palettes keyed by `id`
+
+*Status: implemented; 1,020 genomehubs-query tests pass and clippy is clean.* Fixes a
+case where `palette: viridis` on a category track had no effect.
+
+- **Cause.** Category cells were coloured from the report palette and stored per field.
+  A track's own `palette` only supplied its fallback colour.
+- **Design.** Each category track colours its cells from its own palette
+  (`category_track_palettes` in `tree_track.rs`), stored under the track `id`
+  (`fieldColors[id]`). The `id` defaults to the field name. Two category tracks on one
+  field therefore keep separate colours and legends.
+- **Phylopic `tip_color_by`.** Names a category track `id`. Tips take that track's colours.
+  The value is validated when tracks are parsed, so an unknown id is an error.
+- **Phylopic `palette`.** Rejected with an error. The palette does not apply to silhouettes,
+  so the error points to `color` or `tip_color_by` (see 20.19).
+
+### 20.19 Binary palettes, R palettes, phylopic credit wrapping
+
+*Status: implemented; 1,031 genomehubs-query tests pass and clippy is clean.*
+
+- **Phylopic `palette` rejected.** `parse_phylopic_track` returns an error when the key is
+  present. Silhouettes take colour from `color` or `tip_color_by`.
+- **Binary `palette`.** When a binary track names a palette and gives no `colors`, present
+  and absent take `palette.colors(2)`. For a sequential palette these are the low and high
+  ends. A binary track with no palette keeps the theme colours, so existing output is
+  unchanged. An explicit `colors` always wins.
+- **R palettes.** `rainbow`, `heat.colors`, `terrain.colors`, `topo.colors`, and
+  `cm.colors` are generated with R's `grDevices` formulas (HSV, rounded as R does). The
+  colours depend on the count requested, as in R, so they are not sampled from a fixed
+  table. Each palette is looked up case-insensitively after ColorBrewer and ramps.
+  `rainbow` and `topo.colors` are qualitative and cannot be ramps. `heat.colors`,
+  `terrain.colors`, and `cm.colors` can. Unit tests compare the output with R for
+  several counts.
+- **hcl.colors (static table).** All 115 palettes from `hcl.pals()` are stored as nine
+  stops each, generated once with `hcl.colors(9, name)`. Nine stops match the viridis-family
+  ramps. A static table avoids porting the HCL maths. Palettes are grouped by kind
+  (qualitative 9, sequential 70, diverging 36, from `divergingx` and `diverging`). Names
+  need an `hcl.` prefix (for example `hcl.Blues 3`). The prefix prevents collisions with
+  ColorBrewer and ramp names such as `Blues`, `Viridis`, and `Cividis`.
+- **Credit wrapping.** The phylopic credit footer is top-anchored. Credit text is split into
+  rows at word boundaries to fit the canvas width, and each row is drawn at its own y
+  position. The canvas grows by the number of rows. The estimate uses a conservative 0.6 em
+  average glyph width, so the footer may be slightly taller than needed but should not
+  overflow.
+
+### 20.20 Collapse keeps phylopic and category levels; collapsed clade silhouettes
+
+*Status: implemented; genomehubs-query (1,034) and genomehubs-api (252) tests pass, and
+clippy is clean. Verified live on Lepidoptera with a family-tip tree, `tree_threshold: 30`.*
+
+- **Retained ranks.** Monotypic collapse keeps any rank named by a phylopic track, a
+  category track, or `count_rank`, so these levels survive collapse. Before this fix,
+  collapse removed category-rank nodes and dropped their `catLabels`.
+- **Binary and keyword summaries.** Collapsed tips now summarise keyword attributes from
+  their children. Previously a binary track on a collapsed tip had no value, so every
+  collapsed tip was drawn as absent. Binary uses "any": a collapsed clade is present if any
+  descendant has the attribute.
+- **Representatives for silhouettes.** A collapsed clade carries up to
+  `REPRESENTATIVES_PER_TIP` (3) sampled taxon ids in `representatives`. Only fetched when a
+  phylopic track is present. Sampling uses an even spread over the first 30 direct children
+  in taxon-id order, not over the whole clade. This is an approximation. Representatives are
+  direct children only, so a family collapsed to genera may need a genus-level probe.
+- **Probe order.** A collapsed tip above the phylopic rank is probed by its own id first,
+  then its representatives in order, and the first image found is used. Ancestor-only
+  matches are still misses.
+- **Live result.** Of 24 collapsed clades, 16 received a silhouette. Category colours
+  (`assembly_level`) and silhouette colours (`tip_color_by`) both carry through collapse.
+  The binary track shows both present and absent.
+- **Colour precedence.** When a phylopic track sets `tip_color_by`, its category colour
+  overrides the track's `color`. Confirmed as the intended rule.
+- **Not yet covered.** A `phylum` category on this tree has no values with or without
+  collapse, so it does not test colour retention. Use a field that has values.
+
+
+
+### 20.21 Tip label track (implemented)
+
+Labels can be an entry in `display.tree.tracks`, so their band position is set by the list.
+When a label entry is present, `display.tree.band_order` is ignored.
+
+- **Entry.** `kind: label`, with keys `width_px` (label band width; replaces the automatic
+  width and `tip_label_width` for this track), `font_size_px` (overrides `font_size` for the
+  tree), `align` (`left` or `right`; rect trees only), and `tip_color_by` (a category track
+  `id`, as for phylopic). Label colour follows the same precedence as phylopic: `tip_color_by`
+  overrides the default text colour. Leaves without a category colour keep the text colour.
+- **Position.** Tip tracks listed before the label sit tip-side of it. The value band follows
+  them, then the label, then any tracks listed after it. The axis is always last, outermost.
+- **Right alignment.** On rect trees, `align: right` right-aligns each name against the label
+  band's outer edge. Leaders still run to the label column's start.
+- **Polar.** `align` works on `circ` and `radial`. `left` (the default) anchors names at the
+  inner edge of the label band, so the outer edge is jagged. `right` anchors them at the outer
+  edge, so the outer edge is smooth. Leaders always end at the inner edge. `label_orientation`
+  still decides how names are set, and the label band sits where its list position puts it.
+- **Leader lines.** Set `leader_width_px` (default `1`) and `leader_dasharray` (default `[2, 3]`;
+  `[]` for solid; entries must be non-negative numbers with a positive sum). Leader colour is
+  the `leader` theme role, as for other colour controls.
+- **Limits.** One label entry per tree. Leave it out to keep the existing `band_order` behaviour.
+- **Open.** With no tracks before the label, the value band sits at the tips and the label
+  sits outside it. Confirm that this is the wanted order.

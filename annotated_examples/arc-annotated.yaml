@@ -1,0 +1,52 @@
+# Annotated example: arc (Venn-style) report
+#
+# Based on examples/report/arc.json. An arc report compares a feature set
+# against a reference, showing the share of each category as arc segments.
+#
+# Note: arc configs are not nested under `query`/`params` in arc.json. This
+# file keeps that top-level shape. The fields are read directly from the
+# report config.
+#
+# Conventions: enumerated values are listed as "a" | "b"; the first is the
+# default where one is stated.
+
+report: arc
+
+# Feature query. Defines the set of records to examine, as a filter string.
+#   Example: "assembly_span>300000000" (assemblies over 300 Mb).
+feature: "assembly_span>300000000"
+
+# Reference field: the categorical field whose values form the arc segments.
+#   Example: "assembly_level".
+reference: assembly_level
+
+
+display:
+  # ---- Universal options ----------------------------------------------------
+  title: Assemblies over 300 Mb by assembly level
+  width: 800
+  height: 800
+  # "none" | "top" | "right" (default) | "bottom" | "left".
+  legend: right
+  font_size: 12
+  palette: category10
+  opacity: 0.9
+
+  # ---- Arc-specific options ------------------------------------------------
+  arc:
+    # Show percentage labels inside each arc segment. true (default) | false.
+    show_labels: true
+
+    # Display mode for multiple arcs:
+    #   "grouped" - arcs side by side
+    #   "facet"   - one panel per arc
+    mode: grouped
+
+    # Arc shape:
+    #   "auto"       (default) - chosen by the renderer from the number of arcs
+    #   "ring"       - a single ring
+    #   "pie"        - a filled pie
+    #   "rainbow"    - nested rings
+    #   "horizontal" - stacked horizontal bars
+    #   "vertical"   - stacked vertical bars
+    shape: auto

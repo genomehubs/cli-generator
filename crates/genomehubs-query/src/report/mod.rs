@@ -12,9 +12,11 @@ pub mod display;
 pub mod hybrid;
 pub mod layout;
 pub mod palette;
+pub mod palette_data;
 pub mod plot_builder;
 pub mod plot_spec;
 pub mod positional;
+mod r_palettes;
 pub mod spec_builder;
 pub mod tree_bar_track;
 pub mod tree_bars;
@@ -223,6 +225,7 @@ fn tree_render_options(
     width: f64,
     height: f64,
     theme_style: Option<&serde_json::Value>,
+    palette: &palette::Palette,
 ) -> Result<tree_layout::TreeRenderOptions, String> {
     let alignment =
         tree_layout::TipAlignment::parse(tree.get("tip_alignment").and_then(|v| v.as_str()))?;
@@ -244,6 +247,7 @@ fn tree_render_options(
     Ok(tree_layout::TreeRenderOptions {
         alignment,
         band_order,
+        label_slot: None,
         label_orientation,
         font_size,
         category_display,
@@ -279,6 +283,11 @@ fn tree_render_options(
             tree,
             "line_thickness_px",
         )?)?,
+        leader_width_px: tree_layout::resolve_leader_width_px(tree_layout::optional_number(
+            tree,
+            "leader_width_px",
+        )?)?,
+        leader_dasharray: tree_layout::parse_leader_dasharray(tree.get("leader_dasharray"))?,
         internal_labels: tree_layout::parse_bool_option(
             "internal_labels",
             tree.get("internal_labels"),
@@ -292,9 +301,9 @@ fn tree_render_options(
             tree_layout::optional_number(tree, "internal_font_size")?,
             "internal_font_size",
         )?,
-        ramp: tree_ramp::parse_ramp_colors(
-            tree.get("ramp")
-                .and_then(|ramp| ramp.get("colors").or_else(|| ramp.get("colours"))),
+        ramp: tree_ramp::ramp_colors(
+            tree.get("ramp").unwrap_or(&serde_json::Value::Null),
+            palette,
         )?,
         track_gap_px: tree_layout::resolve_track_gap_px(tree_layout::optional_number(
             tree,
@@ -447,25 +456,37 @@ fn dots_repeat_category_track(
     tree_track::category_track_fields(tracks).contains(&dot_field)
 }
 
+/// Apply a `"label"` track's `font_size_px` to the render options.
+fn apply_label_slot_options(options: &mut tree_layout::TreeRenderOptions) -> Result<(), String> {
+    let Some(slot) = options.label_slot.as_ref() else {
+        return Ok(());
+    };
+    if let Some(font_size) = slot.font_size_px {
+        options.font_size = Some(font_size);
+    }
+    Ok(())
+}
+
 /// Convert a tree `PlotSpec` JSON string into a Vega v6 specification JSON string.
 ///
 /// Chooses the layout from `display.tree`: `tree_style` is `"rect"` (default), `"circ"`, `"radial"`, or `"ring"`.
 /// `total_angle` (default `360.0`) applies to `"circ"`, `"radial"`, and `"ring"`. `start_angle` (default `-90.0`) applies to `"circ"`, `"radial"`, and `"ring"`.
 /// `tip_alignment` is `"none"` (default), `"tips"`, `"ultrametric"`, or `"labels"`. It applies to `"rect"`, `"circ"`, and `"radial"`.
-/// `band_order` is `["label", "value"]` (default) or `["value", "label"]`, the tip-side bands listed from the tips outward. It applies to `"rect"`, `"circ"`, and `"radial"`; `"ring"` has no tip labels.
+/// `band_order` is `["label", "value"]` (default) or `["value", "label"]`, the tip-side bands listed from the tips outward. It applies to `"rect"`, `"circ"`, and `"radial"`; `"ring"` has no tip labels. A `"label"` track in `tracks` replaces it.
 /// `label_orientation` is `"flip"` (default) or `"continuous"`. It applies to `"circ"`, `"radial"`, and `"ring"`.
 /// `wedge_scale` is `"sqrt"` (default), `"linear"`, or `"log10"`. It sizes a collapsed tip's wedge from the ratio of its `matchCount` to the mean expanded tip's `matchCount`.
 /// `wedge_max_multiple` caps a wedge at this multiple of an expanded tip's width. When unset, the cap is derived from the tip counts and the space available.
 /// `font_size` sets label size in pixels, and `font_scale` sets it as a share of the shorter canvas side. Set at most one.
 /// `axis_font_size` sets the tick label size in pixels for value and stacked tracks, and `legend_font_size` sets the legend label size in pixels. Both default to `11`.
 /// `gridline_width_px` sets the gridline stroke width in pixels (default `0.5`). `text_scale` multiplies every tree font size (default `1`).
-/// `line_thickness_px` sets the stroke width of the branch lines in pixels (default `1`); tip leaders stay one pixel. The rect root has a short branch from the left padding, and the circular root a stub from the centre hole, so the root node is visible.
+/// `line_thickness_px` sets the stroke width of the branch lines in pixels (default `1`). `leader_width_px` (default `1`) and `leader_dasharray` (default `[2, 3]`, `[]` for solid) style the dotted tip leaders, and their colour is the `leader` theme role. The rect root has a short branch from the left padding, and the circular root a stub from the centre hole, so the root node is visible.
 /// `internal_labels: true` draws each internal node's scientific name along its branch, ending at the node. It applies to `"rect"`, `"circ"`, and `"radial"`; `"ring"` always names internal nodes. `internal_font_size` sets its size in pixels, and `internal_full_names: true` keeps names whole even when they overhang their branch.
 /// When neither is set on `display.tree`, the top-level `display.font_size` is used in pixels.
 /// `value_display` is `"bar"` (default), `"arc"` (falls back to `"bar"` on `"rect"`), `"ramp"`, `"dot"`, or `"none"`. It draws the spec's `y` axis as bars, arcs, dots, or a color ramp with a legend. Dot tracks draw no axis: no gridlines and no tick labels. `dot_overlap` (default `0.5`) is how far a dot may spread into each neighbouring bin, as a share of the dot's width, when the bin is wider than the dot; `0` keeps dots within their own bin, and `0.5` lets the largest dot double in diameter.
 /// `tip_label_width` caps tip label width in pixels; `0` hides tip labels. `error_bar_width` sets the length in pixels of the min and max markers on value bar error bars: `0` draws no error bars, `1` draws a bare line, and unset keeps markers as tall as the bar. `hide_error_bars: true` is the same as `error_bar_width: 0`.
 /// `bar_gap_px` sets the gap between adjacent bars or arcs in pixels; `0` fills the row and unset keeps the default fill. `ramp.colors` is a two-color hex array (low, high) for value ramp tiles and heatmaps. On collapsed tips a value track's `collapsed_values` picks the one value drawn: `"range"` (default for bar, arc, and dot), `"midpoint"` (default for ramp), `"min"`, or `"max"`. `"range"` is rejected on ramp tracks.
 /// `tracks` is an optional list of tip tracks, drawn in list order in every layout. Each band sits beside the tips, before the value band. Each entry has a `kind`. `"binary"` has a required `field` and optional `colors` (a two-color array: present, absent) and `width_px`; it draws one present/absent cell per tip. `"stacked"` has a required `fields` list and optional `width_px`, `total`, `max_total`, `display` (`"bar"` default, `"pie"`, `"donut"`, or `"dot"`), and `scale` (`"linear"` default, `"log10"`, `"log2"`, or `"sqrt"`; radial displays only, rejected on bars); each entry is a field name or an object with `field`, `label`, and `color` (`name` and `colour` are aliases). A bar splits by field share, and draws gridlines and tick labels on a straight or radial band, as value tracks do. A pie, donut, or dot sizes each tip by its total, so its area follows the total, and draws no axis. With a fixed `total` or `max_total`, it adds a size legend of three sample totals, with no axis or gridlines. Radial marks are at least 2 px across the radius. `"heatmap"` has a required `fields` list and optional `width_px`, `scale` (`"linear"`, `"log10"`, `"log2"`, or `"sqrt"`), `min`, `max` (which override the data extremes; `min` must be below `max`), and `colors` (a two-color hex array); it draws one colored cell per tip and field on one shared domain, with one color ramp legend whose title wraps the field names. `"value"` draws the spec's `y` axis per tip, with optional `display` (`"bar"` default, `"arc"`, or `"ramp"`), `width_px` (defaults to a share of the layout), `color` (`"category"` default, `"palette"`, or a `#rrggbb` color), `bar_gap_px`, `hide_error_bars`, and `error_bar_width` (per-track overrides of the top-level options); a ramp track adds its own legend. Without `min`, a linear value axis starts 1% of its span below the smallest value (at least 1% of the value itself for a single value), rounded up to a whole number when every value is an integer. The floor stays at zero when the data has no positive values. A log10 axis starts one decade below the smallest value, so the smallest value stays visible. Bars and arcs are at least 2 px long, and dots are at least 2 px in radius. `"category"` draws each tip's category color as one cell, with optional `id` (defaults to `field`; must be unique among category tracks, and is what a phylopic `tip_color_by` names), `width_px`, `color` (same options), `display` (`"bar"` default, `"arc"` as an alias, or `"dot"`, drawn at single-tip size), `bin_count`, and `show_other`. A collapsed category tip fills its full wedge slot. Its `collapsed_values` is `"range"` (default) or `"mode"`: `"range"` draws a mixed tip (children with more than one category) as an open grey outline on a bar or arc, or a grey ring on a dot, while `"mode"` draws the dominant category's color. When any `"value"` track is listed, it replaces the legacy `value_display` band, and a `"value"` track needs a `y` axis./// A `"phylopic"` track has a required `rank` and optional `size_px` (default `16`). It draws the PhyloPic image stored on each node of that rank, so it needs images attached from the API. It is supported on every tree style, and at most one is allowed per tree. `rotate: true` turns each image to point outward on `"circ"`, `"radial"`, and `"ring"` trees, at a fixed size. On other styles `rotate` is ignored and images stay upright. `color` (`#rgb` or `#rrggbb`) recolours every tip's image. `tip_color_by` names the `id` of a `category` track, and each tip takes that track's category colour when it has one, otherwise `color`.
+/// A `"label"` entry in `tracks` places the tip names among the tip tracks, at its list position. It takes `width_px`, `font_size_px`, `align` (`"left"` or `"right"`, on every tree style), and `tip_color_by` (the `id` of a category track). Only one is allowed, and it replaces `band_order`.
 /// The tip bands (tracks, label, and value band) must fit within 90% of the space beside the tips; a larger budget is an error.
 /// Circular layouts reserve space for axis labels when gridlines are drawn, unless `total_angle` is explicitly `360`.
 /// A spec without `treeNodes` yields an empty tree sized from `display`.
@@ -504,6 +525,10 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
         .and_then(|v| v.as_object())
         .cloned()
         .unwrap_or_default();
+    let palette = match report_palette(display) {
+        Ok(palette) => palette,
+        Err(e) => return serde_json::json!({"error": e}).to_string(),
+    };
     let mut options = match tree_render_options(
         display,
         tree,
@@ -511,18 +536,22 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
         width as f64,
         height as f64,
         spec_val.get("style"),
+        &palette,
     ) {
         Ok(options) => options,
-        Err(e) => return serde_json::json!({"error": e}).to_string(),
-    };
-    let palette = match palette::categorical_palette(display.get("color_scheme")) {
-        Ok(palette) => palette,
         Err(e) => return serde_json::json!({"error": e}).to_string(),
     };
     let mut tracks = match tree_track::parse_tree_tracks(tree, &palette, &options.theme) {
         Ok(track) => track,
         Err(e) => return serde_json::json!({"error": e}).to_string(),
     };
+    options.label_slot = match tree_track::parse_label_slot(tree) {
+        Ok(slot) => slot,
+        Err(e) => return serde_json::json!({"error": e}).to_string(),
+    };
+    if let Err(e) = apply_label_slot_options(&mut options) {
+        return serde_json::json!({"error": e}).to_string();
+    }
     let value_axis = match y_axis_meta(spec_val) {
         Ok(axis) => axis,
         Err(e) => return serde_json::json!({"error": e}).to_string(),
@@ -535,23 +564,27 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
     tree_track::attach_value_axes(&mut tracks, &field_axes);
     options.hide_tip_dots = dots_repeat_category_track(spec_val, &tracks);
     let track_legends: Vec<(String, Vec<(String, String)>)> =
-        tree_track::category_track_fields(&tracks)
-            .into_iter()
-            .map(|field| {
-                let labels = tree_cat_labels(spec_val, field);
-                let names = spec_val
-                    .pointer("/data/treeCatNames")
-                    .and_then(|names| names.get(field));
-                let entries = tree_category::annotate_field_colors(
-                    &mut tree_nodes,
-                    field,
-                    &labels,
-                    names,
-                    &palette,
-                );
-                (field.to_string(), entries)
-            })
-            .collect();
+        match tree_track::category_track_palettes(tree, &palette) {
+            Ok(category_palettes) => category_palettes
+                .into_iter()
+                .map(|(id, field, track_palette)| {
+                    let labels = tree_cat_labels(spec_val, &field);
+                    let names = spec_val
+                        .pointer("/data/treeCatNames")
+                        .and_then(|names| names.get(&field));
+                    let entries = tree_category::annotate_field_colors(
+                        &mut tree_nodes,
+                        &id,
+                        &field,
+                        &labels,
+                        names,
+                        &track_palette,
+                    );
+                    (field, entries)
+                })
+                .collect(),
+            Err(e) => return serde_json::json!({"error": e}).to_string(),
+        };
     let legend = tree_category::annotate_category_colors(
         &mut tree_nodes,
         spec_val.pointer("/data/catBounds"),
@@ -620,12 +653,22 @@ pub fn plot_spec_to_vega_json(input: &str) -> String {
             if let Some(axis) = tree_track::legacy_value_axis(value_axis, &tracks)
                 .filter(|_| options.value_display == tree_layout::ValueDisplay::Ramp)
             {
-                tree_bars::add_ramp_legend(&mut spec, axis, options.ramp, tree_bars::RAMP_SCALE);
+                tree_bars::add_ramp_legend(&mut spec, axis, &options.ramp, tree_bars::RAMP_SCALE);
             }
             spec.to_string()
         }
         Err(e) => serde_json::json!({"error": e}).to_string(),
     }
+}
+
+/// Parse the report palette from `display.palette`, falling back to the deprecated `color_scheme`
+/// and then `color_palette` keys.
+fn report_palette(display: &serde_json::Value) -> Result<palette::Palette, String> {
+    let setting = display
+        .get("palette")
+        .or_else(|| display.get("color_scheme"))
+        .or_else(|| display.get("color_palette"));
+    palette::Palette::parse(setting)
 }
 
 /// Vega config for legend and title sizes and text colors.
@@ -667,8 +710,16 @@ pub fn tree_phylopic_plan(
         .get("total_angle")
         .and_then(|v| v.as_f64())
         .unwrap_or(360.0);
-    let palette = palette::categorical_palette(display.get("color_scheme"))?;
-    let options = tree_render_options(display, tree, style, width, height, spec_val.get("style"))?;
+    let palette = report_palette(display)?;
+    let options = tree_render_options(
+        display,
+        tree,
+        style,
+        width,
+        height,
+        spec_val.get("style"),
+        &palette,
+    )?;
     let tracks = tree_track::parse_tree_tracks(tree, &palette, &options.theme)?;
     let Some((track_index, track)) = tree_track::phylopic_track(&tracks) else {
         return Ok(None);
@@ -1945,8 +1996,12 @@ fn vl_arc_batch(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_
 
     let n = data_entries.len() as f64;
 
-    // Top-level display options (unused for now but kept for future tuning)
-    let _display = spec.get("display").unwrap_or(&serde_json::Value::Null);
+    // Top-level display options select the report palette for series colors
+    let display = spec.get("display").unwrap_or(&serde_json::Value::Null);
+    let palette = match report_palette(display) {
+        Ok(palette) => palette,
+        Err(e) => return serde_json::json!({"error": e}),
+    };
     let width = base.get("width").and_then(|v| v.as_u64()).unwrap_or(600) as f64;
     let height = base.get("height").and_then(|v| v.as_u64()).unwrap_or(400) as f64;
 
@@ -1994,11 +2049,11 @@ fn vl_arc_batch(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_
     let inner_padding = 8.0;
     let slot = ((max_radius - inner_padding) / n).max(8.0);
 
-    // Shared color encoding using a rainbow scheme
+    // Shared color encoding sampled from the report palette, one color per series
     let color_encoding = serde_json::json!({
         "field": "label",
         "type": "nominal",
-        "scale": {"scheme": "rainbow"}
+        "scale": {"range": palette.colors(labels.len().max(1))}
     });
 
     // Build layers: one arc per series
@@ -2117,8 +2172,12 @@ fn vl_arc(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_json::
     let Some(report_data) = spec.get("data") else {
         return serde_json::json!({"error": "No data found"});
     };
+    let palette = match report_palette(spec.get("display").unwrap_or(&serde_json::Value::Null)) {
+        Ok(palette) => palette,
+        Err(e) => return serde_json::json!({"error": e}),
+    };
     if let Some(rings) = report_data.get("arc").and_then(|v| v.as_array()) {
-        return vl_arc_rings(rings, base);
+        return vl_arc_rings(rings, base, &palette);
     }
     let width = base["width"].as_f64().unwrap_or(600.0);
     let height = base["height"].as_f64().unwrap_or(400.0);
@@ -2147,7 +2206,7 @@ fn vl_arc(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_json::
             "color": {
                 "field": "label",
                 "type": "nominal",
-                "scale": {"scheme": "category10", "domain": ["feature", "reference", "context"]},
+                "scale": {"range": palette.colors(3), "domain": ["feature", "reference", "context"]},
                 "legend": null
             }
         }
@@ -2182,9 +2241,6 @@ fn vl_arc(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_json::
     base["layer"] = serde_json::Value::Array(layers);
     base
 }
-
-/// Color scheme for rank rings; change it to recolor the rings.
-const RING_COLOR_SCHEME: &str = "category10";
 
 /// Neutral fill for the context span of each ring.
 const RING_TRACK_FILL: &str = "#cccccc";
@@ -2235,13 +2291,18 @@ struct RingBand {
 }
 
 /// Semicircular rainbow for an `arc` report list, first entry outermost.
-fn vl_arc_rings(rings: &[serde_json::Value], mut base: serde_json::Value) -> serde_json::Value {
+fn vl_arc_rings(
+    rings: &[serde_json::Value],
+    mut base: serde_json::Value,
+    palette: &palette::Palette,
+) -> serde_json::Value {
     let width = base["width"].as_f64().unwrap_or(600.0);
     let height = base["height"].as_f64().unwrap_or(400.0);
     let (outer_radius, columns) = ring_layout(width, height, rings);
     let pitch = ring_pitch(outer_radius, rings.len());
     let band = pitch * (1.0 - RING_GAP_RATIO);
     let domain: Vec<String> = rings.iter().map(ring_label).collect();
+    let colors = palette.colors(domain.len());
 
     let mut layers = Vec::new();
     let mut label_layers = Vec::new();
@@ -2255,7 +2316,7 @@ fn vl_arc_rings(rings: &[serde_json::Value], mut base: serde_json::Value) -> ser
         };
         let (feature, reference) = ring_fractions(ring);
         layers.extend(ring_band_layers(
-            ring, geometry, feature, reference, &domain,
+            ring, geometry, feature, reference, &domain, &colors,
         ));
         let mid = outer - band / 2.0;
         let percent = format!("{:.1}%", reference * 100.0);
@@ -2268,7 +2329,7 @@ fn vl_arc_rings(rings: &[serde_json::Value], mut base: serde_json::Value) -> ser
     }
     layers.extend(label_layers);
     let items = ring_legend_items(rings, columns, width, outer_radius);
-    layers.extend(ring_legend_layers(items, outer_radius, &domain));
+    layers.extend(ring_legend_layers(items, outer_radius, &domain, &colors));
 
     base["view"] = serde_json::json!({"stroke": null});
     base["layer"] = serde_json::Value::Array(layers);
@@ -2358,9 +2419,10 @@ fn ring_band_layers(
     feature: f64,
     reference: f64,
     domain: &[String],
+    colors: &[String],
 ) -> Vec<serde_json::Value> {
     let label = ring_label(ring);
-    let color = ring_color_encoding(domain);
+    let color = ring_color_encoding(domain, colors);
     let track = ring_arc_layer(
         serde_json::json!([{"start": semicircle_angle(0.0), "end": semicircle_angle(1.0)}]),
         band,
@@ -2400,13 +2462,13 @@ fn semicircle_angle(fraction: f64) -> f64 {
     -std::f64::consts::FRAC_PI_2 + fraction * std::f64::consts::PI
 }
 
-/// Color channel that maps ring labels through the ring color scheme.
-fn ring_color_encoding(domain: &[String]) -> serde_json::Value {
+/// Color channel that maps ring labels to the resolved report palette colors.
+fn ring_color_encoding(domain: &[String], colors: &[String]) -> serde_json::Value {
     serde_json::json!({
         "field": "label",
         "type": "nominal",
         "legend": null,
-        "scale": {"scheme": RING_COLOR_SCHEME, "domain": domain}
+        "scale": {"domain": domain, "range": colors}
     })
 }
 
@@ -2514,10 +2576,11 @@ fn ring_legend_layers(
     items: Vec<serde_json::Value>,
     outer_radius: f64,
     domain: &[String],
+    colors: &[String],
 ) -> Vec<serde_json::Value> {
     let name_size = outer_radius * RING_LEGEND_NAME_RATIO;
     let counts_size = outer_radius * RING_LEGEND_COUNTS_RATIO;
-    let color = ring_color_encoding(domain);
+    let color = ring_color_encoding(domain, colors);
     let text_x = serde_json::json!({"field": "text_x", "type": "quantitative", "scale": null});
     vec![
         serde_json::json!({
@@ -3815,6 +3878,34 @@ mod tests {
     }
 
     #[test]
+    fn render_dispatch_accepts_label_align_on_polar_trees() {
+        let out = tree_vega_for(serde_json::json!({
+            "tree_style": "circ",
+            "tracks": [{"kind": "label", "align": "right"}]
+        }));
+        assert!(out.get("error").is_none());
+    }
+
+    #[test]
+    fn render_dispatch_right_aligns_tip_labels_in_the_label_column() {
+        let out = tree_vega_for(serde_json::json!({
+            "tracks": [{"kind": "label", "align": "right"}]
+        }));
+        assert!(out.get("error").is_none());
+        let tips = out["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|data| data["name"] == "tips")
+            .unwrap();
+        assert!(tips["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["align"] == "right"));
+    }
+
+    #[test]
     fn render_dispatch_rejects_unknown_band_order() {
         let out = tree_vega_for(serde_json::json!({"band_order": ["value", "track"]}));
         assert!(out["error"].as_str().unwrap().contains("band_order"));
@@ -4076,8 +4167,8 @@ mod tests {
             let image = genus_image(&format!("https://images.phylopic.org/{taxon_id}.svg"));
             tree_phylopic::set_node_image(&mut spec, taxon_id, &image);
         }
-        let palette = palette::categorical_palette(None).unwrap();
-        let category_hex = palette[0].to_lowercase().replace('#', "%23");
+        let palette = palette::Palette::parse(None).unwrap();
+        let category_hex = palette.colors(1)[0].to_lowercase().replace('#', "%23");
         let out =
             plot_spec_to_render_json_with_markup(&spec.to_string(), |_| Some(svg.to_string()));
         assert!(
@@ -4373,10 +4464,10 @@ mod tests {
             Some(RING_TRACK_FILL)
         );
         assert_eq!(
-            layers[2]
-                .pointer("/encoding/color/scale/scheme")
-                .and_then(|v| v.as_str()),
-            Some(RING_COLOR_SCHEME)
+            layers[2].pointer("/encoding/color/scale/range"),
+            Some(&serde_json::json!(palette::Palette::parse(None)
+                .unwrap()
+                .colors(3)))
         );
         assert_eq!(
             layers[2].pointer("/encoding/color/scale/domain"),

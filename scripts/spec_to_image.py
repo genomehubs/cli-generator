@@ -40,12 +40,25 @@ def load_spec(path: Path | None) -> dict[str, Any]:
     return spec
 
 
+def is_vega_lite(spec: dict[str, Any]) -> bool:
+    """Return True when the spec declares a Vega-Lite schema."""
+    return "vega-lite" in str(spec.get("$schema", ""))
+
+
 def write_image(spec: dict[str, Any], output: Path, scale: float) -> None:
-    """Render `spec` to `output`, choosing PNG or SVG from the file suffix."""
-    if output.suffix.lower() == ".svg":
-        output.write_text(vlc.vega_to_svg(spec), encoding="utf-8")
+    """Render `spec` to `output`, choosing PNG or SVG from the file suffix.
+
+    Vega-Lite specs must go through the Vega-Lite converters; passing them to the
+    Vega converters produces an empty scene.
+    """
+    if is_vega_lite(spec):
+        to_svg, to_png = vlc.vegalite_to_svg, vlc.vegalite_to_png
     else:
-        output.write_bytes(vlc.vega_to_png(spec, scale=scale))
+        to_svg, to_png = vlc.vega_to_svg, vlc.vega_to_png
+    if output.suffix.lower() == ".svg":
+        output.write_text(to_svg(spec), encoding="utf-8")
+    else:
+        output.write_bytes(to_png(spec, scale=scale))
 
 
 def main(argv: list[str] | None = None) -> None:

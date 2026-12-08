@@ -7,6 +7,7 @@
 
 use super::tree_ramp::RampColors;
 use super::tree_theme::TreeTheme;
+use super::tree_track::LabelSlot;
 use super::tree_wedge::WedgeScale;
 use std::collections::{HashMap, HashSet};
 
@@ -280,6 +281,10 @@ pub(super) const DEFAULT_GRIDLINE_WIDTH_PX: f64 = 0.5;
 
 /// Default stroke width in pixels of tree branches.
 pub(super) const DEFAULT_LINE_THICKNESS_PX: f64 = 1.0;
+/// Default stroke width in pixels of the dotted tip leaders.
+pub(super) const DEFAULT_LEADER_WIDTH_PX: f64 = 1.0;
+/// Default dash pattern in pixels of the tip leaders: a 2 px dash then a 3 px gap.
+pub(super) const DEFAULT_LEADER_DASH: [f64; 2] = [2.0, 3.0];
 
 /// Which value a collapsed tip's solid mark shows; the range is drawn as the faded extent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -317,6 +322,8 @@ pub struct TreeRenderOptions {
     pub alignment: TipAlignment,
     /// Whether labels or values sit nearest the tips.
     pub band_order: TipBandOrder,
+    /// The `"label"` track, which replaces `band_order` when present.
+    pub label_slot: Option<LabelSlot>,
     /// Label rotation for `"circ"`, `"radial"`, and `"ring"` layouts.
     pub label_orientation: LabelOrientation,
     /// Label font size in pixels; `None` keeps each layout's default size.
@@ -355,6 +362,10 @@ pub struct TreeRenderOptions {
     pub text_scale: Option<f64>,
     /// Branch stroke width in pixels; `None` keeps `DEFAULT_LINE_THICKNESS_PX`.
     pub line_thickness_px: Option<f64>,
+    /// Tip leader stroke width in pixels; `None` keeps `DEFAULT_LEADER_WIDTH_PX`.
+    pub leader_width_px: Option<f64>,
+    /// Tip leader dash pattern in pixels; `None` keeps `DEFAULT_LEADER_DASH`, and an empty list is solid.
+    pub leader_dasharray: Option<Vec<f64>>,
     /// Whether internal nodes get their scientific name along their branch, ending at the node.
     pub internal_labels: bool,
     /// Whether internal names are drawn in full, even when they overhang their branch.
@@ -416,16 +427,38 @@ impl TreeRenderOptions {
         self.line_thickness_px.unwrap_or(DEFAULT_LINE_THICKNESS_PX)
     }
 
+    /// Tip leader stroke width in pixels, defaulting to `DEFAULT_LEADER_WIDTH_PX`.
+    pub fn leader_width(&self) -> f64 {
+        self.leader_width_px.unwrap_or(DEFAULT_LEADER_WIDTH_PX)
+    }
+
+    /// Tip leader dash pattern in pixels, defaulting to `DEFAULT_LEADER_DASH`; empty is solid.
+    pub fn leader_dash(&self) -> Vec<f64> {
+        self.leader_dasharray
+            .clone()
+            .unwrap_or_else(|| DEFAULT_LEADER_DASH.to_vec())
+    }
+
     /// Whether tip labels are hidden, which is the case when their width is zero.
     pub fn labels_hidden(&self) -> bool {
         self.tip_label_width == Some(0.0)
+    }
+
+    /// Maximum tip label width in pixels: the label track's `width_px` when set, else `tip_label_width`.
+    pub fn tip_label_width_px(&self) -> Option<f64> {
+        self.label_slot
+            .as_ref()
+            .and_then(|slot| slot.width_px)
+            .or(self.tip_label_width)
     }
 
     /// Whether tip labels sit in the label column, joined to their tips by leaders.
     ///
     /// Labels at their tips would sit over the bars when values come first, so they move to the column.
     pub fn labels_in_column(&self) -> bool {
-        self.alignment == TipAlignment::Labels || self.band_order == TipBandOrder::ValueFirst
+        self.alignment == TipAlignment::Labels
+            || self.band_order == TipBandOrder::ValueFirst
+            || self.label_slot.is_some()
     }
 
     /// Gap in pixels between adjacent tip tracks, defaulting to `DEFAULT_TRACK_GAP_PX`.
@@ -565,6 +598,38 @@ pub fn resolve_text_scale(value: Option<f64>) -> Result<Option<f64>, String> {
 /// Resolve `line_thickness_px` in pixels; a value must be finite and not negative. Zero hides branches.
 pub fn resolve_line_thickness_px(value: Option<f64>) -> Result<Option<f64>, String> {
     resolve_non_negative_px("line_thickness_px", value)
+}
+
+/// Resolve `leader_width_px` in pixels; a value must be finite and not negative. Zero hides leaders.
+pub fn resolve_leader_width_px(value: Option<f64>) -> Result<Option<f64>, String> {
+    resolve_non_negative_px("leader_width_px", value)
+}
+
+/// Read `leader_dasharray`, a list of dash and gap lengths in pixels. Absent or `null` keeps the default.
+///
+/// An empty list is valid and draws solid leaders. Otherwise every entry must be zero or more, and at least one must be positive.
+pub fn parse_leader_dasharray(
+    value: Option<&serde_json::Value>,
+) -> Result<Option<Vec<f64>>, String> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let items = value
+        .as_array()
+        .ok_or_else(|| "leader_dasharray must be a list of lengths in pixels".to_string())?;
+    let dash = items
+        .iter()
+        .map(|item| match item.as_f64() {
+            Some(px) if px.is_finite() && px >= 0.0 => Ok(px),
+            _ => Err(format!(
+                "leader_dasharray entries must be zero or more, got {item}"
+            )),
+        })
+        .collect::<Result<Vec<f64>, String>>()?;
+    if !dash.is_empty() && dash.iter().all(|px| *px == 0.0) {
+        return Err("leader_dasharray needs at least one positive length".to_string());
+    }
+    Ok(Some(dash))
 }
 
 /// Read the boolean option `name`; absent and `null` mean `false`, otherwise the value must be a boolean.
@@ -803,6 +868,7 @@ fn edge_length(node: &TreeLayoutNode) -> Result<f64, String> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use serde_json::json;
 
     fn node(taxon_id: &str, parent_id: Option<&str>, branch_length: Option<f64>) -> TreeLayoutNode {
         TreeLayoutNode {
@@ -989,6 +1055,20 @@ mod tests {
         assert!(resolve_text_scale(Some(0.0)).is_err());
         assert!(resolve_text_scale(Some(-2.0)).is_err());
         assert!(resolve_text_scale(Some(f64::INFINITY)).is_err());
+    }
+
+    #[test]
+    fn leader_dasharray_accepts_lists_and_rejects_bad_entries() {
+        assert_eq!(parse_leader_dasharray(None), Ok(None));
+        assert_eq!(parse_leader_dasharray(Some(&json!(null))), Ok(None));
+        assert_eq!(parse_leader_dasharray(Some(&json!([]))), Ok(Some(vec![])));
+        assert_eq!(
+            parse_leader_dasharray(Some(&json!([4, 1.5]))),
+            Ok(Some(vec![4.0, 1.5]))
+        );
+        assert!(parse_leader_dasharray(Some(&json!("2 3"))).is_err());
+        assert!(parse_leader_dasharray(Some(&json!([2, -1]))).is_err());
+        assert!(parse_leader_dasharray(Some(&json!([0, 0]))).is_err());
     }
 
     #[test]

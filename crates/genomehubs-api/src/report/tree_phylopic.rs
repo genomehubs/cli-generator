@@ -35,7 +35,7 @@ pub async fn attach_tree_phylopics(state: &AppState, spec: &mut Value) -> Result
     let mut looked_up: HashMap<String, Option<PhylopicImage>> = HashMap::new();
     while let Some(taxon_id) = plan.next_probe() {
         if !looked_up.contains_key(&taxon_id) {
-            prefetch(state, &plan, &taxon_id, needs_markup, &mut looked_up).await;
+            prefetch(state, &plan, spec, &taxon_id, needs_markup, &mut looked_up).await;
         }
         let image = looked_up.get(&taxon_id).cloned().flatten();
         plan.record(image.is_some());
@@ -46,12 +46,28 @@ pub async fn attach_tree_phylopics(state: &AppState, spec: &mut Value) -> Result
     Ok(())
 }
 
+/// The taxa to try, in order, for the candidate `taxon_id`: itself, then its representatives.
+fn probe_chain(spec: &Value, taxon_id: &str) -> Vec<String> {
+    let mut chain = vec![taxon_id.to_string()];
+    let representatives = spec
+        .pointer("/data/treeNodes")
+        .and_then(|nodes| nodes.get(taxon_id))
+        .and_then(|node| node.get("representatives"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    chain.extend(representatives.map(str::to_string));
+    chain
+}
+
 /// Look up `next` and the planner's upcoming candidates concurrently, storing each result in `looked_up`.
 ///
-/// Taxa already in `looked_up` are not fetched again.
+/// Candidates already in `looked_up` are not fetched again.
 async fn prefetch(
     state: &AppState,
     plan: &PhylopicSlotPlan,
+    spec: &Value,
     next: &str,
     needs_markup: bool,
     looked_up: &mut HashMap<String, Option<PhylopicImage>>,
@@ -62,7 +78,8 @@ async fn prefetch(
     let batch_size = wanted.len();
     let started = std::time::Instant::now();
     let lookups = wanted.into_iter().map(|taxon_id| async move {
-        let image = probe_image(state, &taxon_id, needs_markup).await;
+        let chain = probe_chain(spec, &taxon_id);
+        let image = probe_chain_image(state, &chain, needs_markup).await;
         (taxon_id, image)
     });
     for (taxon_id, image) in join_all(lookups).await {
@@ -73,6 +90,20 @@ async fn prefetch(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "PhyloPic prefetch batch finished"
     );
+}
+
+/// The first image found along `chain`, trying each taxon in turn.
+async fn probe_chain_image(
+    state: &AppState,
+    chain: &[String],
+    needs_markup: bool,
+) -> Option<PhylopicImage> {
+    for taxon_id in chain {
+        if let Some(image) = probe_image(state, taxon_id, needs_markup).await {
+            return Some(image);
+        }
+    }
+    None
 }
 
 /// Look up the image for one taxon, returning `None` when there is none or the lookup failed.
@@ -192,5 +223,20 @@ mod tests {
     fn only_svg_urls_can_be_turned() {
         assert!(is_svg_url("https://images.phylopic.org/v.svg"));
         assert!(!is_svg_url("https://images.phylopic.org/r.png"));
+    }
+
+    #[test]
+    fn probe_chain_tries_the_tip_then_its_representatives() {
+        let spec = serde_json::json!({
+            "data": {"treeNodes": {"clade": {"representatives": ["h1", "h2"]}}}
+        });
+        assert_eq!(probe_chain(&spec, "clade"), vec!["clade", "h1", "h2"]);
+    }
+
+    #[test]
+    fn probe_chain_is_just_the_tip_without_representatives() {
+        let spec = serde_json::json!({"data": {"treeNodes": {"leaf": {}}}});
+        assert_eq!(probe_chain(&spec, "leaf"), vec!["leaf"]);
+        assert_eq!(probe_chain(&spec, "missing"), vec!["missing"]);
     }
 }

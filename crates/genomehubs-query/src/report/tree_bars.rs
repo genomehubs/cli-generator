@@ -17,6 +17,7 @@ use super::tree_layout::{
 };
 use super::tree_ramp::{append_ramp_legend, ramp_scale, scale_fraction, RampColors};
 use super::tree_theme::TreeTheme;
+use super::tree_track::LabelSlot;
 
 /// Gap between the tips and the first band beside them, in pixels.
 const TIP_GAP_PX: f64 = 10.0;
@@ -191,11 +192,7 @@ pub(super) fn tree_bands(
     } else {
         0.0
     };
-    let label = Band {
-        kind: BandKind::Label,
-        px: label_px,
-    };
-    let tracks = track_bands(track_px, options.track_gap());
+    let gap_px = options.track_gap();
     let value = Band {
         kind: BandKind::Value,
         px: value_px,
@@ -204,16 +201,59 @@ pub(super) fn tree_bands(
         kind: BandKind::Axis,
         px: axis_label_px(options, value_drawn),
     };
-    let bands: Vec<Band> = match options.band_order {
-        TipBandOrder::LabelFirst => std::iter::once(label)
-            .chain(tracks)
-            .chain([value, axis])
-            .collect(),
-        TipBandOrder::ValueFirst => tracks.into_iter().chain([value, axis, label]).collect(),
+    let bands: Vec<Band> = match &options.label_slot {
+        Some(slot) => label_slot_bands(slot, label_px, value, axis, track_px, gap_px),
+        None => {
+            let label = Band {
+                kind: BandKind::Label,
+                px: label_px,
+            };
+            let tracks = track_bands(track_px, gap_px);
+            match options.band_order {
+                TipBandOrder::LabelFirst => std::iter::once(label)
+                    .chain(tracks)
+                    .chain([value, axis])
+                    .collect(),
+                TipBandOrder::ValueFirst => {
+                    tracks.into_iter().chain([value, axis, label]).collect()
+                }
+            }
+        }
     };
     TreeBands {
         bands: with_tip_gap(bands),
     }
+}
+
+/// Bands for a tree with a label track, which replaces `band_order`.
+///
+/// From the tips outward: the tracks listed before the label, the value band, the label, the
+/// tracks listed after it, and the axis last. The label takes `width_px` when set, otherwise
+/// `label_px`.
+fn label_slot_bands(
+    slot: &LabelSlot,
+    label_px: f64,
+    value: Band,
+    axis: Band,
+    track_px: &[f64],
+    gap_px: f64,
+) -> Vec<Band> {
+    let (before, after) = track_px.split_at(slot.tracks_before.min(track_px.len()));
+    let label = Band {
+        kind: BandKind::Label,
+        px: slot.width_px.unwrap_or(label_px),
+    };
+    let group_gap = (!after.is_empty()).then_some(Band {
+        kind: BandKind::TrackGap,
+        px: gap_px,
+    });
+    track_bands(before, gap_px)
+        .into_iter()
+        .chain([value, label])
+        .chain(group_gap)
+        .chain(track_bands(after, gap_px))
+        .chain([axis])
+        .collect()
 }
 
 /// Insert the tip gap before the first band that holds space and is not a label.
@@ -1324,7 +1364,7 @@ pub(super) fn fill_mark(data_name: &str) -> Value {
 pub(super) fn add_ramp_legend(
     spec: &mut Value,
     axis: &AxisMeta,
-    ramp: RampColors,
+    ramp: &RampColors,
     scale_name: &str,
 ) {
     let title = axis.label.clone().unwrap_or_else(|| axis.field.clone());
@@ -2411,6 +2451,46 @@ mod tests {
     }
 
     #[test]
+    fn label_slot_sits_after_tracks_before_it_and_before_the_rest() {
+        let slot = LabelSlot {
+            tracks_before: 1,
+            width_px: Some(40.0),
+            align: None,
+            font_size_px: None,
+            tip_color_by: None,
+        };
+        let options = TreeRenderOptions {
+            value_display: ValueDisplay::Bar,
+            reserve_axis_labels: true,
+            label_slot: Some(slot),
+            ..TreeRenderOptions::default()
+        };
+        let bands = tree_bands(30.0, 600.0, &options, true, &[12.0, 8.0]);
+        let kinds: Vec<BandKind> = bands
+            .bands
+            .iter()
+            .map(|band| band.kind)
+            .filter(|kind| {
+                matches!(
+                    kind,
+                    BandKind::Track | BandKind::Value | BandKind::Label | BandKind::Axis
+                )
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                BandKind::Track,
+                BandKind::Value,
+                BandKind::Label,
+                BandKind::Track,
+                BandKind::Axis
+            ]
+        );
+        assert_eq!(bands.px(BandKind::Label), 40.0);
+    }
+
+    #[test]
     fn track_band_sits_between_labels_and_value_band() {
         let options = TreeRenderOptions {
             value_display: ValueDisplay::Bar,
@@ -2500,7 +2580,7 @@ mod tests {
         add_ramp_legend(
             &mut spec,
             &axis("log10", [1.0, 100.0]),
-            RampColors::default(),
+            &RampColors::default(),
             RAMP_SCALE,
         );
         assert_eq!(spec["scales"][0]["name"], RAMP_SCALE);
@@ -2514,7 +2594,7 @@ mod tests {
         add_ramp_legend(
             &mut spec,
             &axis("proportion", [0.0, 1.0]),
-            RampColors::default(),
+            &RampColors::default(),
             RAMP_SCALE,
         );
         assert!(spec["scales"].as_array().unwrap().is_empty());

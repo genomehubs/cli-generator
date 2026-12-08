@@ -6,12 +6,13 @@
 
 use serde_json::{json, Map, Value};
 
+use super::palette::Palette;
 use super::tree_bars::{leaf_number, ValueBand};
 use super::tree_category::insert_layer;
 use super::tree_layout::{optional_number, parse_bar_gap_px};
 use super::tree_ramp::{
-    append_ramp_legend, colors_setting, parse_ramp_colors, parse_scale, ramp_scale, scale_fraction,
-    transform_value, RampColors,
+    append_ramp_legend, parse_scale, ramp_colors, ramp_scale, scale_fraction, transform_value,
+    RampColors,
 };
 use super::tree_track::{entry_field, parse_width_px};
 
@@ -46,7 +47,10 @@ pub struct HeatmapTrack {
 ///
 /// Each field is a name, or an object with `field` (or `name`). Colors are set on the track
 /// as `colors`, so a field-level `color` is rejected rather than ignored.
-pub(super) fn parse_heatmap_track(config: &Value) -> Result<HeatmapTrack, String> {
+pub(super) fn parse_heatmap_track(
+    config: &Value,
+    report: &Palette,
+) -> Result<HeatmapTrack, String> {
     let entries = config
         .get("fields")
         .and_then(Value::as_array)
@@ -67,7 +71,7 @@ pub(super) fn parse_heatmap_track(config: &Value) -> Result<HeatmapTrack, String
         scale: parse_scale(config.get("scale"))?,
         min,
         max,
-        ramp: parse_ramp_colors(colors_setting(config))?,
+        ramp: ramp_colors(config, report)?,
         bar_gap_px: parse_bar_gap_px(config)?,
     })
 }
@@ -189,7 +193,7 @@ fn cell_fraction(value: f64, track: &HeatmapTrack, domain: (f64, f64)) -> Option
 /// Add the ramp scale over `domain` and a bottom legend whose title wraps the field names.
 fn add_heatmap_legend(spec: &mut Value, track: &HeatmapTrack, domain: (f64, f64), index: usize) {
     let scale_name = format!("{HEATMAP_SCALE}{index}");
-    let Some(scale) = ramp_scale(&scale_name, &track.scale, [domain.0, domain.1], track.ramp)
+    let Some(scale) = ramp_scale(&scale_name, &track.scale, [domain.0, domain.1], &track.ramp)
     else {
         return;
     };
@@ -226,7 +230,7 @@ mod tests {
     use crate::report::tree_track::DEFAULT_TRACK_WIDTH_PX;
 
     fn parse(config: Value) -> Result<HeatmapTrack, String> {
-        parse_heatmap_track(&config)
+        parse_heatmap_track(&config, &Palette::parse(None).unwrap())
     }
 
     fn band() -> ValueBand {

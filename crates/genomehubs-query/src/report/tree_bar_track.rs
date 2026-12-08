@@ -267,7 +267,7 @@ pub(super) fn parse_category_track(
 }
 
 /// Read the optional category `id`, which defaults to `field` and must not be empty.
-fn parse_category_id(config: &Value, field: &str) -> Result<String, String> {
+pub(super) fn parse_category_id(config: &Value, field: &str) -> Result<String, String> {
     match optional_str(config, "id")? {
         None => Ok(field.to_string()),
         Some("") => Err("category track id must not be empty".to_string()),
@@ -347,14 +347,14 @@ fn track_color(
     }
 }
 
-/// Color of `taxon_id` for a category track: its own field's color under `Category`, else `track_color`.
+/// Color of `taxon_id` for a category track: its own colors under `Category`, else `track_color`.
 fn category_track_color(
     tree_nodes: &Map<String, Value>,
     taxon_id: &str,
     track: &CategoryTrack,
 ) -> Option<String> {
     match &track.color {
-        TrackColor::Category => field_color(tree_nodes, taxon_id, &track.field).map(str::to_string),
+        TrackColor::Category => field_color(tree_nodes, taxon_id, &track.id).map(str::to_string),
         color => track_color(tree_nodes, taxon_id, color),
     }
 }
@@ -413,7 +413,7 @@ pub(super) fn add_value_track(
         add_ramp_legend(
             spec,
             &ticked,
-            options.ramp,
+            &options.ramp,
             &format!("{RAMP_SCALE}{suffix}"),
         );
     }

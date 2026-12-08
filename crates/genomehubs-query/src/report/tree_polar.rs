@@ -21,13 +21,15 @@ use super::tree_layout::{
     TreeBands, TreeLayoutNode, TreeRenderOptions, LABEL_BAND_PAD_PX, POLAR_AUTO_LABEL_SHARE,
 };
 use super::tree_rect::{
-    collapsed_leaf_ids, fit_tip_labels, insert_internal_labels, internal_label_text,
-    layout_nodes_from_tree_nodes, leader_path, leaf_ids, leaf_parent_points, leaf_points,
-    leaf_tip_states, leaf_weight_vec, spread_positions, tip_font_for_row, tip_label, topology,
-    tree_vega_spec, LayoutNode, SpecSizes, TipLabels, Topology, LABEL_OFFSET_PX, PADDING_PX,
+    attach_label_color, collapsed_leaf_ids, fit_tip_labels, insert_internal_labels,
+    internal_label_text, layout_nodes_from_tree_nodes, leader_path, leaf_ids, leaf_parent_points,
+    leaf_points, leaf_tip_states, leaf_weight_vec, spread_positions, tip_font_for_row, tip_label,
+    topology, tree_vega_spec, LayoutNode, SpecSizes, TipLabels, Topology, LABEL_OFFSET_PX,
+    PADDING_PX,
 };
 use super::tree_track::{
-    add_tracks, draws_axis, legacy_value_axis, track_widths, TrackInputs, TreeTrack,
+    add_tracks, draws_axis, label_colors, legacy_value_axis, track_widths, LabelAlign, TrackInputs,
+    TreeTrack,
 };
 use super::tree_wedge::{
     insert_wedges, leaf_positions, polar_wedge_path, resolve_leaf_weights, tip_slot_px,
@@ -135,7 +137,7 @@ fn polar_tree_vega(
     let legacy_axis = legacy_value_axis(value_axis, tracks);
     let value_drawn = draws_axis(tracks, &options, legacy_axis.is_some());
     let cap_px = label_cap_px(
-        options.tip_label_width,
+        options.tip_label_width_px(),
         plot.0.min(plot.1) / 2.0,
         POLAR_AUTO_LABEL_SHARE,
     );
@@ -183,11 +185,19 @@ fn polar_tree_vega(
         options.category_display,
         &options.theme.tree_lines,
     );
-    let (tips, leaders) =
-        polar_tip_marks(&polar_nodes, centre, label_radius, &labels, options.clone());
+    let (tips, leaders) = polar_tip_marks(
+        &polar_nodes,
+        centre,
+        label_radius,
+        metrics.bands.px(BandKind::Label),
+        &labels,
+        options.clone(),
+    );
     let sizes = SpecSizes {
         font_px: metrics.font_px,
         line_px: options.line_thickness(),
+        leader_px: options.leader_width(),
+        leader_dash: options.leader_dash(),
     };
     let mut spec = tree_vega_spec(links, leaders, tips, width, height, title, sizes);
     if options.internal_labels {
@@ -348,6 +358,12 @@ fn size_polar_layout(
     }
     let half = plot.0.min(plot.1) / 2.0;
     check_band_budget(&metrics.bands, half - PADDING_PX)?;
+    labels.colors = label_colors(
+        options.label_slot.as_ref(),
+        tree_nodes,
+        leaves,
+        &options.theme.text,
+    );
     Ok((metrics, labels))
 }
 
@@ -375,7 +391,7 @@ pub(super) fn polar_track_arc_px(
     let nodes = layout_nodes_from_tree_nodes(tree_nodes);
     let leaves = leaf_ids(&nodes);
     let half = plot.0.min(plot.1) / 2.0;
-    let cap_px = label_cap_px(options.tip_label_width, half, POLAR_AUTO_LABEL_SHARE);
+    let cap_px = label_cap_px(options.tip_label_width_px(), half, POLAR_AUTO_LABEL_SHARE);
     let legacy = legacy_value_axis(value_axis, tracks);
     let value_drawn = draws_axis(tracks, options, legacy.is_some());
     let (metrics, _) = size_polar_layout(
@@ -473,15 +489,23 @@ fn polar_wedge_rows(polar_nodes: &[LayoutNode], inputs: &WedgeInputs) -> Vec<Val
 /// Tip label anchors and dotted leaders for the leaves of a polar layout.
 ///
 /// Leaves without a fitted label get no tip or leader. When `options.labels_in_column()`
-/// every label sits on a shared ring beyond the bands, and a leader runs from its tip out
-/// to that ring. Otherwise labels sit just past their tips.
+/// every label sits on a shared ring beyond the bands, and a leader runs from its tip to
+/// the inner edge of that ring. A `"right"` label anchors at the ring's outer edge so its
+/// outer ends line up; `"left"` (the default) anchors at the inner edge. Otherwise labels
+/// sit just past their tips.
 fn polar_tip_marks(
     polar_nodes: &[LayoutNode],
     centre: (f64, f64),
     label_radius: f64,
+    label_band_px: f64,
     labels: &TipLabels,
     options: TreeRenderOptions,
 ) -> (Vec<Value>, Vec<Value>) {
+    let far_end = options
+        .label_slot
+        .as_ref()
+        .is_some_and(|slot| slot.align == Some(LabelAlign::Right));
+    let far_radius = label_radius + label_band_px - 2.0 * LABEL_OFFSET_PX;
     let mut leaders: Vec<Value> = Vec::new();
     let tips: Vec<Value> = polar_nodes
         .iter()
@@ -489,29 +513,41 @@ fn polar_tip_marks(
         .filter_map(|node| {
             let text = labels.text.get(&node.taxon_id)?;
             let angle = (node.y - centre.1).atan2(node.x - centre.0);
-            let (rotation, align) = label_orientation(angle, options.label_orientation);
+            let (rotation, near_align) = label_orientation(angle, options.label_orientation);
+            let align = if far_end {
+                far_end_align(near_align)
+            } else {
+                near_align
+            };
             let tip = (node.x, node.y);
             let (x, y) = if options.labels_in_column() {
-                let anchor = (
+                let leader_end = (
                     centre.0 + label_radius * angle.cos(),
                     centre.1 + label_radius * angle.sin(),
                 );
-                let leader = leader_path(tip, anchor);
-                leaders.push(json!({ "d": leader, "color": options.theme.leader }));
-                anchor
+                leaders.push(
+                    json!({ "d": leader_path(tip, leader_end), "color": options.theme.leader }),
+                );
+                let text_radius = if far_end { far_radius } else { label_radius };
+                (
+                    centre.0 + text_radius * angle.cos(),
+                    centre.1 + text_radius * angle.sin(),
+                )
             } else {
                 (
                     tip.0 + LABEL_OFFSET_PX * angle.cos(),
                     tip.1 + LABEL_OFFSET_PX * angle.sin(),
                 )
             };
-            Some(json!({
+            let mut row = json!({
                 "x": x,
                 "y": y,
                 "label": text,
                 "angle": rotation,
                 "align": align
-            }))
+            });
+            attach_label_color(&mut row, labels, &node.taxon_id);
+            Some(row)
         })
         .collect();
     (tips, leaders)
@@ -917,6 +953,17 @@ fn arc_path(taxon_id: &str, first_id: &str, last_id: &str, polar: &Polar<'_>) ->
     )
 }
 
+/// The Vega alignment that puts a label's far (outer) end at its anchor.
+///
+/// This is the opposite of the near-end alignment from [`label_orientation`].
+fn far_end_align(near_align: &str) -> &'static str {
+    if near_align == "left" {
+        "right"
+    } else {
+        "left"
+    }
+}
+
 /// Rotation in degrees and alignment for a tip label at `angle` radians.
 ///
 /// `Flip` turns labels on the left half around, so the text stays upright and is
@@ -940,6 +987,12 @@ mod tests {
     use crate::report::tree_layout::TipBandOrder;
     use crate::report::tree_phylopic::{CreditMode, PhylopicTrack};
     use proptest::prelude::*;
+
+    #[test]
+    fn far_end_align_flips_the_near_end_alignment() {
+        assert_eq!(far_end_align("left"), "right");
+        assert_eq!(far_end_align("right"), "left");
+    }
 
     const WIDTH: f64 = 800.0;
     const HEIGHT: f64 = 600.0;

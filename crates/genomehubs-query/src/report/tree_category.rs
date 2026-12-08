@@ -1,7 +1,7 @@
 //! Category coloring for tree reports.
 //!
-//! A node's `cat` label is mapped to a color from the categorical palette (see
-//! [`super::palette::categorical_palette`]) in the order of `catBounds.labels`, so tree
+//! A node's `cat` label is mapped to a color from the report palette (see
+//! [`super::palette::Palette`]) in the order of `catBounds.labels`, so tree
 //! colors match histogram colors. Each renderer reads the node's `catColor` and
 //! draws it as a ring fill, branch stroke, dot, or box, as selected by `category_display`.
 
@@ -10,6 +10,7 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 
 use serde_json::{json, Map, Value};
 
+use super::palette::Palette;
 use super::tree_layout::{CategoryDisplay, DotStyle};
 use super::tree_rect::LayoutNode;
 
@@ -73,13 +74,6 @@ impl CategoryMarks {
     }
 }
 
-/// Return the palette color for the category at `index`, cycling past the end.
-///
-/// `palette` must not be empty; [`super::palette::categorical_palette`] never returns one.
-fn palette_color(index: usize, palette: &[String]) -> &str {
-    &palette[index % palette.len()]
-}
-
 /// Color every categorised node from `palette` and return the legend as `(label, color)` pairs.
 ///
 /// Labels keep the order of `catBounds.labels`; labels missing from it follow in
@@ -87,13 +81,14 @@ fn palette_color(index: usize, palette: &[String]) -> &str {
 pub(super) fn annotate_category_colors(
     tree_nodes: &mut Map<String, Value>,
     cat_bounds: Option<&Value>,
-    palette: &[String],
+    palette: &Palette,
 ) -> Vec<(String, String)> {
     let order = category_order(tree_nodes, cat_bounds);
+    let colors = palette.colors(order.len());
     let color_of: HashMap<&str, &str> = order
         .iter()
-        .enumerate()
-        .map(|(index, label)| (label.as_str(), palette_color(index, palette)))
+        .zip(&colors)
+        .map(|(label, color)| (label.as_str(), color.as_str()))
         .collect();
     for node in tree_nodes.values_mut().filter_map(Value::as_object_mut) {
         let color = node
@@ -108,13 +103,8 @@ pub(super) fn annotate_category_colors(
     let names = cat_bounds.and_then(|bounds| bounds.get("names"));
     order
         .iter()
-        .enumerate()
-        .map(|(index, label)| {
-            (
-                display_name(names, label),
-                palette_color(index, palette).to_string(),
-            )
-        })
+        .zip(colors)
+        .map(|(label, color)| (display_name(names, label), color))
         .collect()
 }
 
@@ -194,40 +184,38 @@ pub(super) fn field_color<'a>(
         .as_str()
 }
 
-/// Color every node's `fieldColors[field]` from its `catLabels[field]`, and return the legend.
+/// Color every node's `fieldColors[key]` from its `catLabels[field]`, and return the legend.
 ///
-/// `labels` is the field's ordered legend (`treeCatLabels`), so each label takes the palette
-/// color at its position there. `names` maps each label to its display name (`treeCatNames`).
+/// `key` is the category track's `id`, which keeps tracks on one field apart. `labels` is the
+/// field's ordered legend (`treeCatLabels`), so each label takes the palette color at its
+/// position there. `names` maps each label to its display name (`treeCatNames`).
 /// Nodes without a label for `field` get no color.
 pub(super) fn annotate_field_colors(
     tree_nodes: &mut Map<String, Value>,
+    key: &str,
     field: &str,
     labels: &[String],
     names: Option<&Value>,
-    palette: &[String],
+    palette: &Palette,
 ) -> Vec<(String, String)> {
+    let colors = palette.colors(labels.len());
     let color_of: HashMap<&str, &str> = labels
         .iter()
-        .enumerate()
-        .map(|(index, label)| (label.as_str(), palette_color(index, palette)))
+        .zip(&colors)
+        .map(|(label, color)| (label.as_str(), color.as_str()))
         .collect();
     for node in tree_nodes.values_mut().filter_map(Value::as_object_mut) {
         let color = node_field_label(node, field)
             .and_then(|label| color_of.get(label))
             .copied();
         if let Some(color) = color {
-            set_field_color(node, field, color);
+            set_field_color(node, key, color);
         }
     }
     labels
         .iter()
-        .enumerate()
-        .map(|(index, label)| {
-            (
-                display_name(names, label),
-                palette_color(index, palette).to_string(),
-            )
-        })
+        .zip(colors)
+        .map(|(label, color)| (display_name(names, label), color))
         .collect()
 }
 
@@ -236,11 +224,11 @@ fn node_field_label<'a>(node: &'a Map<String, Value>, field: &str) -> Option<&'a
     node.get("catLabels")?.get(field)?.as_str()
 }
 
-/// Store `color` as the node's color for `field` under `fieldColors`.
-fn set_field_color(node: &mut Map<String, Value>, field: &str, color: &str) {
+/// Store `color` as the node's color for `key` under `fieldColors`.
+fn set_field_color(node: &mut Map<String, Value>, key: &str, color: &str) {
     let colors = node.entry(FIELD_COLORS_KEY).or_insert_with(|| json!({}));
     if let Some(colors) = colors.as_object_mut() {
-        colors.insert(field.to_string(), json!(color));
+        colors.insert(key.to_string(), json!(color));
     }
 }
 
@@ -580,7 +568,10 @@ pub(super) fn add_category_legend(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::report::palette::categorical_palette;
+
+    fn custom(colors: &[&str]) -> Palette {
+        Palette::parse(Some(&json!(colors))).unwrap()
+    }
 
     fn tree(value: Value) -> Map<String, Value> {
         value.as_object().cloned().unwrap()
@@ -603,13 +594,6 @@ mod tests {
     }
 
     #[test]
-    fn palette_cycles_after_last_color() {
-        let palette = categorical_palette(None).unwrap();
-        assert_eq!(palette_color(10, &palette), palette_color(0, &palette));
-        assert_ne!(palette_color(1, &palette), palette_color(0, &palette));
-    }
-
-    #[test]
     fn annotate_colors_follow_catbounds_order() {
         let mut nodes = tree(json!({
             "a": {"cat": "y"},
@@ -617,27 +601,41 @@ mod tests {
             "c": {}
         }));
         let bounds = json!({"labels": ["x", "y"]});
-        let palette = categorical_palette(None).unwrap();
+        let palette = custom(&["#111111", "#222222"]);
 
         let legend = annotate_category_colors(&mut nodes, Some(&bounds), &palette);
 
-        assert_eq!(nodes["a"]["catColor"], json!(palette_color(1, &palette)));
-        assert_eq!(nodes["b"]["catColor"], json!(palette_color(0, &palette)));
+        assert_eq!(nodes["a"]["catColor"], json!("#222222"));
+        assert_eq!(nodes["b"]["catColor"], json!("#111111"));
         assert!(nodes["c"].get(CAT_COLOR_KEY).is_none());
         assert_eq!(
             legend,
             vec![
-                ("x".to_string(), palette_color(0, &palette).to_string()),
-                ("y".to_string(), palette_color(1, &palette).to_string())
+                ("x".to_string(), "#111111".to_string()),
+                ("y".to_string(), "#222222".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn annotate_samples_a_sequential_palette_across_the_labels() {
+        let mut nodes = tree(json!({"a": {"cat": "x"}, "b": {"cat": "y"}}));
+        let bounds = json!({"labels": ["x", "y"]});
+        let palette = Palette::parse(Some(&json!("viridis"))).unwrap();
+
+        let legend = annotate_category_colors(&mut nodes, Some(&bounds), &palette);
+
+        assert_eq!(legend[0].1, palette.colors(2)[0]);
+        assert_eq!(legend[1].1, palette.colors(2)[1]);
+        assert_ne!(legend[0].1, legend[1].1);
+        assert_eq!(nodes["a"]["catColor"], json!(legend[0].1));
     }
 
     #[test]
     fn annotate_uses_custom_palette() {
         let mut nodes = tree(json!({"a": {"cat": "x"}, "b": {"cat": "y"}}));
         let bounds = json!({"labels": ["y", "x"]});
-        let palette = vec!["#000000".to_string(), "#ffffff".to_string()];
+        let palette = custom(&["#000000", "#ffffff"]);
 
         let legend = annotate_category_colors(&mut nodes, Some(&bounds), &palette);
 
@@ -656,13 +654,13 @@ mod tests {
     fn annotate_appends_unlisted_labels_in_sorted_order() {
         let mut nodes = tree(json!({"a": {"cat": "z"}, "b": {"cat": "m"}}));
 
-        let palette = categorical_palette(None).unwrap();
+        let palette = Palette::parse(None).unwrap();
 
         let legend = annotate_category_colors(&mut nodes, None, &palette);
 
         assert_eq!(legend[0].0, "m");
         assert_eq!(legend[1].0, "z");
-        assert_eq!(nodes["b"]["catColor"], json!(palette_color(0, &palette)));
+        assert_eq!(nodes["b"]["catColor"], json!(legend[0].1));
     }
 
     #[test]
@@ -777,9 +775,9 @@ mod tests {
             "c": {}
         }));
         let labels = vec!["genus".to_string(), "species".to_string()];
-        let palette = vec!["#111111".to_string(), "#222222".to_string()];
+        let palette = custom(&["#111111", "#222222"]);
 
-        annotate_field_colors(&mut nodes, "rank", &labels, None, &palette);
+        annotate_field_colors(&mut nodes, "rank", "rank", &labels, None, &palette);
 
         assert_eq!(field_color(&nodes, "a", "rank"), Some("#222222"));
         assert_eq!(field_color(&nodes, "b", "rank"), Some("#111111"));
@@ -787,13 +785,34 @@ mod tests {
     }
 
     #[test]
+    fn two_category_tracks_on_one_field_keep_their_own_colors() {
+        let mut nodes = tree(json!({"a": {"catLabels": {"rank": "genus"}}}));
+        let labels = vec!["genus".to_string()];
+        let first = custom(&["#111111"]);
+        let second = custom(&["#222222"]);
+
+        annotate_field_colors(&mut nodes, "rank", "rank", &labels, None, &first);
+        annotate_field_colors(&mut nodes, "rank_viridis", "rank", &labels, None, &second);
+
+        assert_eq!(field_color(&nodes, "a", "rank"), Some("#111111"));
+        assert_eq!(field_color(&nodes, "a", "rank_viridis"), Some("#222222"));
+    }
+
+    #[test]
     fn field_legend_shows_names_for_keys_in_legend_order() {
         let mut nodes = tree(json!({"a": {"catLabels": {"genus": "9606"}}}));
         let labels = vec!["9606".to_string(), "9615".to_string()];
         let names = json!({"9606": "dog", "9615": "Felis"});
-        let palette = vec!["#111111".to_string(), "#222222".to_string()];
+        let palette = custom(&["#111111", "#222222"]);
 
-        let legend = annotate_field_colors(&mut nodes, "genus", &labels, Some(&names), &palette);
+        let legend = annotate_field_colors(
+            &mut nodes,
+            "genus",
+            "genus",
+            &labels,
+            Some(&names),
+            &palette,
+        );
 
         assert_eq!(
             legend,
@@ -809,7 +828,7 @@ mod tests {
     fn category_legend_shows_names_from_catbounds() {
         let mut nodes = tree(json!({"a": {"cat": "9606"}}));
         let bounds = json!({"labels": ["9606"], "names": {"9606": "dog"}});
-        let palette = vec!["#111111".to_string()];
+        let palette = custom(&["#111111"]);
 
         let legend = annotate_category_colors(&mut nodes, Some(&bounds), &palette);
 
