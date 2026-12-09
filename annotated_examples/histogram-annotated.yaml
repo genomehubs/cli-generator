@@ -48,7 +48,9 @@ report:
       bin_count: 20
       scale: log10
     - position: cat
-      field: assembly_level
+      field: c_value
+      bin_count: 5
+      show_other: true
 
   # Optional category axis to split bars into series. Add to `axes`:
   #   - position: cat
@@ -81,7 +83,7 @@ display:
   # "top" draws the arc-style legend across the top of the plot, with
   # per-category counts when histogram.legend_counts is true (default). "right" keeps
   # the compact Vega legend.
-  legend: right
+  legend: top
   # Compact (small swatch) legend. Unset = auto, compact when width is below compact_width.
   compact_legend: false
   # Width in pixels below which the compact legend is chosen automatically.

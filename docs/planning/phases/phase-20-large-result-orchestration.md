@@ -734,3 +734,71 @@ When a label entry is present, `display.tree.band_order` is ignored.
 - **Verified live.** A `legend: top`, viridis, `number_format: ".2s"` scatter with an
   `assembly_level` category renders four merged categories, a shared-style legend, and axis
   ticks such as `1.6G` and `15k`.
+
+### 20.24 Category consolidation and raw scatter points (implemented)
+
+- **One category core.** Case folding, aliases (`fixed_values` groups) and display labels
+  live in `crates/genomehubs-query/src/report/cat_alias.rs` (`group_for`,
+  `fold_case_labels`, `range_labels`, `numeric_bucket_labels`). Tree, histogram, scatter and
+  bounds code call it, so there is no per-report reimplementation. `rank_display_labels`
+  maps rank taxon IDs to names for histogram and scatter.
+- **Numeric categories.** Numeric categories are bucketed by value range on tree, histogram
+  and scatter. Labels are formatted as `a to b` (the histogram separator changed from
+  `" to{}"`).
+- **Root cause of dropped numeric scatter.** `c_value` is ES type `half_float`, which
+  `infer_value_type_async` did not recognise. It defaulted to keyword, so the numeric
+  category was silently dropped. `value_type_for_es_type` maps it to numeric. Attribute
+  reads (`find_attr_numeric`) now include `half_float_value`.
+- **Raw scatter points support rank and numeric categories.** `fetch_raw_point_data` takes a
+  `RawCatSource`, which resolves a point's category key the same way as the aggregated
+  path. Rank points use the lineage ancestor ID, and numeric points use the bucket key.
+  Keys match `cats` and `by_cat`. A rank point with no lineage ancestor is dropped when
+  `show_other` is false, and a keyword point with a missing attribute is now dropped in
+  that case as well. Both are behaviour changes.
+- **Raw point size is capped at the ES window.** `RAW_POINT_WINDOW` (10,000) caps
+  `scatter_threshold` for the raw fetch. A larger threshold previously produced an ES
+  `Result window is too large` 400, which was swallowed and returned no `rawData`. The
+  failure is now logged with `tracing::warn!`. Raw points remain all-or-nothing: they are
+  fetched only when total hits fit within the effective limit.
+- **Verified live.** Rank categories (`order`) return raw points keyed by ancestor ID,
+  with `other` present and names in `cat.tick_labels`. Numeric `c_value` returns raw points
+  keyed by bucket start, matching `cats`.
+- **Open.** The map path still uses the keyword-only `resolve_cat_label` and is untested.
+  Scatter z-value size, point shape, and tufte-style collapse above `scatter_threshold` are
+  planned in 20.25.
+
+### 20.25 Scatter size channel, shape and clade collapse (planned)
+
+Design decisions confirmed with the user:
+
+- **z-value size channel.** An optional `z` axis (`position: z`) carries a raw attribute value.
+  It is never aggregated. Its min and max come from the raw values, for scaling only. The
+  axis spec has a user-definable `scale` of `linear`, `sqrt` (default) or `log`, the same
+  scale option as the histogram y axis. Area is proportional to the scaled value (`sqrt`
+  default).
+- **Size legend.** When `z` is set, the legend has a size entry with example circles at min,
+  mid and max z values. The labels use `display.number_format`.
+- **Size options.** `point_size` is the smallest size when `z` is set, and the single size
+  when it is not. The new `max_point_size` is the largest size used by `z`. Both are in
+  `display`.
+- **Shape option.** `display.point_shape` takes `dot` (default), `ring`, `square` or `cross`.
+  It applies to every scatter point, including collapsed-clade outliers.
+- **Collapse above `scatter_threshold`.** Replaces revert-to-bin. The default grouping is
+  phylogenetic (taxon, assembly or sample index, via lineage). Category grouping is an option.
+  Collapse runs per group, and each group has two summaries, both drawn:
+  - **Tufte rangefinder.** Median, inner and outer quantile bands.
+  - **Kite (blobtoolkit style).** A median cross. Its major axis is oriented to the main
+    correlation of the core points (PCA). Lines run from the median out to confidence
+    intervals along each axis. A bounding box is formed by four lines that join the ends of
+    the perpendicular lines. Outliers outside the box are drawn as individual points.
+
+Open points to settle before implementation:
+
+- Clade granularity for phylogenetic grouping. Use the same leaf target as trees, or a rank
+  setting?
+- Whether collapse replaces bin, or whether `scatter_overflow: bin | collapse` keeps bin as
+  an option.
+- Quantile and confidence levels for the rangefinder and kite (for example 25/75 and 2.5/97.5).
+- Minimum group size before a group is collapsed rather than drawn as points.
+- Whether the kite is computed in the Rust API (preferred, per the Rust-first rule) and
+  returned as geometry, so the SDKs and the plot builder do not reimplement it.

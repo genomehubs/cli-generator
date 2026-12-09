@@ -1,0 +1,64 @@
+# Annotated example: sources report
+#
+# Based on examples/report/sources.json. Shows a bar chart of data sources
+# (attribution) for the records in the query: one bar per source, with the
+# count of records from each.
+#
+# Sections: query, params, report (data), display (rendering).
+# Conventions: enumerated values are listed as "a" | "b"; the first is the
+# default where one is stated.
+
+query:
+  # Search index: "taxon" | "assembly" | "sample".
+  index: taxon
+  taxa:
+    - Mammalia
+  # "tree" (root plus descendants) | "name" (named taxa only).
+  taxon_filter_type: tree
+
+params:
+  # Taxonomy used to resolve names: "ncbi" | "gbif".
+  taxonomy: ncbi
+
+report:
+  # Report type. The sources report has no data options; the source list is
+  # read from the index.
+  report: sources
+
+display:
+  # ---- Universal options ----------------------------------------------------
+  title: Data sources
+  subtitle: Mammalia
+  width: 900
+  height: 500
+  # Bar chart has no series legend by default; "none" | "top" | "right" | "bottom" | "left".
+  legend: none
+  font_size: 12
+  number_format: ",d"
+  palette: category10
+  opacity: 0.9
+
+  # ---- Sources-specific options --------------------------------------------
+  sources:
+    # Source-name axis: the horizontal bar labels, one per source.
+    source_axis:
+      label: Source
+      tick_label_max_length: 30
+      show_tick_labels: true
+
+    # Value axis: the bar lengths (record counts).
+    value_axis:
+      label: Records
+      number_format: ",d"
+      show_tick_labels: true
+
+# ---------------------------------------------------------------------------
+# AXIS OPTIONS REFERENCE (source_axis / value_axis)
+# ---------------------------------------------------------------------------
+# label                 string. Axis title; unset = field name.
+# tick_label_angle      integer degrees. 0 horizontal; -45 or -90 for long labels.
+# tick_label_stride     integer >= 1. 1 = every label; unset = auto.
+# tick_label_max_length integer. Source names truncated with "…".
+# tick_label_placement  "on_tick" | "between_ticks". on_tick centres the label on the tick (numeric bins); between_ticks centres it between ticks (category bins).
+# show_tick_labels      true | false. Unset = shown when width >= compact_width.
+# number_format         d3 format string for this axis.

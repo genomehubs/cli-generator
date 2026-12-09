@@ -11,13 +11,17 @@ use std::collections::HashSet;
 
 /// Maximum number of tree nodes drawn in a single tree report (server-side hard limit).
 const MAX_TREE_NODES: usize = 100_000;
+
+/// Largest raw point set fetched for scatter; matches the ES `index.max_result_window` default.
+const RAW_POINT_WINDOW: usize = 10_000;
 use genomehubs_query::query::parse_attribute_conjunction;
 use genomehubs_query::query::{QueryParams, SearchQuery};
 use genomehubs_query::report::axis::{
     AxisInput, AxisRole, AxisSpec, AxisSummary, SortMode, ValueType,
 };
 use genomehubs_query::report::cat_alias::{
-    fold_case_groups, fold_case_labels, group_aliases, group_for, CatGroup,
+    bucket_index, fold_case_groups, fold_case_labels, group_aliases, group_for,
+    numeric_bucket_labels, range_labels, uniform_boundaries, CatGroup,
 };
 use genomehubs_query::report::cat_select::select_categories;
 use genomehubs_query::report::tree_collapse::{
@@ -533,39 +537,9 @@ pub async fn run_histogram_report(
                                 if nums.is_empty() {
                                     final_cat_labels = keys;
                                 } else {
-                                    let width = if nums.len() >= 2 {
-                                        nums[1] - nums[0]
-                                    } else {
-                                        1.0
-                                    };
-                                    let mut boundaries = nums.clone();
-                                    boundaries.push(nums.last().copied().unwrap_or(0.0) + width);
+                                    let (labels, boundaries) = numeric_bucket_labels(&nums);
                                     // Attach numeric boundaries for the axis
-                                    cat_tick_values = Some(boundaries.clone());
-                                    let mut labels: Vec<String> = Vec::with_capacity(nums.len());
-                                    for i in 0..nums.len() {
-                                        let left = nums[i];
-                                        let right = boundaries[i + 1];
-                                        let fmt = |v: f64| {
-                                            // Format as 3sf scientific/engineering notation (e.g. 2.13G)
-                                            let abs_v = v.abs();
-                                            let (scaled, suffix) = if abs_v >= 1e9 {
-                                                (v / 1e9, "G")
-                                            } else if abs_v >= 1e6 {
-                                                (v / 1e6, "M")
-                                            } else if abs_v >= 1e3 {
-                                                (v / 1e3, "k")
-                                            } else {
-                                                (v, "")
-                                            };
-                                            if suffix.is_empty() {
-                                                format!("{:.3}", scaled)
-                                            } else {
-                                                format!("{:.3}{}", scaled, suffix)
-                                            }
-                                        };
-                                        labels.push(format!("{} to{}", fmt(left), fmt(right)));
-                                    }
+                                    cat_tick_values = Some(boundaries);
                                     final_cat_labels = labels;
                                 }
                             }
@@ -917,13 +891,17 @@ pub async fn run_tree_report(
         .as_ref()
         .map(|spec| group_aliases(&spec.opts.fixed_values))
         .unwrap_or_default();
-    let cat_labels: Vec<String> = if cat_groups.is_empty() {
+    let cat_edges: Vec<f64> = cat_bounds_opt
+        .as_ref()
+        .map(numeric_category_edges)
+        .unwrap_or_default();
+    let cat_labels: Vec<String> = if !cat_groups.is_empty() {
+        group_labels(&cat_groups)
+    } else {
         cat_bounds_opt
             .as_ref()
-            .map(|b| fold_case_labels(&b.cat_labels))
+            .map(|b| ungrouped_cat_labels(b, &cat_edges))
             .unwrap_or_default()
-    } else {
-        group_labels(&cat_groups)
     };
     let attr_cat_field: Option<&str> = if cat_is_rank {
         None
@@ -934,6 +912,7 @@ pub async fn run_tree_report(
         field: field.to_string(),
         labels: cat_labels.clone(),
         groups: cat_groups.clone(),
+        boundaries: cat_edges,
         show_other: false,
     });
     let cats = CatBindings {
@@ -1583,13 +1562,7 @@ async fn infer_value_type_async(
                 if let serde_json::Value::Object(fields) = group {
                     if let Some(serde_json::Value::Object(meta_obj)) = fields.get(field) {
                         if let Some(type_str) = meta_obj.get("type").and_then(|v| v.as_str()) {
-                            return match type_str {
-                                "date" => ValueType::Date,
-                                "keyword" => ValueType::Keyword,
-                                "long" | "integer" | "float" | "double" => ValueType::Numeric,
-                                "geo_point" => ValueType::GeoPoint,
-                                _ => ValueType::Keyword,
-                            };
+                            return value_type_for_es_type(type_str);
                         }
                     }
                 }
@@ -1597,6 +1570,21 @@ async fn infer_value_type_async(
         }
     }
     ValueType::Numeric
+}
+
+/// Map an Elasticsearch attribute `type` string to a [`ValueType`].
+///
+/// Covers every ES numeric type (including `half_float`, used by `c_value`);
+/// unrecognised types fall back to keyword.
+fn value_type_for_es_type(type_str: &str) -> ValueType {
+    match type_str {
+        "date" => ValueType::Date,
+        "keyword" => ValueType::Keyword,
+        "geo_point" => ValueType::GeoPoint,
+        "long" | "integer" | "short" | "byte" | "double" | "float" | "half_float"
+        | "scaled_float" | "unsigned_long" => ValueType::Numeric,
+        _ => ValueType::Keyword,
+    }
 }
 
 /// Resolve an [`AxisSpec`] for the given role from a report config.
@@ -1865,12 +1853,15 @@ async fn find_tree_lca(
 /// Category labels for one field, used to bin tree nodes into categories.
 ///
 /// When `groups` is set, raw values are mapped to their group's label; `labels` lists those labels.
+/// When `boundaries` is set, numeric values are mapped to the bucket `labels[i]` spanning
+/// `boundaries[i]..boundaries[i + 1]`.
 /// When `show_other` is set, values that match no label fall into the `other` bucket.
 #[derive(Clone)]
 struct CatBinning {
     field: String,
     labels: Vec<String>,
     groups: Vec<CatGroup>,
+    boundaries: Vec<f64>,
     show_other: bool,
 }
 
@@ -1879,6 +1870,26 @@ const OTHER_LABEL: &str = "other";
 
 /// Category-track entry keys that set the bins of a category track.
 const CATEGORY_BIN_KEYS: [&str; 3] = ["values", "bin_count", "show_other"];
+
+/// Uniform bucket edges for a numeric category field, or none for other value types.
+fn numeric_category_edges(bounds: &BoundsResult) -> Vec<f64> {
+    match bounds.domain {
+        Some(domain) if matches!(bounds.value_type, ValueType::Numeric) => {
+            uniform_boundaries(domain, bounds.tick_count)
+        }
+        _ => vec![],
+    }
+}
+
+/// Labels for a category field with no declared groups: range labels when bucketed by `edges`,
+/// otherwise the case-folded labels from the bounds.
+fn ungrouped_cat_labels(bounds: &BoundsResult, edges: &[f64]) -> Vec<String> {
+    if edges.is_empty() {
+        fold_case_labels(&bounds.cat_labels)
+    } else {
+        range_labels(edges)
+    }
+}
 
 /// Category binnings for the tree: the report cat axis and each category-track field.
 #[derive(Default)]
@@ -1955,8 +1966,9 @@ async fn track_cat_binnings(
         } else {
             declared
         };
+        let edges = numeric_category_edges(&bounds);
         let labels = if groups.is_empty() {
-            fold_case_labels(&bounds.cat_labels)
+            ungrouped_cat_labels(&bounds, &edges)
         } else {
             group_labels(&groups)
         };
@@ -1964,6 +1976,7 @@ async fn track_cat_binnings(
             field,
             labels: labels_with_other(labels, show_other),
             groups,
+            boundaries: edges,
             show_other,
         });
     }
@@ -3476,6 +3489,9 @@ fn compute_tree_depths(
 /// the label of the group that lists it, so `chromosome` and `complete genome` share a label.
 /// A keyword that no group lists falls into `other` when `show_other` is set.
 fn resolve_binned_cat_label(src: &Value, binning: &CatBinning) -> Option<String> {
+    if !binning.boundaries.is_empty() {
+        return resolve_numeric_cat_label(src, binning);
+    }
     if binning.groups.is_empty() {
         return resolve_cat_label(src, &binning.field, &binning.labels);
     }
@@ -3483,6 +3499,28 @@ fn resolve_binned_cat_label(src: &Value, binning: &CatBinning) -> Option<String>
     group_for(raw, &binning.groups)
         .map(|group| group.label.clone())
         .or_else(|| binning.show_other.then(|| OTHER_LABEL.to_string()))
+}
+
+/// The label of the numeric bucket holding a document's value for `binning`'s field.
+///
+/// Values outside the bucket boundaries fall into `other` when `show_other` is set.
+fn resolve_numeric_cat_label(src: &Value, binning: &CatBinning) -> Option<String> {
+    let value = numeric_attr(src, &binning.field)?;
+    bucket_index(value, &binning.boundaries)
+        .and_then(|index| binning.labels.get(index).cloned())
+        .or_else(|| binning.show_other.then(|| OTHER_LABEL.to_string()))
+}
+
+/// The numeric value of the attribute `field` on a document, from its first populated value column.
+fn numeric_attr(src: &Value, field: &str) -> Option<f64> {
+    let attr = src
+        .get("attributes")?
+        .as_array()?
+        .iter()
+        .find(|attr| attr.get("key").and_then(Value::as_str) == Some(field))?;
+    ["long_value", "float_value", "half_float_value"]
+        .iter()
+        .find_map(|column| attr.get(*column)?.as_f64())
 }
 
 /// The `keyword_value` of the attribute `field` on a document, when it has one.
@@ -3495,53 +3533,27 @@ fn keyword_attr<'a>(src: &'a Value, field: &str) -> Option<&'a str> {
         .as_str()
 }
 
-/// Resolve a cat label for the given field from a document's `attributes` array.
+/// Resolve a keyword cat label for `cat_field` from a document's `attributes` array.
 ///
-/// Finds the attribute matching `cat_field`, extracts its representative value
-/// (same priority as `extract_tree_field`), then maps it to the label from
-/// `cat_labels` that best matches — for keyword fields this is a direct string
-/// match; for numeric fields we pick the label whose index corresponds to the
-/// bucket the value falls in (labels are ordered by `cat_bounds.cat_labels`).
+/// A keyword matches a label ignoring case; a keyword that matches no label falls into `other`
+/// when `other` is the last label. Numeric categories are bucketed by `resolve_numeric_cat_label`.
 ///
 /// Returns `None` when the field is absent or the value cannot be mapped.
 fn resolve_cat_label(src: &Value, cat_field: &str, cat_labels: &[String]) -> Option<String> {
     if cat_labels.is_empty() {
         return None;
     }
-    let attrs = src.get("attributes").and_then(|a| a.as_array())?;
-    for attr in attrs {
-        if attr.get("key").and_then(|k| k.as_str()) != Some(cat_field) {
-            continue;
-        }
-        // Try keyword value first (direct label match)
-        if let Some(kw) = attr.get("keyword_value").and_then(|v| v.as_str()) {
-            // Direct match in cat_labels, ignoring case
-            if let Some(label) = cat_labels
-                .iter()
-                .find(|l| l.to_lowercase() == kw.to_lowercase())
-            {
-                return Some(label.clone());
-            }
-            // Fall through to "other" if present
-            return cat_labels.last().filter(|l| l.as_str() == "other").cloned();
-        }
-        // Numeric value — return the label for the bucket index matching its position
-        // The label order mirrors cat_bounds.cat_labels which is ordered by bucket key.
-        // We rely on the label itself being the representative string; the UI uses
-        // the label string, not an index, so we return whatever label was assigned
-        // to the bucket containing this value.  Since we don't have the bucket
-        // boundaries here (only labels), we return the first label as a best-effort
-        // for numeric fields when a direct match isn't possible.
-        //
-        // Full resolution requires the bounds to be passed in; deferred to the
-        // cat_rank propagation step which works at the response level.
-        let _val = attr
-            .get("long_value")
-            .or_else(|| attr.get("float_value"))
-            .or_else(|| attr.get("half_float_value"))?;
-        return cat_labels.first().cloned();
-    }
-    None
+    let kw = keyword_attr(src, cat_field)?;
+    cat_labels
+        .iter()
+        .find(|label| label.to_lowercase() == kw.to_lowercase())
+        .cloned()
+        .or_else(|| {
+            cat_labels
+                .last()
+                .filter(|label| label.as_str() == "other")
+                .cloned()
+        })
 }
 
 /// Propagate cat labels from ancestors at `cat_rank` down to unlabelled descendants.
@@ -3973,7 +3985,13 @@ fn find_attr_numeric(attrs: &[Value], field: &str) -> Option<f64> {
         if attr.get("key").and_then(|k| k.as_str()) != Some(field) {
             continue;
         }
-        for value_key in &["long_value", "integer_value", "float_value", "double_value"] {
+        for value_key in &[
+            "long_value",
+            "integer_value",
+            "float_value",
+            "half_float_value",
+            "double_value",
+        ] {
             if let Some(v) = attr.get(value_key).and_then(|v| v.as_f64()) {
                 return Some(v);
             }
@@ -4010,6 +4028,24 @@ fn find_attr_keyword(attrs: &[Value], field: &str) -> Option<String> {
                 .and_then(|v| v.as_str())
                 .map(String::from)
         })
+}
+
+/// Set `cats`, `cat.tick_labels`, `cat.tick_values` and `cat.domain` for numeric scatter categories.
+///
+/// Bucket keys are read from `by_cat` (the ES histogram keys, which are the indexes used for
+/// counts), sorted numerically, and labelled as ranges via the shared bucket helper.
+fn apply_numeric_cat_buckets(report_data: &mut Value, by_cat: &Value) {
+    let keys = numeric_cat_keys(by_cat);
+    let raw_keys: Vec<String> = keys.iter().map(f64::to_string).collect();
+    let (labels, boundaries) = numeric_bucket_labels(&keys);
+    report_data["cats"] = json!(raw_keys);
+    if let Some(cat_obj) = report_data.get_mut("cat").and_then(Value::as_object_mut) {
+        if let (Some(&first), Some(&last)) = (boundaries.first(), boundaries.last()) {
+            cat_obj.insert("domain".to_string(), json!([first, last]));
+        }
+        cat_obj.insert("tick_labels".to_string(), json!(labels));
+        cat_obj.insert("tick_values".to_string(), json!(boundaries));
+    }
 }
 
 /// Extract per-category per-x-bucket counts and per-x-bucket y-counts from a scatter response.
@@ -4412,9 +4448,7 @@ async fn fetch_raw_point_data(
     x_is_taxon_rank: bool,
     y_field: &str,
     y_is_taxon_rank: bool,
-    cat_field: Option<&str>,
-    cat_labels: &[String],
-    show_other: bool,
+    cat_source: Option<&RawCatSource>,
     x_fixed_terms: Option<&[String]>,
     threshold: usize,
 ) -> Value {
@@ -4476,7 +4510,10 @@ async fn fetch_raw_point_data(
     let resp = match es_client::execute_search(&state.client, &state.es_base, index, &es_body).await
     {
         Ok(r) => r,
-        Err(_) => return Value::Null,
+        Err(error) => {
+            tracing::warn!(error = %error, "raw scatter point fetch failed; omitting rawData");
+            return Value::Null;
+        }
     };
 
     let hits = resp
@@ -4488,7 +4525,6 @@ async fn fetch_raw_point_data(
     let mut raw_data: std::collections::BTreeMap<String, Vec<Value>> =
         std::collections::BTreeMap::new();
 
-    let cat_groups = fold_case_groups(cat_labels);
     for hit in &hits {
         let src = &hit["_source"];
         let scientific_name = src
@@ -4612,12 +4648,11 @@ async fn fetch_raw_point_data(
             continue;
         };
 
-        let cat_key = match cat_field {
-            Some(cf) => scatter_point_cat(
-                &find_attr_keyword(&attrs, cf).unwrap_or_default(),
-                &cat_groups,
-                show_other,
-            ),
+        let cat_key = match cat_source {
+            Some(source) => match source.point_cat(src, &attrs) {
+                Some(key) => key,
+                None => continue,
+            },
             None => "all".to_string(),
         };
 
@@ -4654,6 +4689,114 @@ fn scatter_point_cat(stored: &str, cat_groups: &[CatGroup], show_other: bool) ->
         None if show_other => "other".to_string(),
         None => stored.to_string(),
     }
+}
+
+/// Category source for raw scatter points, built from the same labels or buckets as `by_cat`.
+enum RawCatSource {
+    /// Keyword or taxon-rank category; keyword values are folded against `groups`.
+    Labels {
+        field: String,
+        is_rank: bool,
+        groups: Vec<CatGroup>,
+        show_other: bool,
+    },
+    /// Numeric category; a value is bucketed by `boundaries` and keyed by `keys`, the `by_cat` keys.
+    Numeric {
+        field: String,
+        boundaries: Vec<f64>,
+        keys: Vec<String>,
+        show_other: bool,
+    },
+}
+
+impl RawCatSource {
+    /// Category key for one raw point, or `None` when the point is outside every category.
+    fn point_cat(&self, src: &Value, attrs: &[Value]) -> Option<String> {
+        match self {
+            Self::Labels {
+                field,
+                is_rank,
+                groups,
+                show_other,
+            } => {
+                let stored = if *is_rank {
+                    lineage_taxon_id(src, field)
+                } else {
+                    find_attr_keyword(attrs, field)
+                };
+                match stored {
+                    Some(value) => Some(scatter_point_cat(&value, groups, *show_other)),
+                    None if *show_other => Some("other".to_string()),
+                    None => None,
+                }
+            }
+            Self::Numeric {
+                field,
+                boundaries,
+                keys,
+                show_other,
+            } => {
+                let index = find_attr_numeric(attrs, field)
+                    .and_then(|value| bucket_index(value, boundaries));
+                match index.and_then(|i| keys.get(i)) {
+                    Some(key) => Some(key.clone()),
+                    None if *show_other => Some("other".to_string()),
+                    None => None,
+                }
+            }
+        }
+    }
+}
+
+/// Build the raw-point category source for a scatter category.
+///
+/// Uses the same classification as the aggregated `by_cat` path: taxon-rank and keyword
+/// categories match `cat_labels`, and every other type is bucketed by the `by_cat` keys.
+fn raw_cat_source(
+    field: &str,
+    value_type: ValueType,
+    cat_labels: &[String],
+    show_other: bool,
+    by_cat: &Value,
+) -> RawCatSource {
+    if matches!(value_type, ValueType::Keyword | ValueType::TaxonRank) {
+        return RawCatSource::Labels {
+            field: field.to_string(),
+            is_rank: matches!(value_type, ValueType::TaxonRank),
+            groups: fold_case_groups(cat_labels),
+            show_other,
+        };
+    }
+    let keys = numeric_cat_keys(by_cat);
+    RawCatSource::Numeric {
+        field: field.to_string(),
+        boundaries: numeric_bucket_labels(&keys).1,
+        keys: keys.iter().map(f64::to_string).collect(),
+        show_other,
+    }
+}
+
+/// Numeric `by_cat` keys (ES bucket starts), parsed and sorted ascending.
+fn numeric_cat_keys(by_cat: &Value) -> Vec<f64> {
+    let mut keys: Vec<f64> = by_cat
+        .as_object()
+        .map(|map| map.keys().filter_map(|k| k.parse::<f64>().ok()).collect())
+        .unwrap_or_default();
+    keys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    keys
+}
+
+/// Taxon id of the lineage ancestor at `rank`, as a string.
+fn lineage_taxon_id(src: &Value, rank: &str) -> Option<String> {
+    let ancestor = src
+        .get("lineage")?
+        .as_array()?
+        .iter()
+        .find(|anc| anc.get("taxon_rank").and_then(Value::as_str) == Some(rank))?;
+    let id = ancestor.get("taxon_id")?;
+    id.as_str()
+        .map(String::from)
+        .or_else(|| id.as_u64().map(|n| n.to_string()))
 }
 
 /// Run a scatter report.
@@ -5025,12 +5168,20 @@ pub async fn run_scatter_report(
     // For categorical axes (keyword/taxon) we also want raw points so the
     // client/converter can jitter points within categories for visibility.
     // Only fetch rawData when the total matched hits are within the configured
-    // `scatter_threshold`. Previously we also fetched raw points for categorical
-    // axes to enable client jittering; that behaviour is opt-in and not the
-    // default — respect the threshold by default.
-    let should_fetch_raw = total_hits as usize <= scatter_threshold;
+    // `scatter_threshold`, capped at the ES result window so the search size is valid.
+    let raw_limit = scatter_threshold.min(RAW_POINT_WINDOW);
+    let should_fetch_raw = total_hits as usize <= raw_limit;
 
     let raw_data = if should_fetch_raw {
+        let raw_cat_source = cat_spec_opt.as_ref().map(|spec| {
+            raw_cat_source(
+                &spec.field,
+                spec.value_type,
+                &cat_labels,
+                show_other_cat,
+                &by_cat,
+            )
+        });
         fetch_raw_point_data(
             state,
             index,
@@ -5039,15 +5190,13 @@ pub async fn run_scatter_report(
             matches!(x_spec.value_type, ValueType::TaxonRank),
             y_field.as_str(),
             matches!(y_spec.value_type, ValueType::TaxonRank),
-            cat_field_str,
-            &cat_labels,
-            show_other_cat,
+            raw_cat_source.as_ref(),
             if !x_bounds.fixed_terms.is_empty() {
                 Some(&x_bounds.fixed_terms[..])
             } else {
                 None
             },
-            scatter_threshold,
+            raw_limit,
         )
         .await
     } else {
@@ -5088,7 +5237,7 @@ pub async fn run_scatter_report(
     // avoid duplication.
 
     if !by_cat.is_null() {
-        report_data["by_cat"] = by_cat;
+        report_data["by_cat"] = by_cat.clone();
         report_data["yValuesByCat"] = y_values_by_cat;
         if let Some(ref cat_spec) = cat_spec_opt {
             report_data["cat"] = json!({
@@ -5097,10 +5246,14 @@ pub async fn run_scatter_report(
                 "scale": format!("{:?}", cat_spec.opts.scale).to_lowercase()
             });
         }
-        report_data["cats"] = json!(cat_labels);
-        if let (Some(cat_spec), false) = (cat_spec_opt.as_ref(), cat_labels.is_empty()) {
-            let display_labels = rank_display_labels(state, cat_spec, &cat_labels).await;
-            report_data["cat"]["tick_labels"] = json!(display_labels);
+        if cat_is_numeric {
+            apply_numeric_cat_buckets(&mut report_data, &by_cat);
+        } else {
+            report_data["cats"] = json!(cat_labels);
+            if let (Some(cat_spec), false) = (cat_spec_opt.as_ref(), cat_labels.is_empty()) {
+                let display_labels = rank_display_labels(state, cat_spec, &cat_labels).await;
+                report_data["cat"]["tick_labels"] = json!(display_labels);
+            }
         }
     }
 
@@ -5763,6 +5916,7 @@ mod tests {
             field: "assembly_level".to_string(),
             labels: group_labels(&groups),
             groups,
+            boundaries: vec![],
             show_other: true,
         };
         let src = json!({
@@ -5794,6 +5948,7 @@ mod tests {
             field: "assembly_level".to_string(),
             labels: group_labels(&groups),
             groups,
+            boundaries: vec![],
             show_other: false,
         };
         let src = json!({
@@ -5812,12 +5967,38 @@ mod tests {
             field: "assembly_level".to_string(),
             labels: group_labels(&groups),
             groups,
+            boundaries: vec![],
             show_other: false,
         };
         let src = json!({
             "attributes": [{"key": "assembly_level", "keyword_value": "scaffold"}]
         });
         assert_eq!(resolve_binned_cat_label(&src, &binning), None);
+    }
+
+    #[test]
+    fn resolve_binned_cat_label_buckets_numeric_value_by_boundaries() {
+        let binning = CatBinning {
+            field: "c_value".to_string(),
+            labels: vec![
+                "0 to 1".to_string(),
+                "1 to 2".to_string(),
+                "other".to_string(),
+            ],
+            groups: vec![],
+            boundaries: vec![0.0, 1.0, 2.0],
+            show_other: true,
+        };
+        let inside = json!({"attributes": [{"key": "c_value", "float_value": 1.5}]});
+        let outside = json!({"attributes": [{"key": "c_value", "float_value": 3.0}]});
+        assert_eq!(
+            resolve_binned_cat_label(&inside, &binning),
+            Some("1 to 2".to_string())
+        );
+        assert_eq!(
+            resolve_binned_cat_label(&outside, &binning),
+            Some("other".to_string())
+        );
     }
 
     #[test]
@@ -5829,6 +6010,43 @@ mod tests {
             scatter_point_cat("Chromosome", &groups, false),
             "Chromosome"
         );
+    }
+
+    #[test]
+    fn raw_point_rank_cat_uses_lineage_ancestor_id() {
+        let src = json!({
+            "lineage": [
+                {"taxon_rank": "order", "taxon_id": "9989"},
+                {"taxon_rank": "family", "taxon_id": "9990"}
+            ]
+        });
+        let source = RawCatSource::Labels {
+            field: "order".to_string(),
+            is_rank: true,
+            groups: fold_case_groups(&["9989".to_string()]),
+            show_other: true,
+        };
+        assert_eq!(source.point_cat(&src, &[]), Some("9989".to_string()));
+        let other_rank = json!({"lineage": [{"taxon_rank": "order", "taxon_id": 7}]});
+        assert_eq!(
+            source.point_cat(&other_rank, &[]),
+            Some("other".to_string())
+        );
+    }
+
+    #[test]
+    fn raw_point_numeric_cat_buckets_value_to_by_cat_key() {
+        let by_cat = json!({"1": [0], "3": [0], "5": [0]});
+        let source = raw_cat_source("c_value", ValueType::Numeric, &[], false, &by_cat);
+        let attrs = vec![json!({"key": "c_value", "float_value": 3.5})];
+        assert_eq!(source.point_cat(&json!({}), &attrs), Some("3".to_string()));
+        let top_edge = vec![json!({"key": "c_value", "float_value": 7.0})];
+        assert_eq!(
+            source.point_cat(&json!({}), &top_edge),
+            Some("5".to_string())
+        );
+        let outside = vec![json!({"key": "c_value", "float_value": 99.0})];
+        assert_eq!(source.point_cat(&json!({}), &outside), None);
     }
 
     #[test]
@@ -5848,6 +6066,7 @@ mod tests {
             field: field.to_string(),
             labels: labels.iter().map(|label| label.to_string()).collect(),
             groups: vec![],
+            boundaries: vec![],
             show_other: false,
         }
     }
@@ -5859,6 +6078,13 @@ mod tests {
         assert!(shared_axis_binning(Some(&axis), "assembly_level", true).is_none());
         assert!(shared_axis_binning(Some(&axis), "genus", false).is_none());
         assert!(shared_axis_binning(None, "assembly_level", false).is_none());
+    }
+
+    #[test]
+    fn value_type_for_es_type_treats_half_float_as_numeric() {
+        assert_eq!(value_type_for_es_type("half_float"), ValueType::Numeric);
+        assert_eq!(value_type_for_es_type("scaled_float"), ValueType::Numeric);
+        assert_eq!(value_type_for_es_type("keyword"), ValueType::Keyword);
     }
 
     #[test]
@@ -5986,6 +6212,7 @@ mod tests {
                 field: "assembly_level".to_string(),
                 labels: vec!["scaffold".to_string()],
                 groups: vec![],
+                boundaries: vec![],
                 show_other: false,
             }),
             tracks: vec![],
@@ -6025,6 +6252,7 @@ mod tests {
                 field: "assembly_level".to_string(),
                 labels: vec!["Chromosome".to_string()],
                 groups: vec![],
+                boundaries: vec![],
                 show_other: false,
             }],
         };

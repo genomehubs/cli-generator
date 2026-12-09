@@ -77,9 +77,104 @@ pub fn group_for<'a>(raw: &str, groups: &'a [CatGroup]) -> Option<&'a CatGroup> 
     })
 }
 
+/// Format a bucket bound to three significant figures with a G/M/k suffix (e.g. `2.130G`).
+pub fn format_bucket_bound(value: f64) -> String {
+    let magnitude = value.abs();
+    let (scaled, suffix) = if magnitude >= 1e9 {
+        (value / 1e9, "G")
+    } else if magnitude >= 1e6 {
+        (value / 1e6, "M")
+    } else if magnitude >= 1e3 {
+        (value / 1e3, "k")
+    } else {
+        (value, "")
+    };
+    format!("{:.3}{}", scaled, suffix)
+}
+
+/// One range label per adjacent pair of `boundaries`, e.g. `1.000G to 2.000G`.
+pub fn range_labels(boundaries: &[f64]) -> Vec<String> {
+    boundaries
+        .windows(2)
+        .map(|pair| {
+            format!(
+                "{} to {}",
+                format_bucket_bound(pair[0]),
+                format_bucket_bound(pair[1])
+            )
+        })
+        .collect()
+}
+
+/// Range labels and boundaries for numeric category buckets with ascending left edges `keys`.
+///
+/// The final bucket's right edge is one key-width past its key. Returns `(labels, boundaries)`
+/// with one label per key and `keys.len() + 1` boundaries.
+pub fn numeric_bucket_labels(keys: &[f64]) -> (Vec<String>, Vec<f64>) {
+    let Some(&last) = keys.last() else {
+        return (vec![], vec![]);
+    };
+    let width = if keys.len() >= 2 {
+        keys[1] - keys[0]
+    } else {
+        1.0
+    };
+    let mut boundaries = keys.to_vec();
+    boundaries.push(last + width);
+    (range_labels(&boundaries), boundaries)
+}
+
+/// Split `domain` into `buckets` uniform buckets, returning the `buckets + 1` boundaries.
+pub fn uniform_boundaries(domain: [f64; 2], buckets: usize) -> Vec<f64> {
+    let buckets = buckets.max(1);
+    let width = (domain[1] - domain[0]) / buckets as f64;
+    (0..=buckets)
+        .map(|step| domain[0] + width * step as f64)
+        .collect()
+}
+
+/// Index of the bucket holding `value` among ascending `boundaries`.
+///
+/// Buckets are left-closed; the top boundary belongs to the last bucket. Returns `None` when
+/// `value` is outside the boundaries or there are fewer than two boundaries.
+pub fn bucket_index(value: f64, boundaries: &[f64]) -> Option<usize> {
+    let (&first, &last) = (boundaries.first()?, boundaries.last()?);
+    if boundaries.len() < 2 || value < first || value > last {
+        return None;
+    }
+    let passed = boundaries.partition_point(|&edge| edge <= value);
+    Some(passed.saturating_sub(1).min(boundaries.len() - 2))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_bucket_labels_give_ranges_with_suffixes() {
+        let (labels, boundaries) = numeric_bucket_labels(&[1e9, 2e9, 3e9]);
+        assert_eq!(
+            labels,
+            vec!["1.000G to 2.000G", "2.000G to 3.000G", "3.000G to 4.000G"]
+        );
+        assert_eq!(boundaries, vec![1e9, 2e9, 3e9, 4e9]);
+    }
+
+    #[test]
+    fn numeric_bucket_labels_empty_keys_give_nothing() {
+        assert_eq!(numeric_bucket_labels(&[]), (vec![], vec![]));
+    }
+
+    #[test]
+    fn bucket_index_is_left_closed_and_keeps_top_edge_in_last_bucket() {
+        let boundaries = [0.0, 1.0, 2.0];
+        assert_eq!(bucket_index(0.0, &boundaries), Some(0));
+        assert_eq!(bucket_index(1.0, &boundaries), Some(1));
+        assert_eq!(bucket_index(2.0, &boundaries), Some(1));
+        assert_eq!(bucket_index(-0.1, &boundaries), None);
+        assert_eq!(bucket_index(2.1, &boundaries), None);
+        assert_eq!(bucket_index(0.5, &[0.0]), None);
+    }
 
     fn pair(value: &str, label: &str) -> (String, String) {
         (value.to_string(), label.to_string())

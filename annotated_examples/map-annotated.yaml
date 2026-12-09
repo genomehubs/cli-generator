@@ -1,0 +1,90 @@
+# Annotated example: map report
+#
+# Based on examples/report/map.json, extended with the optional keys. A map
+# plots records by a geographic field (location_field) and aggregates them
+# into hexagonal bins or individual points.
+#
+# Sections: query, params, report (data), display (rendering).
+# Conventions: enumerated values are listed as "a" | "b"; the first is the
+# default where one is stated.
+
+query:
+  # Search index: "taxon" | "assembly" | "sample". Records are plotted by their
+  # location, so "sample" or "assembly" is usually the most useful.
+  index: taxon
+  taxa:
+    - Canidae
+  # "tree" (root plus descendants) | "name" (named taxa only).
+  taxon_filter_type: tree
+  # Rank of the records plotted.
+  rank: species
+
+params:
+  # Taxonomy used to resolve names: "ncbi" | "gbif".
+  taxonomy: ncbi
+
+report:
+  report: map
+
+  # Geographic field to plot. Must be a geo_point field in the index
+  # (e.g. sample_location).
+  location_field: sample_location
+
+  # Hexagonal bin resolution. Integer 1 to 12; larger values give smaller hexes.
+  hex_resolution: 3
+
+  # Maximum number of individual points drawn before switching to hex bins.
+  # Integer > 0. Above this count, points are aggregated into hexes.
+  map_threshold: 2000
+
+  # Optional category axis for colouring points or hexes. Keyword or
+  # categorical field. Object form:
+  axes:
+    - position: cat
+      field: assembly_level
+      bin_count: 5      # top 5 categories
+      show_other: true  # the rest are grouped as "Other"
+
+display:
+  # ---- Universal options ----------------------------------------------------
+  title: Canid sample locations
+  subtitle: Species rank
+  caption: Hexagons aggregate points above the map threshold.
+  width: 1000
+  height: 700
+  # "none" | "top" | "right" (default) | "bottom" | "left".
+  legend: bottom
+  compact_legend: false
+  compact_width: 500
+  cat_label: Assembly level
+  tooltip_fields:
+    - scientific_name
+  font_size: 12
+  # Point size in pixels for unaggregated points and legend swatches.
+  marker_size: 5
+  palette: category10
+  # Sequential alternative for ramps: palette: viridis
+  opacity: 0.8
+
+  # ---- Map-specific options ------------------------------------------------
+  map:
+    # Map projection:
+    #   "cylindricalEqualArea" (default) | "mercator" | "naturalEarth1" | "orthographic"
+    projection: naturalEarth1
+
+    # Basemap theme: "light" | "dark".
+    theme: light
+
+    # Display mode:
+    #   "hex"   - hexbin aggregation
+    #   "point" - individual points
+    map_type: hex
+
+    # Base layer:
+    #   "map"   - flat 2-D projection (default)
+    #   "globe" - interactive 3-D orthographic sphere. `projection` is ignored.
+    base_type: map
+
+    # Visible area as "lon_min,lat_min,lon_max,lat_max" in degrees.
+    # Unset = fit to the data.
+    # geo_bounds: "-20,40,60,75"

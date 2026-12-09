@@ -1,0 +1,67 @@
+# Annotated example: countPerRank report
+#
+# Based on examples/report/countPerRank.json. Counts how many records of a
+# field exist at each rank below the root taxa, shown as a bar chart with one
+# bar per rank.
+#
+# Sections: query, params, report (data), display (rendering).
+# Conventions: enumerated values are listed as "a" | "b"; the first is the
+# default where one is stated.
+
+query:
+  # Search index: "taxon" | "assembly" | "sample".
+  index: taxon
+  taxa:
+    - Mammalia
+  # "tree" (root plus descendants) | "name" (named taxa only).
+  taxon_filter_type: tree
+
+params:
+  # Taxonomy used to resolve names: "ncbi" | "gbif".
+  taxonomy: ncbi
+
+report:
+  report: countPerRank
+
+  # Field whose records are counted at each rank (e.g. genome_size). Records
+  # with a value are counted.
+  query: genome_size
+
+display:
+  # ---- Universal options ----------------------------------------------------
+  title: Genome size records per rank
+  subtitle: Mammalia
+  width: 900
+  height: 500
+  # Bar chart has no series legend by default; "none" | "top" | "right" | "bottom" | "left".
+  legend: none
+  font_size: 12
+  number_format: ",d"
+  palette: category10
+  opacity: 0.9
+
+  # ---- Count-per-rank options ----------------------------------------------
+  count_per_rank:
+    # Rank axis: the horizontal bar labels (one per rank).
+    rank_axis:
+      label: Rank
+      tick_label_angle: -45
+      tick_label_max_length: 16
+      show_tick_labels: true
+
+    # Value axis: the bar lengths (record counts).
+    value_axis:
+      label: Records
+      number_format: ",d"
+      show_tick_labels: true
+
+# ---------------------------------------------------------------------------
+# AXIS OPTIONS REFERENCE (rank_axis / value_axis)
+# ---------------------------------------------------------------------------
+# label                 string. Axis title; unset = field name.
+# tick_label_angle      integer degrees. 0 horizontal; -45 or -90 for long labels.
+# tick_label_stride     integer >= 1. 1 = every label; unset = auto.
+# tick_label_max_length integer. Rank labels truncated with "…".
+# tick_label_placement  "on_tick" | "between_ticks". on_tick centres the label on the tick (numeric bins); between_ticks centres it between ticks (category bins).
+# show_tick_labels      true | false. Unset = shown when width >= compact_width.
+# number_format         d3 format string for this axis.

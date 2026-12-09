@@ -276,6 +276,13 @@ display:
         width_px: 24
         bin_count: 9
         show_other: true
+      - kind: category
+        field: c_value
+        id: c_value
+        width_px: 24
+        bin_count: 9
+        show_other: true
+        palette: viridis
 
       # ---- 2. binary --------------------------------------------------------
       # A two-state (present/absent) field drawn as a dot or bar.
