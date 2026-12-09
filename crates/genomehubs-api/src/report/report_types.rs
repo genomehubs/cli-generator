@@ -16,7 +16,9 @@ use genomehubs_query::query::{QueryParams, SearchQuery};
 use genomehubs_query::report::axis::{
     AxisInput, AxisRole, AxisSpec, AxisSummary, SortMode, ValueType,
 };
-use genomehubs_query::report::cat_alias::{group_aliases, group_for, CatGroup};
+use genomehubs_query::report::cat_alias::{
+    fold_case_groups, fold_case_labels, group_aliases, group_for, CatGroup,
+};
 use genomehubs_query::report::cat_select::select_categories;
 use genomehubs_query::report::tree_collapse::{
     plan_collapse, CollapseNode, CollapsePlan, CollapsedTip,
@@ -275,12 +277,19 @@ pub async fn run_histogram_report(
                 &state.cache,
             )
             .await?;
-            let labels = cat_bounds.cat_labels.clone();
-            let show_other = cat_spec.opts.show_other;
-            let is_numeric = !matches!(
+            // Keyword labels fold case so `Scaffold`/`scaffold` share one category; the
+            // builder receives the raw spellings so its `terms` filters match every variant.
+            let is_keyword_cat = matches!(
                 cat_spec.value_type,
                 ValueType::Keyword | ValueType::TaxonRank
             );
+            let labels = if is_keyword_cat {
+                fold_case_labels(&cat_bounds.cat_labels)
+            } else {
+                cat_bounds.cat_labels.clone()
+            };
+            let show_other = cat_spec.opts.show_other;
+            let is_numeric = !is_keyword_cat;
             let agg = build_nested_attribute_histogram_with_categories(
                 agg_name,
                 &x_spec,
@@ -288,7 +297,7 @@ pub async fn run_histogram_report(
                 cat_spec.field.as_str(),
                 cat_spec.value_type,
                 &cat_bounds,
-                &labels,
+                &cat_bounds.cat_labels,
                 show_other,
                 &state.cache,
             )?;
@@ -584,11 +593,49 @@ pub async fn run_histogram_report(
             report_data["cats"] = json!(cat_keys);
         }
         if !final_cat_labels.is_empty() {
-            report_data["cat"]["tick_labels"] = json!(final_cat_labels);
+            let display_labels = match cat_spec_opt.as_ref() {
+                Some(cat_spec) => rank_display_labels(state, cat_spec, &final_cat_labels).await,
+                None => final_cat_labels.clone(),
+            };
+            report_data["cat"]["tick_labels"] = json!(display_labels);
         }
     }
 
     Ok((total_hits, took, report_data))
+}
+
+/// Display labels for a category: taxon-rank IDs become scientific names.
+///
+/// Keys stay as taxon IDs elsewhere, so only the labels shown to the user change. Labels that
+/// are not taxon IDs (for example `other`) are returned unchanged.
+async fn rank_display_labels(
+    state: &Arc<AppState>,
+    cat_spec: &AxisSpec,
+    labels: &[String],
+) -> Vec<String> {
+    if !matches!(cat_spec.value_type, ValueType::TaxonRank) {
+        return labels.to_vec();
+    }
+    let is_taxon_id = |label: &str| !label.is_empty() && label.chars().all(|c| c.is_ascii_digit());
+    let ids: Vec<String> = labels
+        .iter()
+        .filter(|label| is_taxon_id(label))
+        .cloned()
+        .collect();
+    let names = fetch_taxon_labels(state, &ids, &cat_spec.field)
+        .await
+        .unwrap_or_else(|_| ids.clone());
+    let mut names = names.into_iter();
+    labels
+        .iter()
+        .map(|label| {
+            if is_taxon_id(label) {
+                names.next().unwrap_or_else(|| label.clone())
+            } else {
+                label.clone()
+            }
+        })
+        .collect()
 }
 
 /// Run a countPerRank report (counts per taxonomic rank).
@@ -3497,16 +3544,6 @@ fn resolve_cat_label(src: &Value, cat_field: &str, cat_labels: &[String]) -> Opt
     None
 }
 
-/// Keeps the first spelling of each case-insensitive label group, so the most frequent term wins.
-fn fold_case_labels(labels: &[String]) -> Vec<String> {
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    labels
-        .iter()
-        .filter(|label| seen.insert(label.to_lowercase()))
-        .cloned()
-        .collect()
-}
-
 /// Propagate cat labels from ancestors at `cat_rank` down to unlabelled descendants.
 ///
 /// BFS from LCA. When a node whose `taxon_rank == cat_rank` is visited, all
@@ -4448,11 +4485,10 @@ async fn fetch_raw_point_data(
         .cloned()
         .unwrap_or_default();
 
-    let cat_set: std::collections::HashSet<&str> = cat_labels.iter().map(String::as_str).collect();
-
     let mut raw_data: std::collections::BTreeMap<String, Vec<Value>> =
         std::collections::BTreeMap::new();
 
+    let cat_groups = fold_case_groups(cat_labels);
     for hit in &hits {
         let src = &hit["_source"];
         let scientific_name = src
@@ -4576,17 +4612,13 @@ async fn fetch_raw_point_data(
             continue;
         };
 
-        let cat_key = if let Some(cf) = cat_field {
-            let stored = find_attr_keyword(&attrs, cf).unwrap_or_default();
-            if cat_set.contains(stored.as_str()) {
-                stored
-            } else if show_other {
-                "other".to_string()
-            } else {
-                stored
-            }
-        } else {
-            "all".to_string()
+        let cat_key = match cat_field {
+            Some(cf) => scatter_point_cat(
+                &find_attr_keyword(&attrs, cf).unwrap_or_default(),
+                &cat_groups,
+                show_other,
+            ),
+            None => "all".to_string(),
         };
 
         let mut point_obj = json!({
@@ -4610,6 +4642,18 @@ async fn fetch_raw_point_data(
         result.insert(cat, json!(points));
     }
     Value::Object(result)
+}
+
+/// Category label for a scatter point's stored keyword.
+///
+/// Matches `cat_labels` ignoring case, so `Scaffold` and `scaffold` share one label.
+/// Unlisted values become `other` when `show_other` is set, and otherwise keep their stored value.
+fn scatter_point_cat(stored: &str, cat_groups: &[CatGroup], show_other: bool) -> String {
+    match group_for(stored, cat_groups) {
+        Some(group) => group.label.clone(),
+        None if show_other => "other".to_string(),
+        None => stored.to_string(),
+    }
 }
 
 /// Run a scatter report.
@@ -5054,6 +5098,10 @@ pub async fn run_scatter_report(
             });
         }
         report_data["cats"] = json!(cat_labels);
+        if let (Some(cat_spec), false) = (cat_spec_opt.as_ref(), cat_labels.is_empty()) {
+            let display_labels = rank_display_labels(state, cat_spec, &cat_labels).await;
+            report_data["cat"]["tick_labels"] = json!(display_labels);
+        }
     }
 
     if !raw_data.is_null() {
@@ -5773,13 +5821,14 @@ mod tests {
     }
 
     #[test]
-    fn fold_case_labels_keeps_first_spelling_of_each_group() {
-        let labels = vec![
-            "scaffold".to_string(),
-            "Scaffold".to_string(),
-            "contig".to_string(),
-        ];
-        assert_eq!(fold_case_labels(&labels), vec!["scaffold", "contig"]);
+    fn scatter_point_cat_folds_case_and_falls_back_to_other() {
+        let groups = fold_case_groups(&["scaffold".to_string(), "contig".to_string()]);
+        assert_eq!(scatter_point_cat("Scaffold", &groups, false), "scaffold");
+        assert_eq!(scatter_point_cat("Chromosome", &groups, true), "other");
+        assert_eq!(
+            scatter_point_cat("Chromosome", &groups, false),
+            "Chromosome"
+        );
     }
 
     #[test]

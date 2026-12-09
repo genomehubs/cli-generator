@@ -6,6 +6,7 @@
 use std::cmp::Ordering;
 
 use super::axis::SortMode;
+use super::cat_alias::{fold_case_groups, group_for};
 
 /// Choose the category values to show on a categorical axis.
 ///
@@ -39,14 +40,12 @@ pub fn select_categories(
 ///
 /// Fixed values with no ranked match keep the casing the user gave.
 fn canonical_fixed(fixed: &[String], ranked: &[String]) -> Vec<String> {
+    let ranked_groups = fold_case_groups(ranked);
     fixed
         .iter()
         .map(|entry| {
-            let folded = entry.to_lowercase();
-            ranked
-                .iter()
-                .find(|value| value.to_lowercase() == folded)
-                .cloned()
+            group_for(entry, &ranked_groups)
+                .map(|group| group.key.clone())
                 .unwrap_or_else(|| entry.clone())
         })
         .collect()
@@ -54,8 +53,7 @@ fn canonical_fixed(fixed: &[String], ranked: &[String]) -> Vec<String> {
 
 /// Whether `value` matches any of `fixed`, ignoring case.
 fn is_listed(value: &str, fixed: &[String]) -> bool {
-    let folded = value.to_lowercase();
-    fixed.iter().any(|entry| entry.to_lowercase() == folded)
+    group_for(value, &fold_case_groups(fixed)).is_some()
 }
 
 /// Order the filled tail. `Count` keeps the ranked order as given.

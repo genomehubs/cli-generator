@@ -1,0 +1,163 @@
+# Annotated example: histogram report
+#
+# Based on examples/report/histogram-simple.json, extended with the optional
+# keys so every option is visible. Histograms bin a single numeric field
+# (x) and can be split by a category field (cat).
+#
+# Sections: query, params, report (data), display (rendering).
+# Conventions: enumerated values are listed as "a" | "b"; the first is the
+# default where one is stated.
+
+# ---------------------------------------------------------------------------
+# QUERY
+# ---------------------------------------------------------------------------
+query:
+  # Search index: "taxon" | "assembly" | "sample" (as supported by the query).
+  index: taxon
+  # Root taxa, by name or ID.
+  taxa:
+    - Mammalia
+  # "tree" (root plus descendants) | "name" (named taxa only).
+  taxon_filter_type: tree
+  # Rank of the records being counted. Histogram bins one record per taxon at
+  # this rank. Example: "species".
+  rank: species
+
+# ---------------------------------------------------------------------------
+# PARAMS
+# ---------------------------------------------------------------------------
+params:
+  # Taxonomy used to resolve names: "ncbi" | "gbif".
+  taxonomy: ncbi
+
+# ---------------------------------------------------------------------------
+# REPORT (data)
+# ---------------------------------------------------------------------------
+report:
+  report: histogram
+
+  # Axes (object form). Position "x" is the numeric field to bin.
+  #   field       attribute name, e.g. genome_size (must be numeric)
+  #   bin_count   number of bins (integer)
+  #   scale       "linear" (default) | "log" | "log2" | "log10" | "sqrt" | "date"
+  #   min, max    optional domain clamps (strings, preserve decimal precision)
+  # Example: 20 log10-scaled bins over the data range.
+  axes:
+    - position: x
+      field: genome_size
+      bin_count: 20
+      scale: log10
+    - position: cat
+      field: assembly_level
+
+  # Optional category axis to split bars into series. Add to `axes`:
+  #   - position: cat
+  #     field: assembly_level
+  #     bin_count: 5        # top 5 categories
+  #     show_other: true    # group the rest as "Other"
+  # Category values are matched case-insensitively (Scaffold and scaffold are
+  # one series). Set a preferred order with `values`, either as plain strings or
+  # {value, label} objects; the order given sets the series order:
+  #   - position: cat
+  #     field: assembly_level
+  #     values:
+  #       - value: Complete Genome
+  #         label: Complete
+  #       - Chromosome
+  #       - Scaffold
+
+# ---------------------------------------------------------------------------
+# DISPLAY (rendering)
+# ---------------------------------------------------------------------------
+display:
+  # ---- Universal options (any report type) ---------------------------------
+  title: Genome size distribution
+  subtitle: Mammalia, species rank
+  caption: Bins on a log10 scale.
+  # Canvas size in pixels (integers).
+  width: 900
+  height: 600
+  # Legend position: "none" | "top" | "right" (default) | "bottom" | "left".
+  # "top" draws the arc-style legend across the top of the plot, with
+  # per-category counts when histogram.legend_counts is true (default). "right" keeps
+  # the compact Vega legend.
+  legend: right
+  # Compact (small swatch) legend. Unset = auto, compact when width is below compact_width.
+  compact_legend: false
+  # Width in pixels below which the compact legend is chosen automatically.
+  compact_width: 500
+  # Axis label overrides. Unset = field name.
+  x_label: Genome size (bp)
+  y_label: Species
+  # Legend header override for the category axis.
+  cat_label: Assembly level
+  # Extra fields shown in hover tooltips.
+  tooltip_fields:
+    - assembly_span
+  # Base font size in points (axis labels, legend, ticks).
+  font_size: 12
+  # Scatter markers and legend swatches only; ignored here.
+  # marker_size: 6
+  # d3 number format, e.g. ".2s" for SI prefixes. Unset = automatic.
+  number_format: ".2s"
+  # Report palette: a built-in name or a list of #rrggbb hex colors.
+  # Built-ins: category10 (qualitative), ColorBrewer names (e.g. Set2, Blues),
+  # and viridis-family ramps (magma, inferno, plasma, viridis, cividis).
+  # R palettes (rainbow, heat.colors, terrain.colors, topo.colors,
+  # cm.colors) are generated for the number of colors requested.
+  # hcl.colors palettes use an "hcl." prefix (e.g. hcl.Blues 3, hcl.Viridis),
+  # since several names also exist as ColorBrewer or ramp palettes.
+  # Qualitative palettes cycle for categories; sequential and diverging
+  # palettes are sampled evenly for ramps. color_scheme and color_palette
+  # are deprecated aliases used only when palette is absent.
+  palette: category10
+  # Line width in pixels.
+  line_width: 1
+  # Series opacity, 0.0 to 1.0.
+  opacity: 0.85
+
+  # ---- Histogram-specific options ------------------------------------------
+  histogram:
+    # Per-category counts in the top legend (legend: top only).
+    legend_counts: true
+    # Stack category series instead of overlaying them.
+    stacked: true
+    # Display mode for categorized histograms: "stacked" | "grouped" | "facet".
+    mode: stacked
+    # Cumulative: each bar shows the sum of all preceding bars.
+    cumulative: false
+    # Y-axis scale: "linear" (default) | "log10" | "proportion" (each bar normalised to 1.0).
+    # "proportion" needs a cat axis to be meaningful; it sets the y title to
+    # "Proportion" and ticks to ".0%" unless y_axis.number_format is set.
+    y_scale: linear
+    # Only used with cumulative: true and y_scale: proportion (ignored otherwise).
+    # true (default): each bar is normalised to its own total, so every bar sums to 100%.
+    # false: values are divided by the grand total, so the final bar reaches 100%
+    # and the chart shows each bin's share of all species.
+    per_bin: true
+
+    # X-axis tick label options (see the axis options reference below).
+    x_axis:
+      label: Genome size (bp)
+      tick_label_angle: 0
+      tick_label_stride: 1
+      tick_label_max_length: 20
+      tick_label_placement: on_tick
+      show_tick_labels: true
+      number_format: ".2s"
+
+    # Y-axis tick label options.
+    y_axis:
+      label: Species
+      show_tick_labels: true
+
+# ---------------------------------------------------------------------------
+# AXIS OPTIONS REFERENCE (used by x_axis / y_axis / rank_axis / value_axis)
+# ---------------------------------------------------------------------------
+# label                 string. Axis title; unset = field name.
+# tick_label_angle      integer degrees. 0 (default) horizontal; -90 vertical.
+# tick_label_stride     integer >= 1. 1 = every label; 2 = every other; unset = auto.
+# tick_label_max_length integer. Keyword labels truncated to this many characters with "…". Numbers are not truncated.
+# tick_label_placement  "on_tick" | "between_ticks". on_tick centres the label on the tick (numeric bins); between_ticks centres it between ticks (category bins).
+# show_tick_labels      true | false. Unset = shown when width >= compact_width.
+# number_format         d3 format string. Overrides the top-level number_format for this axis.

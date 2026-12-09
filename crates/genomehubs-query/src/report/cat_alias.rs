@@ -34,6 +34,38 @@ pub fn group_aliases(entries: &[(String, String)]) -> Vec<CatGroup> {
     groups
 }
 
+/// Group raw values that differ only by case, labelled by the first spelling seen.
+///
+/// Elasticsearch keyword terms are case-sensitive, so `Scaffold` and `scaffold` are
+/// fetched as one group whose members are both spellings.
+pub fn fold_case_groups(raw: &[String]) -> Vec<CatGroup> {
+    let mut groups: Vec<CatGroup> = Vec::new();
+    for value in raw {
+        let folded = value.to_lowercase();
+        match groups
+            .iter_mut()
+            .find(|group| group.label.to_lowercase() == folded)
+        {
+            Some(group) if !group.members.contains(value) => group.members.push(value.clone()),
+            Some(_) => {}
+            None => groups.push(CatGroup {
+                key: value.clone(),
+                label: value.clone(),
+                members: vec![value.clone()],
+            }),
+        }
+    }
+    groups
+}
+
+/// The labels of [`fold_case_groups`], one per case-insensitive value, in first-seen order.
+pub fn fold_case_labels(raw: &[String]) -> Vec<String> {
+    fold_case_groups(raw)
+        .into_iter()
+        .map(|group| group.label)
+        .collect()
+}
+
 /// The group that lists `raw` as a member, matched ignoring case.
 pub fn group_for<'a>(raw: &str, groups: &'a [CatGroup]) -> Option<&'a CatGroup> {
     let folded = raw.to_lowercase();
@@ -72,6 +104,20 @@ mod tests {
         let groups = group_aliases(&[pair("b", "B"), pair("a", "A"), pair("c", "B")]);
         let labels: Vec<&str> = groups.iter().map(|group| group.label.as_str()).collect();
         assert_eq!(labels, vec!["B", "A"]);
+    }
+
+    #[test]
+    fn case_variants_fold_into_one_group_labelled_by_first_spelling() {
+        let raw = vec![
+            "Scaffold".to_string(),
+            "Chromosome".to_string(),
+            "scaffold".to_string(),
+        ];
+        let groups = fold_case_groups(&raw);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].label, "Scaffold");
+        assert_eq!(groups[0].members, vec!["Scaffold", "scaffold"]);
+        assert_eq!(groups[1].members, vec!["Chromosome"]);
     }
 
     #[test]

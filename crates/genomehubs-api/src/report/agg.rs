@@ -18,6 +18,7 @@ use crate::report::field::{
     FieldStorage,
 };
 use genomehubs_query::report::axis::{DateInterval, Scale, ValueType};
+use genomehubs_query::report::cat_alias::fold_case_groups;
 use genomehubs_query::report::{AxisSpec, BoundsResult};
 use std::sync::Arc;
 
@@ -565,8 +566,12 @@ fn build_by_value_agg(
     match cat_value_type {
         ValueType::Keyword | ValueType::TaxonRank => {
             let mut filters = serde_json::Map::new();
-            for label in cat_labels {
-                filters.insert(label.clone(), json!({ "term": { cat_value_field: label } }));
+            for group in fold_case_groups(cat_labels) {
+                let matcher = match group.members.as_slice() {
+                    [single] => json!({ "term": { cat_value_field: single } }),
+                    members => json!({ "terms": { cat_value_field: members } }),
+                };
+                filters.insert(group.label, matcher);
             }
             let mut def = json!({ "filters": Value::Object(filters) });
             if show_other {
@@ -765,6 +770,27 @@ mod tests {
             fixed_terms: terms.iter().map(|t| t.to_string()).collect(),
             cat_labels: Vec::new(),
         }
+    }
+
+    #[test]
+    fn keyword_case_variants_share_one_terms_filter() {
+        let labels = vec![
+            "Scaffold".to_string(),
+            "Chromosome".to_string(),
+            "scaffold".to_string(),
+        ];
+        let bounds = keyword_bounds(&[]);
+        let (_, def) = build_by_value_agg(ValueType::Keyword, VALUE_FIELD, &bounds, &labels, false);
+        let filters = &def["filters"];
+        assert_eq!(filters.as_object().map(|map| map.len()), Some(2));
+        assert_eq!(
+            filters["Scaffold"]["terms"][VALUE_FIELD],
+            json!(["Scaffold", "scaffold"])
+        );
+        assert_eq!(
+            filters["Chromosome"]["term"][VALUE_FIELD],
+            json!("Chromosome")
+        );
     }
 
     #[test]

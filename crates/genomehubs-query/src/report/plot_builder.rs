@@ -648,8 +648,9 @@ pub fn build_plot_spec(
                 }
             }
 
-            // Populate tick labels for categorical cat axes from report_data["cats"]
-            if cm.value_type == "keyword" {
+            // Populate tick labels for categorical cat axes from report_data["cats"],
+            // unless explicit display labels were already supplied.
+            if cm.value_type == "keyword" && cm.tick_labels.is_empty() {
                 if let Some(cats_arr) = report_data.get("cats").and_then(|v| v.as_array()) {
                     let labels: Vec<String> = cats_arr
                         .iter()

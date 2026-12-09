@@ -103,6 +103,11 @@ pub struct HistogramOptions {
     ///
     /// `"proportion"` normalises each bar to 1.0.
     pub y_scale: Option<String>,
+    /// For cumulative proportions only: `true` (default) makes each bar sum to 1.0;
+    /// `false` divides the running totals by the grand total so the last bar reaches 1.0.
+    pub per_bin: Option<bool>,
+    /// Show each category's total count in the top legend. Default: `true`.
+    pub legend_counts: Option<bool>,
     /// X-axis tick label and overflow options.
     pub x_axis: Option<AxisOptions>,
     /// Y-axis tick label and overflow options.

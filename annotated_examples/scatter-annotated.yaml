@@ -1,0 +1,120 @@
+# Annotated example: scatter report
+#
+# Based on examples/report/scatter.json, extended with the optional keys.
+# Scatter plots two numeric fields (x, y). When the number of points exceeds
+# `scatter_threshold`, points are binned into a heatmap instead of being
+# drawn individually.
+#
+# Sections: query, params, report (data), display (rendering).
+# Conventions: enumerated values are listed as "a" | "b"; the first is the
+# default where one is stated.
+
+query:
+  # Search index: "taxon" | "assembly" | "sample".
+  index: taxon
+  # Root taxa, by name or ID.
+  taxa:
+    - Mammalia
+  # "tree" (root plus descendants) | "name" (named taxa only).
+  taxon_filter_type: tree
+
+params:
+  # Taxonomy used to resolve names: "ncbi" | "gbif".
+  taxonomy: ncbi
+
+report:
+  report: scatter
+
+  # Axes (object form). Both x and y must be numeric. Bin options per axis:
+  #   bin_count   number of bins (integer)
+  #   scale       "linear" (default) | "log" | "log2" | "log10" | "sqrt" | "date"
+  #   min, max    optional domain clamps (strings, preserve decimal precision)
+  axes:
+    - position: x
+      field: genome_size
+    - position: y
+      field: assembly_span
+    # Optional category axis for colouring points by series. Must be a
+    # keyword or categorical field. Keys as for x/y, plus:
+    #   show_other  group categories beyond bin_count as "Other"
+    # - position: cat
+    #   field: assembly_level
+    #   bin_count: 5
+    #   show_other: true
+
+  # Maximum number of raw points drawn. Above this count, points are binned
+  # into a density heatmap ("binned above threshold"). Integer > 0.
+  # Applies to every index. Default is set by the API.
+  scatter_threshold: 10000
+
+  # Optional category field for colouring points by series. Must be a
+  # keyword or categorical field.
+  # cat: assembly_level
+  # cat_opts: ";;5+"
+
+
+display:
+  # ---- Universal options ----------------------------------------------------
+  title: Genome size against assembly span
+  subtitle: Mammalia, species rank
+  caption: Points above the scatter threshold are binned.
+  width: 900
+  height: 700
+  # "none" | "top" | "right" (default) | "bottom" | "left".
+  legend: right
+  compact_legend: false
+  compact_width: 500
+  x_label: Genome size (bp)
+  y_label: Assembly span (bp)
+  cat_label: Assembly level
+  tooltip_fields:
+    - assembly_level
+  font_size: 12
+  # Base marker size in pixels for individual points and legend swatches.
+  marker_size: 6
+  number_format: ".2s"
+  palette: category10
+  # Sequential alternative for ramps: palette: viridis
+  line_width: 1
+  opacity: 0.8
+
+  # ---- Scatter-specific options --------------------------------------------
+  scatter:
+    # Colour scale for heatmap cells (binned points):
+    #   "linear" (default) | "log10" | "proportion" | "sqrt"
+    z_scale: log10
+    # Colour heatmap cells by category proportion.
+    stacked: false
+    # Reverse the Y axis so high values are at the bottom.
+    reversed: false
+    # Highlight a rectangle in axis-space coordinates:
+    #   "x_min,x_max,y_min,y_max". All four bounds are required.
+    #   Values use the native axis scale (log10 values if the axis is log).
+    # highlight_area: "1e8,1e9,1e8,1e9"
+    # Draw a reference curve from an expression in x and y. One line per plot.
+    #   Examples: "y = x", "y = 2*x + 1", "y = x^2"
+    # equation_line: "y = x"
+    # Also accepted here; the report-level scatter_threshold above is the one
+    # used by the examples. Check precedence before setting both.
+    # scatter_threshold: 10000
+
+    x_axis:
+      label: Genome size (bp)
+      tick_label_angle: 0
+      tick_label_stride: 1
+      number_format: ".2s"
+    y_axis:
+      label: Assembly span (bp)
+      tick_label_angle: -90
+      number_format: ".2s"
+
+# ---------------------------------------------------------------------------
+# AXIS OPTIONS REFERENCE (x_axis / y_axis)
+# ---------------------------------------------------------------------------
+# label                 string. Axis title; unset = field name.
+# tick_label_angle      integer degrees. 0 (default) horizontal; -90 vertical.
+# tick_label_stride     integer >= 1. 1 = every label; unset = auto.
+# tick_label_max_length integer. Keyword labels truncated with "…".
+# tick_label_placement  "on_tick" | "between_ticks". on_tick centres the label on the tick (numeric bins); between_ticks centres it between ticks (category bins).
+# show_tick_labels      true | false. Unset = shown when width >= compact_width.
+# number_format         d3 format string for this axis.

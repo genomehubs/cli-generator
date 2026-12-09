@@ -696,3 +696,41 @@ When a label entry is present, `display.tree.band_order` is ignored.
 - **Limits.** One label entry per tree. Leave it out to keep the existing `band_order` behaviour.
 - **Open.** With no tracks before the label, the value band sits at the tips and the label
   sits outside it. Confirm that this is the wanted order.
+
+### 20.22 Histogram categories, y-scale and top legend (implemented)
+
+- **Case folding.** Category values match case-insensitively in the query (`build_by_value_agg`
+  issues one `terms` filter per case group, via `fold_case_groups`) and in labels (the first
+  spelling wins). `scaffold` and `Scaffold` form one series.
+- **Order.** The cat axis `values` list (plain strings or `{value, label}`) sets series order.
+- **`y_scale: proportion`.** Each bin is normalised to 1.0. `raw_count` keeps the original
+  count. The y title defaults to "Proportion" and ticks to `.0%`. `y_axis.number_format`
+  overrides the tick format. Without a cat axis it only changes the axis title and format.
+- **Palette.** `display.palette` now applies to histogram series, so bars match the legend.
+- **`legend: top`.** Draws the arc-style legend (swatch, name, and count when `legend_counts`
+  is true, default on) as a pixel-space row above the chart via `vconcat`. `legend: right`
+  keeps the compact Vega legend. The legend is built by the shared
+  `report/legend.rs` module, which the arc report also uses. Right-aligned names, taller
+  colour bars and row wrap match the rainbow arc. Tree is special-cased; map is deferred.
+- **`legend_counts`** lives under `display.histogram` (not `display`).
+- **Cumulative + proportion ("combined mode").** `histogram.per_bin` (default `true`) selects
+  the normalisation. `true`: each bar is normalised to its own total, so every bar sums to 100%.
+  `false`: values are divided by the grand total, so the final bar reaches 100%. `per_bin` is
+  ignored for non-cumulative or non-proportion charts.
+- **Open.** Scatter `legend: top` and shared axis formatting are planned next (see 20.23).
+
+### 20.23 Scatter legend and shared axis formatting (implemented)
+
+- **Shared helpers.** The category and axis helpers are generic and used by histogram and
+  scatter: `category_names`, `category_totals`, `set_category_color_scale`,
+  `style_numeric_axis`, and `style_category_legend`.
+- **Scatter styling.** `style_scatter` applies `display.number_format` to quantitative x and y
+  encodings, through `style_numeric_axis`. Log scales use raw values, so no exponent labels
+  appear. `display.legend: top` draws the shared arc legend. The scatter legend has no counts
+  because points carry none.
+- **Case folding for scatter points.** The raw point builder in `fetch_raw_point_data`
+  matched categories exactly, so `Scaffold` and `scaffold` split into two series. It now
+  matches `cat_labels` ignoring case via `scatter_point_cat`, matching the bucket path.
+- **Verified live.** A `legend: top`, viridis, `number_format: ".2s"` scatter with an
+  `assembly_level` category renders four merged categories, a shared-style legend, and axis
+  ticks such as `1.6G` and `15k`.

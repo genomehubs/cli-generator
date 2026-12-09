@@ -11,6 +11,7 @@ pub mod cat_select;
 pub mod display;
 pub mod hybrid;
 pub mod layout;
+pub mod legend;
 pub mod palette;
 pub mod palette_data;
 pub mod plot_builder;
@@ -869,9 +870,20 @@ pub fn plot_spec_to_vega_lite_json(input: &str) -> String {
     }
 
     let vl = match report_type {
-        "histogram" => vl_histogram(spec_val, base),
-        "scatter" => vl_scatter(spec_val, base),
-        "oxford" | "ribbon" => vl_scatter(spec_val, base),
+        "histogram" => {
+            let histogram = vl_histogram(spec_val, base);
+            match report_palette(display) {
+                Ok(colour_palette) => style_histogram(histogram, display, &colour_palette),
+                Err(e) => return serde_json::json!({"error": e}).to_string(),
+            }
+        }
+        "scatter" | "oxford" | "ribbon" => {
+            let scatter = vl_scatter(spec_val, base);
+            match report_palette(display) {
+                Ok(colour_palette) => style_scatter(scatter, display, &colour_palette),
+                Err(e) => return serde_json::json!({"error": e}).to_string(),
+            }
+        }
         "count_per_rank" | "countPerRank" | "sources" => vl_bar(spec_val, base),
         "painting" => vl_painting(spec_val, base),
         "map" => {
@@ -1163,6 +1175,277 @@ fn grouped_bar_size_px(n_bins: f64, n_cats: f64, plot_width_px: f64) -> f64 {
     ((bin_pixel * 0.9) / n_cats.max(1.0)).max(2.0)
 }
 
+/// Resolve the d3 number format for histogram x labels.
+///
+/// Precedence: `display.histogram.x_axis.number_format`, then top-level `display.number_format`, then `.3s`.
+fn histogram_x_number_format(display: &serde_json::Value, hist: &serde_json::Value) -> String {
+    hist.get("x_axis")
+        .and_then(|axis| axis.get("number_format"))
+        .or_else(|| display.get("number_format"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(".3s")
+        .to_string()
+}
+
+/// Base of a log scale on the server's `x` meta (`log10` gives 10, `log2` gives 2), or `None` for other scales.
+fn log_scale_base(x_meta: &serde_json::Value) -> Option<f64> {
+    match x_meta.get("scale").and_then(|v| v.as_str())? {
+        "log10" => Some(10.0),
+        "log2" => Some(2.0),
+        _ => None,
+    }
+}
+
+/// Set the number format on a quantitative axis encoding (x or y).
+///
+/// Log-scale histogram bucket keys are exponents, so `labelExpr` raises the base to the tick value before formatting.
+/// Scatter axes use Vega log scales on raw values, so they pass `None` for `log_base`.
+fn style_numeric_axis(
+    encoding: &mut serde_json::Value,
+    number_format: &str,
+    log_base: Option<f64>,
+) {
+    let Some(axis) = encoding.get_mut("axis").and_then(|a| a.as_object_mut()) else {
+        return;
+    };
+    axis.insert(
+        "format".to_string(),
+        serde_json::Value::String(number_format.to_string()),
+    );
+    if let Some(base) = log_base {
+        let escaped_format = number_format.replace('\\', "\\\\").replace('"', "\\\"");
+        let label_expr = format!("format(pow({base}, datum.value), \"{escaped_format}\")");
+        axis.insert(
+            "labelExpr".to_string(),
+            serde_json::Value::String(label_expr),
+        );
+    }
+}
+
+/// Divide every value by the sum of all values, so the whole histogram sums to 1.0.
+///
+/// For cumulative histograms the final bin then reaches 1.0 (`per_bin: false`).
+fn normalise_grand_proportions(values: &mut [serde_json::Value]) {
+    let grand_total: f64 = values
+        .iter()
+        .filter_map(|value| value.get("doc_count").and_then(|c| c.as_f64()))
+        .sum();
+    if grand_total <= 0.0 {
+        return;
+    }
+    for value in values.iter_mut() {
+        let count = value
+            .get("doc_count")
+            .and_then(|c| c.as_f64())
+            .unwrap_or(0.0);
+        value["raw_count"] = serde_json::json!(count);
+        value["doc_count"] = serde_json::json!(count / grand_total);
+    }
+}
+
+/// Proportion normalisation for `y_scale: proportion`: per bin, or over the grand total.
+fn normalise_proportions(values: &mut [serde_json::Value], grand_total: bool) {
+    if grand_total {
+        normalise_grand_proportions(values);
+    } else {
+        normalise_bin_proportions(values);
+    }
+}
+
+/// Divide each bin's counts by the bin total so every bin sums to 1.0 (`y_scale: proportion`).
+fn normalise_bin_proportions(values: &mut [serde_json::Value]) {
+    let bin_key =
+        |value: &serde_json::Value| value.get("x").map(|x| x.to_string()).unwrap_or_default();
+    let mut totals: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    for value in values.iter() {
+        let count = value
+            .get("doc_count")
+            .and_then(|c| c.as_f64())
+            .unwrap_or(0.0);
+        *totals.entry(bin_key(value)).or_insert(0.0) += count;
+    }
+    for value in values.iter_mut() {
+        let total = totals.get(&bin_key(value)).copied().unwrap_or(0.0);
+        if total <= 0.0 {
+            continue;
+        }
+        let count = value
+            .get("doc_count")
+            .and_then(|c| c.as_f64())
+            .unwrap_or(0.0);
+        value["raw_count"] = serde_json::json!(count);
+        value["doc_count"] = serde_json::json!(count / total);
+    }
+}
+
+/// Largest `doc_count` across the long-form values, or `1.0` when there are none.
+fn largest_share(values: &[serde_json::Value]) -> f64 {
+    values
+        .iter()
+        .filter_map(|v| v.get("doc_count").and_then(|c| c.as_f64()))
+        .fold(0.0_f64, f64::max)
+        .max(1.0)
+}
+
+/// Category names of a categorised chart, in first-seen order of its values.
+fn category_names(vl: &serde_json::Value) -> Vec<String> {
+    let mut cats: Vec<String> = Vec::new();
+    let Some(values) = vl.pointer("/data/values").and_then(|v| v.as_array()) else {
+        return cats;
+    };
+    for value in values {
+        let Some(cat) = value.get("cat").and_then(|c| c.as_str()) else {
+            continue;
+        };
+        if !cats.iter().any(|existing| existing == cat) {
+            cats.push(cat.to_string());
+        }
+    }
+    cats
+}
+
+/// Total count per category, in the same order as `cats`.
+fn category_totals(vl: &serde_json::Value, cats: &[String]) -> Vec<f64> {
+    let mut totals = vec![0.0_f64; cats.len()];
+    let Some(values) = vl.pointer("/data/values").and_then(|v| v.as_array()) else {
+        return totals;
+    };
+    for value in values {
+        let cat = value
+            .get("cat")
+            .and_then(|c| c.as_str())
+            .unwrap_or_default();
+        let count = value
+            .get("raw_count")
+            .or_else(|| value.get("doc_count"))
+            .and_then(|c| c.as_f64())
+            .unwrap_or(0.0);
+        if let Some(index) = cats.iter().position(|existing| existing == cat) {
+            totals[index] += count;
+        }
+    }
+    totals
+}
+
+/// Colour the category series from the report palette so marks and legend share one scale.
+fn set_category_color_scale(vl: &mut serde_json::Value, cats: &[String], colors: &[String]) {
+    let scale = serde_json::json!({"domain": cats, "range": colors});
+    if let Some(color) = vl.pointer_mut("/encoding/color") {
+        color["scale"] = scale.clone();
+    }
+    if let Some(color) = vl.pointer_mut("/spec/encoding/color") {
+        color["scale"] = scale;
+    }
+}
+
+/// Give a `y_scale: proportion` histogram a proportion title and percentage ticks.
+///
+/// Server axis metadata supplies the count label and format, so both are overridden here.
+/// `display.y_label` and `histogram.y_axis.number_format` still take precedence.
+fn style_histogram_proportion_axis(vl: &mut serde_json::Value, display: &serde_json::Value) {
+    let hist = display.get("histogram").unwrap_or(&serde_json::Value::Null);
+    if hist.get("y_scale").and_then(|v| v.as_str()) != Some("proportion") {
+        return;
+    }
+    let title = display
+        .get("y_label")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Proportion");
+    let format = hist
+        .get("y_axis")
+        .and_then(|axis| axis.get("number_format"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(".0%");
+    for path in ["/encoding/y", "/spec/encoding/y"] {
+        if let Some(y) = vl.pointer_mut(path) {
+            y["axis"]["title"] = serde_json::json!(title);
+            y["axis"]["format"] = serde_json::json!(format);
+        }
+    }
+}
+
+/// Apply histogram-specific styling (proportion axis), then the shared category styling.
+fn style_histogram(
+    mut vl: serde_json::Value,
+    display: &serde_json::Value,
+    colour_palette: &palette::Palette,
+) -> serde_json::Value {
+    style_histogram_proportion_axis(&mut vl, display);
+    let hist = display.get("histogram").unwrap_or(&serde_json::Value::Null);
+    let show_counts = hist
+        .get("legend_counts")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    style_category_legend(vl, display, colour_palette, show_counts)
+}
+
+/// Apply the palette to category colours and, for `legend: top`, move the category legend into a grid above the plot.
+///
+/// `show_counts` adds a per-category total to each legend entry; charts whose marks are not counts pass `false`.
+fn style_category_legend(
+    mut vl: serde_json::Value,
+    display: &serde_json::Value,
+    colour_palette: &palette::Palette,
+    show_counts: bool,
+) -> serde_json::Value {
+    let cats = category_names(&vl);
+    if cats.is_empty() {
+        return vl;
+    }
+    let colors = colour_palette.colors(cats.len());
+    set_category_color_scale(&mut vl, &cats, &colors);
+    if display.get("legend").and_then(|v| v.as_str()) != Some("top") {
+        return vl;
+    }
+    for path in ["/encoding/color", "/spec/encoding/color"] {
+        if let Some(color) = vl.pointer_mut(path) {
+            color["legend"] = serde_json::Value::Null;
+        }
+    }
+    let totals = category_totals(&vl, &cats);
+    let font_px = display
+        .get("font_size")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(12.0);
+    let width = vl.get("width").and_then(|v| v.as_f64()).unwrap_or(600.0);
+    let entries: Vec<legend::LegendEntry> = cats
+        .iter()
+        .zip(&colors)
+        .zip(&totals)
+        .map(|((cat, color), total)| legend::LegendEntry {
+            label: cat.clone(),
+            counts: show_counts.then(|| format_count_compact(*total)),
+            color: color.clone(),
+        })
+        .collect();
+    legend::prepend_top_legend(vl, &entries, width, font_px)
+}
+
+/// Apply the report palette, the optional `display.number_format` to quantitative axes, and the category legend to a scatter.
+///
+/// Scatter axes are Vega scales on raw values, so no log `labelExpr` is needed; only the d3 format is shared.
+fn style_scatter(
+    mut vl: serde_json::Value,
+    display: &serde_json::Value,
+    colour_palette: &palette::Palette,
+) -> serde_json::Value {
+    if let Some(format) = display.get("number_format").and_then(|v| v.as_str()) {
+        for path in [
+            "/encoding/x",
+            "/encoding/y",
+            "/spec/encoding/x",
+            "/spec/encoding/y",
+        ] {
+            if let Some(encoding) = vl.pointer_mut(path) {
+                if encoding.get("type").and_then(|t| t.as_str()) == Some("quantitative") {
+                    style_numeric_axis(encoding, format, None);
+                }
+            }
+        }
+    }
+    style_category_legend(vl, display, colour_palette, false)
+}
+
 fn vl_histogram(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_json::Value {
     let x_meta = spec.get("x").unwrap_or(&serde_json::Value::Null);
     let x_field = x_meta
@@ -1189,10 +1472,12 @@ fn vl_histogram(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_
         "log" => 1.0, // avoid log(0) issues
         _ => 0.0,
     };
+    let is_proportion = y_scale_str == "proportion";
+    let default_y_label = if is_proportion { "Proportion" } else { "Count" };
     let y_label = display
         .get("y_label")
         .and_then(|v| v.as_str())
-        .unwrap_or("Count");
+        .unwrap_or(default_y_label);
 
     // Transform ES-style buckets (key, doc_count) into left/right bar values
     // with explicit `x` (left) and `x2` (right) so Vega-Lite draws bars with
@@ -1219,7 +1504,10 @@ fn vl_histogram(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_
                 .get("cumulative")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-
+            // Cumulative proportions normalise over the grand total only when `per_bin` is false.
+            let proportion_over_grand_total = is_proportion
+                && hist_cumulative
+                && hist.get("per_bin").and_then(|v| v.as_bool()) == Some(false);
             // Category order preference: explicit `data.cats` else object keys order
             let cats: Vec<String> = spec
                 .get("data")
@@ -1336,7 +1624,15 @@ fn vl_histogram(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_
                         max_sum = bucket_sum;
                     }
                 }
-                let max_cat_max = cat_max.iter().cloned().fold(0.0_f64, f64::max);
+                if is_proportion {
+                    normalise_proportions(&mut values, proportion_over_grand_total);
+                    max_sum = 1.0;
+                }
+                let max_cat_max = if is_proportion {
+                    largest_share(&values)
+                } else {
+                    cat_max.iter().cloned().fold(0.0_f64, f64::max)
+                };
 
                 // X encoding uses nominal domain derived from bucket labels
                 let x_meta_override =
@@ -1615,7 +1911,7 @@ fn vl_histogram(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_
                 }
 
                 // Build x encoding using numeric boundaries so axis formatting is correct
-                let x_encoding = match make_vl_axis_encoding(
+                let mut x_encoding = match make_vl_axis_encoding(
                     spec.get("x"),
                     "x",
                     Some(x_label),
@@ -1626,6 +1922,11 @@ fn vl_histogram(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_
                     Ok(v) => v,
                     Err(e) => return serde_json::json!({"error": e}),
                 };
+                style_numeric_axis(
+                    &mut x_encoding,
+                    &histogram_x_number_format(display, hist),
+                    log_scale_base(x_meta),
+                );
 
                 // Y axis encoding: doc_count; aggregate per x and ensure domain starts at 0
                 let y_axis_meta = spec.get("y");
@@ -1640,7 +1941,15 @@ fn vl_histogram(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_
                     Ok(v) => v,
                     Err(e) => return serde_json::json!({"error": e}),
                 };
-                let max_cat_max = cat_max.iter().cloned().fold(0.0_f64, f64::max);
+                if is_proportion {
+                    normalise_proportions(&mut values, proportion_over_grand_total);
+                    max_sum = 1.0;
+                }
+                let max_cat_max = if is_proportion {
+                    largest_share(&values)
+                } else {
+                    cat_max.iter().cloned().fold(0.0_f64, f64::max)
+                };
                 let desired_y_max = match hist_mode {
                     "grouped" | "facet" => {
                         if max_cat_max > 0.0 {
@@ -1877,7 +2186,7 @@ fn vl_histogram(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_
     }
 
     // X axis encoding: use server axis meta + computed boundaries
-    let x_encoding = match make_vl_axis_encoding(
+    let mut x_encoding = match make_vl_axis_encoding(
         spec.get("x"),
         "x",
         Some(x_label),
@@ -1888,6 +2197,11 @@ fn vl_histogram(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_
         Ok(v) => v,
         Err(e) => return serde_json::json!({"error": e}),
     };
+    style_numeric_axis(
+        &mut x_encoding,
+        &histogram_x_number_format(display, hist),
+        log_scale_base(x_meta),
+    );
 
     // Y axis encoding: doc_count; prefer quantitative with sensible domain
     let y_axis_meta = spec.get("y");
@@ -2251,30 +2565,6 @@ const RING_HOLE_RATIO: f64 = 0.11;
 /// Gap between adjacent ring bands as a fraction of the ring pitch.
 const RING_GAP_RATIO: f64 = 0.15;
 
-/// Gap between the arcs and the legend, as a fraction of the outer radius.
-const RING_LEGEND_GAP: f64 = 0.08;
-
-/// Height of one legend row as a fraction of the outer radius.
-const RING_LEGEND_ROW_RATIO: f64 = 0.17;
-
-/// Legend name text size as a fraction of the outer radius.
-const RING_LEGEND_NAME_RATIO: f64 = 0.055;
-
-/// Legend counts text size as a fraction of the outer radius.
-const RING_LEGEND_COUNTS_RATIO: f64 = 0.045;
-
-/// Legend bar width as a fraction of the outer radius.
-const RING_LEGEND_BAR_RATIO: f64 = 0.024;
-
-/// Legend text padding as a fraction of the outer radius.
-const RING_LEGEND_PAD_RATIO: f64 = 0.02;
-
-/// Average glyph width of legend text in em.
-const RING_LEGEND_CHAR_EM: f64 = 0.55;
-
-/// Cap height of legend text in em, used to centre the name line on its bar.
-const RING_LEGEND_CAP_EM: f64 = 0.72;
-
 /// Fill opacity of the reference-only band drawn over the track.
 const RING_REFERENCE_OPACITY: f64 = 0.4;
 
@@ -2298,11 +2588,13 @@ fn vl_arc_rings(
 ) -> serde_json::Value {
     let width = base["width"].as_f64().unwrap_or(600.0);
     let height = base["height"].as_f64().unwrap_or(400.0);
-    let (outer_radius, columns) = ring_layout(width, height, rings);
-    let pitch = ring_pitch(outer_radius, rings.len());
-    let band = pitch * (1.0 - RING_GAP_RATIO);
     let domain: Vec<String> = rings.iter().map(ring_label).collect();
     let colors = palette.colors(domain.len());
+    let entries = ring_legend_entries(rings, &colors);
+    let (outer_radius, columns) = ring_layout(width, height, &entries);
+    let pitch = ring_pitch(outer_radius, rings.len());
+    let band = pitch * (1.0 - RING_GAP_RATIO);
+    let color = legend::color_encoding(&entries);
 
     let mut layers = Vec::new();
     let mut label_layers = Vec::new();
@@ -2315,9 +2607,7 @@ fn vl_arc_rings(
             outer,
         };
         let (feature, reference) = ring_fractions(ring);
-        layers.extend(ring_band_layers(
-            ring, geometry, feature, reference, &domain, &colors,
-        ));
+        layers.extend(ring_band_layers(ring, geometry, feature, reference, &color));
         let mid = outer - band / 2.0;
         let percent = format!("{:.1}%", reference * 100.0);
         label_layers.push(positioned_text_layer(
@@ -2328,8 +2618,10 @@ fn vl_arc_rings(
         ));
     }
     layers.extend(label_layers);
-    let items = ring_legend_items(rings, columns, width, outer_radius);
-    layers.extend(ring_legend_layers(items, outer_radius, &domain, &colors));
+    let grid_right = width / 2.0 + outer_radius + legend::pad(outer_radius);
+    let top = outer_radius * (1.0 + legend::LEGEND_GAP_RATIO);
+    let grid = legend::items(&entries, columns, grid_right, top, outer_radius);
+    layers.extend(legend::layers(&grid, &entries, outer_radius));
 
     base["view"] = serde_json::json!({"stroke": null});
     base["layer"] = serde_json::Value::Array(layers);
@@ -2341,15 +2633,29 @@ fn ring_pitch(outer_radius: f64, ring_count: usize) -> f64 {
     outer_radius * (1.0 - RING_HOLE_RATIO) / (ring_count.max(1) as f64 - RING_GAP_RATIO)
 }
 
+/// Legend entry per ring, coloured in ring order.
+fn ring_legend_entries(rings: &[serde_json::Value], colors: &[String]) -> Vec<legend::LegendEntry> {
+    rings
+        .iter()
+        .zip(colors)
+        .map(|(ring, color)| legend::LegendEntry {
+            label: ring_label(ring),
+            counts: Some(ring_count_summary(ring)),
+            color: color.clone(),
+        })
+        .collect()
+}
+
 /// Outer radius and legend columns, preferring the most columns that fit left of the arc's right edge.
-fn ring_layout(width: f64, height: f64, rings: &[serde_json::Value]) -> (f64, usize) {
-    let count = rings.len().max(1);
+fn ring_layout(width: f64, height: f64, entries: &[legend::LegendEntry]) -> (f64, usize) {
+    let count = entries.len().max(1);
     let height_radius = |columns: usize| {
-        let rows = count.div_ceil(columns) as f64;
-        (width / 2.0).min(height / (1.0 + RING_LEGEND_GAP + rows * RING_LEGEND_ROW_RATIO))
+        let rows = legend::rows(count, columns) as f64;
+        (width / 2.0)
+            .min(height / (1.0 + legend::LEGEND_GAP_RATIO + rows * legend::LEGEND_ROW_RATIO))
     };
     let width_radius = |columns: usize| {
-        let total_em: f64 = ring_legend_column_em(rings, columns).iter().sum();
+        let total_em: f64 = legend::column_em(entries, columns).iter().sum();
         (width / 2.0) / (total_em - 1.0).max(f64::EPSILON)
     };
     let columns = (1..=count)
@@ -2357,30 +2663,6 @@ fn ring_layout(width: f64, height: f64, rings: &[serde_json::Value]) -> (f64, us
         .find(|&columns| height_radius(columns) <= width_radius(columns))
         .unwrap_or(1);
     (height_radius(columns).min(width_radius(columns)), columns)
-}
-
-/// Widest legend item in each grid column when items fill `columns` columns.
-fn ring_legend_column_em(rings: &[serde_json::Value], columns: usize) -> Vec<f64> {
-    let mut column_em = vec![0.0_f64; columns];
-    for (index, ring) in rings.iter().enumerate() {
-        let column = ring_legend_column(index, rings.len(), columns);
-        column_em[column] = column_em[column].max(ring_legend_item_em(ring));
-    }
-    column_em
-}
-
-/// Grid column of legend item `index`, with the last row right-aligned.
-fn ring_legend_column(index: usize, count: usize, columns: usize) -> usize {
-    let row_start = index / columns * columns;
-    let row_len = (count - row_start).min(columns);
-    columns - row_len + index - row_start
-}
-
-/// Width of one legend item as a multiple of the outer radius, from its own text.
-fn ring_legend_item_em(ring: &serde_json::Value) -> f64 {
-    let name = ring_label(ring).chars().count() as f64 * RING_LEGEND_NAME_RATIO;
-    let counts = ring_count_summary(ring).chars().count() as f64 * RING_LEGEND_COUNTS_RATIO;
-    name.max(counts) * RING_LEGEND_CHAR_EM + 2.0 * RING_LEGEND_PAD_RATIO + RING_LEGEND_BAR_RATIO
 }
 
 /// Series label of a ring entry.
@@ -2418,11 +2700,9 @@ fn ring_band_layers(
     band: RingBand,
     feature: f64,
     reference: f64,
-    domain: &[String],
-    colors: &[String],
+    color: &serde_json::Value,
 ) -> Vec<serde_json::Value> {
     let label = ring_label(ring);
-    let color = ring_color_encoding(domain, colors);
     let track = ring_arc_layer(
         serde_json::json!([{"start": semicircle_angle(0.0), "end": semicircle_angle(1.0)}]),
         band,
@@ -2460,16 +2740,6 @@ fn ring_band_layers(
 /// Canvas angle in radians for a fraction of the top semicircle, starting at 9 o'clock.
 fn semicircle_angle(fraction: f64) -> f64 {
     -std::f64::consts::FRAC_PI_2 + fraction * std::f64::consts::PI
-}
-
-/// Color channel that maps ring labels to the resolved report palette colors.
-fn ring_color_encoding(domain: &[String], colors: &[String]) -> serde_json::Value {
-    serde_json::json!({
-        "field": "label",
-        "type": "nominal",
-        "legend": null,
-        "scale": {"domain": domain, "range": colors}
-    })
 }
 
 /// Arc layer across a semicircular band; `style` sets mark fields and `encodings` adds channels.
@@ -2520,100 +2790,6 @@ fn positioned_text_layer(text: &str, x: f64, y: f64, font_size: f64) -> serde_js
             "y": {"value": y}
         }
     })
-}
-
-/// Legend items on a column-aligned grid whose right edge meets the outer arc's right edge.
-fn ring_legend_items(
-    rings: &[serde_json::Value],
-    columns: usize,
-    width: f64,
-    outer_radius: f64,
-) -> Vec<serde_json::Value> {
-    let pad = outer_radius * RING_LEGEND_PAD_RATIO;
-    let bar = outer_radius * RING_LEGEND_BAR_RATIO;
-    let name_size = outer_radius * RING_LEGEND_NAME_RATIO;
-    let counts_size = outer_radius * RING_LEGEND_COUNTS_RATIO;
-    let row_height = outer_radius * RING_LEGEND_ROW_RATIO;
-    let top = outer_radius * (1.0 + RING_LEGEND_GAP);
-    let bar_height = name_size + counts_size * 1.7;
-    let text_height = name_size * RING_LEGEND_CAP_EM + counts_size * 1.4;
-    let text_inset = (bar_height - text_height) / 2.0;
-    let column_em = ring_legend_column_em(rings, columns);
-    let grid_right = width / 2.0 + outer_radius + pad;
-    let mut column_left = Vec::with_capacity(columns);
-    let mut left = grid_right - column_em.iter().sum::<f64>() * outer_radius;
-    for em in &column_em {
-        column_left.push(left);
-        left += em * outer_radius;
-    }
-    rings
-        .iter()
-        .enumerate()
-        .map(|(index, ring)| {
-            let column = ring_legend_column(index, rings.len(), columns);
-            let row_top = top + (index / columns) as f64 * row_height;
-            let bar_x1 = column_left[column] + column_em[column] * outer_radius - pad;
-            let bar_x0 = bar_x1 - bar;
-            let name_y = row_top + text_inset + name_size * RING_LEGEND_CAP_EM;
-            let counts_y = name_y + counts_size * 1.4;
-            serde_json::json!({
-                "label": ring_label(ring),
-                "counts": ring_count_summary(ring),
-                "bar_x0": bar_x0,
-                "bar_x1": bar_x1,
-                "bar_y0": row_top,
-                "bar_y1": row_top + bar_height,
-                "text_x": bar_x0 - pad,
-                "name_y": name_y,
-                "counts_y": counts_y
-            })
-        })
-        .collect()
-}
-
-/// Legend under the arcs: rank name and counts right-aligned to a color bar per item.
-fn ring_legend_layers(
-    items: Vec<serde_json::Value>,
-    outer_radius: f64,
-    domain: &[String],
-    colors: &[String],
-) -> Vec<serde_json::Value> {
-    let name_size = outer_radius * RING_LEGEND_NAME_RATIO;
-    let counts_size = outer_radius * RING_LEGEND_COUNTS_RATIO;
-    let color = ring_color_encoding(domain, colors);
-    let text_x = serde_json::json!({"field": "text_x", "type": "quantitative", "scale": null});
-    vec![
-        serde_json::json!({
-            "data": {"values": items.clone()},
-            "mark": {"type": "rect"},
-            "encoding": {
-                "x": {"field": "bar_x0", "type": "quantitative", "scale": null},
-                "x2": {"field": "bar_x1", "type": "quantitative", "scale": null},
-                "y": {"field": "bar_y0", "type": "quantitative", "scale": null},
-                "y2": {"field": "bar_y1", "type": "quantitative", "scale": null},
-                "color": color.clone()
-            }
-        }),
-        serde_json::json!({
-            "data": {"values": items.clone()},
-            "mark": {"type": "text", "align": "right", "baseline": "alphabetic", "fontSize": name_size, "fontWeight": "bold"},
-            "encoding": {
-                "x": text_x.clone(),
-                "y": {"field": "name_y", "type": "quantitative", "scale": null},
-                "text": {"field": "label", "type": "nominal"},
-                "color": color
-            }
-        }),
-        serde_json::json!({
-            "data": {"values": items},
-            "mark": {"type": "text", "align": "right", "baseline": "alphabetic", "fontSize": counts_size, "color": "#666666"},
-            "encoding": {
-                "x": text_x,
-                "y": {"field": "counts_y", "type": "quantitative", "scale": null},
-                "text": {"field": "counts", "type": "nominal"}
-            }
-        }),
-    ]
 }
 
 /// Feature, reference, and context counts of a ring as compact text.
@@ -4494,6 +4670,152 @@ mod tests {
                 .and_then(|v| v.as_str()),
             Some("515 / 570 / 1.45k")
         );
+    }
+
+    #[test]
+    fn histogram_x_number_format_prefers_axis_then_display_then_default() {
+        let display = serde_json::json!({"number_format": ".2s"});
+        let hist = serde_json::json!({"x_axis": {"number_format": ".1f"}});
+        assert_eq!(histogram_x_number_format(&display, &hist), ".1f");
+        assert_eq!(
+            histogram_x_number_format(&display, &serde_json::Value::Null),
+            ".2s"
+        );
+        assert_eq!(
+            histogram_x_number_format(&serde_json::Value::Null, &serde_json::Value::Null),
+            ".3s"
+        );
+    }
+
+    #[test]
+    fn style_numeric_axis_log_scale_formats_raw_values() {
+        let mut encoding = serde_json::json!({"field": "x", "axis": {"title": "Size"}});
+        style_numeric_axis(&mut encoding, ".2s", Some(10.0));
+        assert_eq!(encoding["axis"]["format"], ".2s");
+        assert_eq!(
+            encoding["axis"]["labelExpr"],
+            "format(pow(10, datum.value), \".2s\")"
+        );
+        assert_eq!(encoding["axis"]["title"], "Size");
+    }
+
+    #[test]
+    fn style_numeric_axis_linear_scale_has_no_label_expression() {
+        let mut encoding = serde_json::json!({"field": "x", "axis": {}});
+        style_numeric_axis(&mut encoding, ".3s", None);
+        assert_eq!(encoding["axis"]["format"], ".3s");
+        assert!(encoding["axis"].get("labelExpr").is_none());
+    }
+
+    #[test]
+    fn normalise_bin_proportions_sums_each_bin_to_one() {
+        let mut values = vec![
+            serde_json::json!({"x": "a", "cat": "S", "doc_count": 3.0}),
+            serde_json::json!({"x": "a", "cat": "C", "doc_count": 1.0}),
+            serde_json::json!({"x": "b", "cat": "S", "doc_count": 5.0}),
+        ];
+        normalise_bin_proportions(&mut values);
+        assert_eq!(values[0]["doc_count"], 0.75);
+        assert_eq!(values[1]["doc_count"], 0.25);
+        assert_eq!(values[2]["doc_count"], 1.0);
+    }
+
+    #[test]
+    fn normalise_grand_proportions_divides_by_grand_total() {
+        let mut values = vec![
+            serde_json::json!({"x": "a", "cat": "S", "doc_count": 1.0}),
+            serde_json::json!({"x": "a", "cat": "C", "doc_count": 1.0}),
+            serde_json::json!({"x": "b", "cat": "S", "doc_count": 2.0}),
+            serde_json::json!({"x": "b", "cat": "C", "doc_count": 4.0}),
+        ];
+        normalise_grand_proportions(&mut values);
+        assert_eq!(values[0]["doc_count"], 0.125);
+        assert_eq!(values[3]["doc_count"], 0.5);
+        let total: f64 = values
+            .iter()
+            .map(|v| v["doc_count"].as_f64().unwrap())
+            .sum();
+        assert_eq!(total, 1.0);
+    }
+
+    #[test]
+    fn style_histogram_sets_palette_range_and_top_legend() {
+        let vl = serde_json::json!({
+            "$schema": "s",
+            "width": 600,
+            "encoding": {"color": {"field": "cat", "type": "nominal"}},
+            "data": {"values": [
+                {"x": "a", "cat": "S", "doc_count": 2.0},
+                {"x": "a", "cat": "C", "doc_count": 1.0}
+            ]}
+        });
+        let display = serde_json::json!({"legend": "top", "histogram": {"legend_counts": false}});
+        let palette =
+            palette::Palette::parse(Some(&serde_json::json!(["#111111", "#222222"]))).unwrap();
+        let styled = style_histogram(vl, &display, &palette);
+        assert_eq!(styled["vconcat"][0]["layer"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            styled["vconcat"][1]["encoding"]["color"]["scale"]["range"],
+            serde_json::json!(["#111111", "#222222"])
+        );
+        assert_eq!(
+            styled["vconcat"][1]["encoding"]["color"]["legend"],
+            serde_json::Value::Null
+        );
+        assert!(styled.get("$schema").is_some());
+    }
+
+    #[test]
+    fn style_histogram_proportion_overrides_axis_and_reports_raw_counts() {
+        let vl = serde_json::json!({
+            "encoding": {
+                "y": {"field": "doc_count", "axis": {"title": "count", "format": ".3s"}},
+                "color": {"field": "cat", "type": "nominal"}
+            },
+            "data": {"values": [
+                {"x": "a", "cat": "S", "doc_count": 0.75, "raw_count": 3.0},
+                {"x": "a", "cat": "C", "doc_count": 0.25, "raw_count": 1.0}
+            ]}
+        });
+        let display = serde_json::json!({"histogram": {"y_scale": "proportion"}});
+        let palette = palette::Palette::parse(None).unwrap();
+        let styled = style_histogram(vl, &display, &palette);
+        assert_eq!(styled["encoding"]["y"]["axis"]["title"], "Proportion");
+        assert_eq!(styled["encoding"]["y"]["axis"]["format"], ".0%");
+        let legend = serde_json::json!({"legend": "top"});
+        let top = style_histogram(styled, &legend, &palette);
+        assert_eq!(
+            top["vconcat"][0]["layer"][0]["data"]["values"][0]["counts"],
+            "3"
+        );
+    }
+
+    #[test]
+    fn style_histogram_top_legend_includes_counts_by_default() {
+        let vl = serde_json::json!({
+            "encoding": {"color": {"field": "cat", "type": "nominal"}},
+            "data": {"values": [{"x": "a", "cat": "S", "doc_count": 2.0}]}
+        });
+        let palette = palette::Palette::parse(None).unwrap();
+        let styled = style_histogram(vl, &serde_json::json!({"legend": "top"}), &palette);
+        assert_eq!(styled["vconcat"][0]["layer"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn log_scale_base_reads_server_scale_hint() {
+        assert_eq!(
+            log_scale_base(&serde_json::json!({"scale": "log10"})),
+            Some(10.0)
+        );
+        assert_eq!(
+            log_scale_base(&serde_json::json!({"scale": "log2"})),
+            Some(2.0)
+        );
+        assert_eq!(
+            log_scale_base(&serde_json::json!({"scale": "linear"})),
+            None
+        );
+        assert_eq!(log_scale_base(&serde_json::Value::Null), None);
     }
 
     #[test]

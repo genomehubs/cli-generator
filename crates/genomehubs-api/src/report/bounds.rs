@@ -6,6 +6,7 @@
 //! All field-type detection delegates to [`crate::report::field`].
 
 use genomehubs_query::report::axis::{DateInterval, Scale, ValueType};
+use genomehubs_query::report::cat_alias::{group_aliases, group_for};
 use genomehubs_query::report::cat_select::select_categories;
 use genomehubs_query::report::{AxisSpec, BoundsResult};
 use reqwest::Client;
@@ -371,11 +372,8 @@ async fn compute_keyword_bounds(
 ///
 /// Matching ignores case, because a fixed value takes the stored casing of the matched term.
 fn label_for_value(value: &str, fixed_values: &[(String, String)]) -> String {
-    let folded = value.to_lowercase();
-    fixed_values
-        .iter()
-        .find(|(val, _)| val.to_lowercase() == folded)
-        .map(|(_, label)| label.clone())
+    group_for(value, &group_aliases(fixed_values))
+        .map(|group| group.label.clone())
         .unwrap_or_else(|| value.to_string())
 }
 
