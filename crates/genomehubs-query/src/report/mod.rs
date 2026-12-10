@@ -18,6 +18,8 @@ pub mod plot_builder;
 pub mod plot_spec;
 pub mod positional;
 mod r_palettes;
+pub mod scatter_collapse;
+pub mod scatter_glyphs;
 pub mod spec_builder;
 pub mod tree_bar_track;
 pub mod tree_bars;
@@ -878,7 +880,7 @@ pub fn plot_spec_to_vega_lite_json(input: &str) -> String {
             }
         }
         "scatter" | "oxford" | "ribbon" => {
-            let scatter = vl_scatter(spec_val, base);
+            let scatter = vl_scatter(spec_val, base, display);
             match report_palette(display) {
                 Ok(colour_palette) => style_scatter(scatter, display, &colour_palette),
                 Err(e) => return serde_json::json!({"error": e}).to_string(),
@@ -1290,10 +1292,7 @@ fn largest_share(values: &[serde_json::Value]) -> f64 {
 /// Category names of a categorised chart, in first-seen order of its values.
 fn category_names(vl: &serde_json::Value) -> Vec<String> {
     let mut cats: Vec<String> = Vec::new();
-    let Some(values) = vl.pointer("/data/values").and_then(|v| v.as_array()) else {
-        return cats;
-    };
-    for value in values {
+    for value in chart_data_values(vl) {
         let Some(cat) = value.get("cat").and_then(|c| c.as_str()) else {
             continue;
         };
@@ -1330,11 +1329,12 @@ fn category_totals(vl: &serde_json::Value, cats: &[String]) -> Vec<f64> {
 /// Colour the category series from the report palette so marks and legend share one scale.
 fn set_category_color_scale(vl: &mut serde_json::Value, cats: &[String], colors: &[String]) {
     let scale = serde_json::json!({"domain": cats, "range": colors});
-    if let Some(color) = vl.pointer_mut("/encoding/color") {
-        color["scale"] = scale.clone();
-    }
-    if let Some(color) = vl.pointer_mut("/spec/encoding/color") {
-        color["scale"] = scale;
+    for path in colour_encoding_paths(vl) {
+        if let Some(color) = vl.pointer_mut(&path) {
+            if color.get("field").is_some() {
+                color["scale"] = scale.clone();
+            }
+        }
     }
 }
 
@@ -1397,9 +1397,11 @@ fn style_category_legend(
     if display.get("legend").and_then(|v| v.as_str()) != Some("top") {
         return vl;
     }
-    for path in ["/encoding/color", "/spec/encoding/color"] {
-        if let Some(color) = vl.pointer_mut(path) {
-            color["legend"] = serde_json::Value::Null;
+    for path in colour_encoding_paths(&vl) {
+        if let Some(color) = vl.pointer_mut(&path) {
+            if color.get("field").is_some() {
+                color["legend"] = serde_json::Value::Null;
+            }
         }
     }
     let totals = category_totals(&vl, &cats);
@@ -1430,12 +1432,23 @@ fn style_scatter(
     colour_palette: &palette::Palette,
 ) -> serde_json::Value {
     if let Some(format) = display.get("number_format").and_then(|v| v.as_str()) {
-        for path in [
+        let mut paths: Vec<String> = [
             "/encoding/x",
             "/encoding/y",
             "/spec/encoding/x",
             "/spec/encoding/y",
-        ] {
+        ]
+        .map(String::from)
+        .to_vec();
+        let layer_count = vl
+            .get("layer")
+            .and_then(|l| l.as_array())
+            .map_or(0, Vec::len);
+        for index in 0..layer_count {
+            paths.push(format!("/layer/{index}/encoding/x"));
+            paths.push(format!("/layer/{index}/encoding/y"));
+        }
+        for path in &paths {
             if let Some(encoding) = vl.pointer_mut(path) {
                 if encoding.get("type").and_then(|t| t.as_str()) == Some("quantitative") {
                     style_numeric_axis(encoding, format, None);
@@ -1443,7 +1456,64 @@ fn style_scatter(
             }
         }
     }
+    apply_point_shape(&mut vl, display);
     style_category_legend(vl, display, colour_palette, false)
+}
+
+/// Apply `display.scatter.point_shape` to the point mark, leaving heatmap rects alone.
+fn apply_point_shape(vl: &mut serde_json::Value, display: &serde_json::Value) {
+    let Some(shape) = display
+        .pointer("/scatter/point_shape")
+        .and_then(|v| v.as_str())
+    else {
+        return;
+    };
+    let Some(mark) = scatter_glyphs::point_mark(shape) else {
+        return;
+    };
+    if let Some(layers) = vl.get_mut("layer").and_then(|v| v.as_array_mut()) {
+        if let Some(point_layer) = layers.iter_mut().find(|layer| is_point_mark(layer)) {
+            point_layer["mark"] = mark;
+        }
+    } else if is_point_mark(vl) {
+        vl["mark"] = mark;
+    }
+}
+
+/// Whether a Vega-Lite layer or spec draws its data as points.
+fn is_point_mark(spec: &serde_json::Value) -> bool {
+    spec.get("mark").and_then(|m| m.as_str()) == Some("point")
+}
+
+/// Whether a scatter's data has a category axis, so its points carry a `cat` to colour by.
+fn scatter_has_category(data: Option<&serde_json::Value>) -> bool {
+    data.is_some_and(|d| d.get("cats").is_some() || d.get("cat").is_some())
+}
+
+/// JSON pointers to the category colour encodings of a chart, at top level or on each layer.
+fn colour_encoding_paths(vl: &serde_json::Value) -> Vec<String> {
+    let layer_count = vl
+        .get("layer")
+        .and_then(|l| l.as_array())
+        .map_or(0, Vec::len);
+    let mut paths = vec![
+        "/encoding/color".to_string(),
+        "/spec/encoding/color".to_string(),
+    ];
+    paths.extend((0..layer_count).map(|index| format!("/layer/{index}/encoding/color")));
+    paths
+}
+
+/// Data rows of a chart, from the top-level `data` and from each layer's `data`.
+fn chart_data_values(vl: &serde_json::Value) -> Vec<&serde_json::Value> {
+    let top = vl.pointer("/data/values").and_then(|v| v.as_array());
+    let layered = vl
+        .get("layer")
+        .and_then(|l| l.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|layer| layer.pointer("/data/values").and_then(|v| v.as_array()));
+    top.into_iter().chain(layered).flatten().collect()
 }
 
 fn vl_histogram(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_json::Value {
@@ -2963,7 +3033,15 @@ fn centre_text_layer(
     })
 }
 
-fn vl_scatter(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_json::Value {
+fn vl_scatter(
+    spec: &serde_json::Value,
+    mut base: serde_json::Value,
+    display: &serde_json::Value,
+) -> serde_json::Value {
+    let glyph_style = match scatter_glyphs::GlyphStyle::from_display(display) {
+        Ok(style) => style,
+        Err(e) => return serde_json::json!({"error": e}),
+    };
     let x_meta = spec.get("x").unwrap_or(&serde_json::Value::Null);
     let x_field = x_meta.get("field").and_then(|v| v.as_str()).unwrap_or("x");
     let x_label = x_meta
@@ -3478,12 +3556,15 @@ fn vl_scatter(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_js
 
     // If we have point data (cells/rawData) render points, otherwise check for
     // binned 2D data (`allYValues` + `yBuckets`) and render as a heatmap rect grid.
+    // Collapsed clades draw as glyphs on the point layer, so they also take this branch.
+    let collapsed = spec.get("data").and_then(|d| d.get("collapsed"));
+    let cells = scatter_glyphs::with_sample_points(cells, collapsed);
     let mut is_cells_empty = true;
     if let serde_json::Value::Array(arr) = &cells {
         is_cells_empty = arr.is_empty();
     }
 
-    if !is_cells_empty {
+    if !is_cells_empty || collapsed.is_some_and(scatter_glyphs::has_collapsed_groups) {
         // Use shared axis encoding that respects server-provided axis meta.
         // Prefer computed bin boundaries (if we extracted them above) so tick
         // marks align with histogram/scatter bin edges even when raw points
@@ -3578,10 +3659,9 @@ fn vl_scatter(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_js
             );
         }
 
-        if spec.get("data").and_then(|d| d.get("cats")).is_some() {
-            // If the spec includes a top-level `cats` array, add a color encoding
-            // that maps the category field to a color scheme.
-            // This is a common pattern for scatter plots with categorical grouping.
+        if scatter_has_category(spec.get("data")) {
+            // Points carry their category in `cat`; colour them from it so single
+            // points match the collapsed markers and kites drawn over them.
             encoding_map.insert(
                 "color".to_string(),
                 serde_json::json!({"field": "cat", "type": "nominal"}),
@@ -3592,9 +3672,26 @@ fn vl_scatter(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_js
             base["transform"] = serde_json::Value::Array(transforms);
         }
 
+        let plot = scatter_glyphs::Plot {
+            width: base.get("width").and_then(|v| v.as_f64()).unwrap_or(600.0),
+            height: base.get("height").and_then(|v| v.as_f64()).unwrap_or(400.0),
+            x_scale: scatter_glyphs::axis_scale(spec.get("x")),
+            y_scale: scatter_glyphs::axis_scale(spec.get("y")),
+        };
+        let glyph_layers = collapsed
+            .map(|c| {
+                let null = serde_json::Value::Null;
+                let x_channel = encoding_map.get("x").unwrap_or(&null);
+                let y_channel = encoding_map.get("y").unwrap_or(&null);
+                scatter_glyphs::group_layers(c, &plot, &glyph_style, x_channel, y_channel)
+            })
+            .unwrap_or_default();
+
         base["encoding"] = serde_json::Value::Object(encoding_map);
+        if !glyph_layers.is_empty() {
+            scatter_glyphs::wrap_point_layer(&mut base, glyph_layers.below, glyph_layers.above);
+        }
     } else {
-        // Attempt binned heatmap: x buckets + yBuckets + allYValues
         let maybe_x_keys = spec
             .get("data")
             .and_then(|d| d.get("buckets"))

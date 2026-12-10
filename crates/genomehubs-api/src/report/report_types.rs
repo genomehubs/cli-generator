@@ -4,7 +4,8 @@
 //! and returns structured report data.
 
 use crate::report::tree_fetch::{
-    fetch_collapse_plan, fetch_lean_tree, leaf_rank_of, FetchedTree, PlanScope,
+    fetch_collapse_plan, fetch_lean_tree, leaf_rank_of, validate_collapse_rank, FetchedTree,
+    PlanScope,
 };
 use chrono::Datelike;
 use std::collections::HashSet;
@@ -14,6 +15,10 @@ const MAX_TREE_NODES: usize = 100_000;
 
 /// Largest raw point set fetched for scatter; matches the ES `index.max_result_window` default.
 const RAW_POINT_WINDOW: usize = 10_000;
+use crate::report::scatter_collapsed::{
+    group_stats_body, parse_extent, parse_group_stats, GroupAxes, GroupCategory, GroupStats,
+    RawExtent,
+};
 use genomehubs_query::query::parse_attribute_conjunction;
 use genomehubs_query::query::{QueryParams, SearchQuery};
 use genomehubs_query::report::axis::{
@@ -24,6 +29,8 @@ use genomehubs_query::report::cat_alias::{
     numeric_bucket_labels, range_labels, uniform_boundaries, CatGroup,
 };
 use genomehubs_query::report::cat_select::select_categories;
+use genomehubs_query::report::display::ScatterOptions;
+use genomehubs_query::report::scatter_collapse::groups_from_plan;
 use genomehubs_query::report::tree_collapse::{
     plan_collapse, CollapseNode, CollapsePlan, CollapsedTip,
 };
@@ -4799,6 +4806,116 @@ fn lineage_taxon_id(src: &Value, rank: &str) -> Option<String> {
         .or_else(|| id.as_u64().map(|n| n.to_string()))
 }
 
+/// Summarise the clades of a scatter whose points overflow `scatter_threshold`.
+///
+/// The clades come from the tree planner, so they match the tree's granularity. Returns
+/// `Ok(None)` when either axis is not numeric, leaving the caller on the binned view.
+async fn collapsed_scatter_groups(
+    state: &Arc<AppState>,
+    index: &str,
+    base_query: &Value,
+    report_config: &serde_yaml::Value,
+    axes: (&AxisSpec, &AxisSpec, Option<&AxisSpec>),
+    options: &ScatterOptions,
+    total_hits: u64,
+) -> Result<Option<Value>, String> {
+    let (x_spec, y_spec, category_spec) = axes;
+    if x_spec.value_type != ValueType::Numeric || y_spec.value_type != ValueType::Numeric {
+        return Ok(None);
+    }
+    let x_storage = resolve_field_storage(&x_spec.field, x_spec.value_type, &state.cache)?;
+    let y_storage = resolve_field_storage(&y_spec.field, y_spec.value_type, &state.cache)?;
+    let (
+        FieldStorage::Attribute {
+            key: x_key,
+            es_value_field: x_path,
+        },
+        FieldStorage::Attribute {
+            key: y_key,
+            es_value_field: y_path,
+        },
+    ) = (x_storage, y_storage)
+    else {
+        return Ok(None);
+    };
+
+    let (lca_id, _, lca_rank, _, _, _) = find_tree_lca(state, index, base_query).await?;
+    let query_rank = leaf_rank_of(base_query);
+    let leaf_rank = match &options.collapse_rank {
+        Some(collapse_rank) => {
+            validate_collapse_rank(collapse_rank, &query_rank)?;
+            collapse_rank.clone()
+        }
+        None => query_rank,
+    };
+    let scope = PlanScope {
+        base_query,
+        root_id: &lca_id,
+        root_rank: &lca_rank,
+        leaf_rank: &leaf_rank,
+    };
+    let leaf_target = tree_leaf_target(report_config, MAX_TREE_NODES);
+    let fetched = if total_hits <= state.tree_lean_max_hits {
+        fetch_lean_tree(&state.client, &state.es_base, index, &scope, leaf_target).await?
+    } else {
+        fetch_collapse_plan(&state.client, &state.es_base, index, &scope, leaf_target).await?
+    };
+    let groups = groups_from_plan(&fetched.nodes, &fetched.plan)?;
+
+    let group_axes = GroupAxes {
+        x_field: &x_key,
+        x_path: &x_path,
+        y_field: &y_key,
+        y_path: &y_path,
+        quantile_percent: options.effective_collapse_quantile(),
+    };
+    let category = group_category(state, category_spec)?;
+    let body = group_stats_body(base_query, &groups, &group_axes, category.as_ref());
+    let response = es_client::execute_search(&state.client, &state.es_base, index, &body).await?;
+    let stats = parse_group_stats(&response, &groups, &group_axes, category.as_ref());
+
+    Ok(Some(json!({
+        "quantile": group_axes.quantile_percent,
+        "threshold": options.effective_collapse_threshold(),
+        "treeTookMs": fetched.took_ms,
+        "extent": parse_extent(&response).map(RawExtent::to_json),
+        "groups": stats.iter().map(GroupStats::to_json).collect::<Vec<Value>>(),
+    })))
+}
+
+/// The category a collapsed group takes from its points, or `None` for an uncategorised scatter.
+///
+/// Rank categories name the lineage ancestor at the category's rank; keyword categories read
+/// the attribute and keep its declared enum order.
+fn group_category<'a>(
+    state: &AppState,
+    category_spec: Option<&'a AxisSpec>,
+) -> Result<Option<GroupCategory<'a>>, String> {
+    let Some(spec) = category_spec else {
+        return Ok(None);
+    };
+    match spec.value_type {
+        ValueType::TaxonRank => Ok(Some(GroupCategory::Rank { rank: &spec.field })),
+        ValueType::Keyword => {
+            let enum_order = get_attribute_enum(&spec.field, &state.cache)?;
+            let groups = if spec.opts.fixed_values.is_empty() {
+                enum_order
+                    .as_deref()
+                    .map(fold_case_groups)
+                    .unwrap_or_default()
+            } else {
+                group_aliases(&spec.opts.fixed_values)
+            };
+            Ok(Some(GroupCategory::Attribute {
+                field: &spec.field,
+                enum_order,
+                groups,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Run a scatter report.
 ///
 /// Issues a single aggregation query that produces:
@@ -4806,6 +4923,8 @@ fn lineage_taxon_id(src: &Value, rank: &str) -> Option<String> {
 /// - `allYValues`: per-x-bucket arrays of y-bucket counts (2D binning)
 /// - `by_cat` / `yValuesByCat`: per-category breakdowns of the above
 /// - `rawData`: individual point records when total hits ≤ `scatter_threshold`
+/// - `collapsed`: per-clade quantile summaries when hits overflow `scatter_threshold` and the
+///   overflow mode is `collapse`
 ///
 /// Returns `(total_hits, took_ms, report_json)` or error.
 pub async fn run_scatter_report(
@@ -4815,6 +4934,7 @@ pub async fn run_scatter_report(
     _params: &QueryParams,
     report_config: &serde_yaml::Value,
     base_query: &Value,
+    scatter_options: &ScatterOptions,
 ) -> Result<(u64, u64, Value), String> {
     let x_spec = resolve_axis_spec(AxisRole::X, report_config, state)
         .await
@@ -4915,7 +5035,8 @@ pub async fn run_scatter_report(
         &state.cache,
     )?;
 
-    let es_body = json!({ "size": 0, "query": base_query, "aggs": scatter_agg });
+    let es_body =
+        json!({ "size": 0, "track_total_hits": true, "query": base_query, "aggs": scatter_agg });
     let resp = es_client::execute_search(&state.client, &state.es_base, index, &es_body).await?;
 
     let took = resp.get("took").and_then(|t| t.as_u64()).unwrap_or(0);
@@ -5259,6 +5380,23 @@ pub async fn run_scatter_report(
 
     if !raw_data.is_null() {
         report_data["rawData"] = raw_data;
+    }
+
+    let overflows = total_hits as usize > scatter_threshold;
+    if overflows && scatter_options.overflow_mode() == "collapse" {
+        let collapsed = collapsed_scatter_groups(
+            state,
+            index,
+            base_query,
+            report_config,
+            (&x_spec, &y_spec, cat_spec_opt.as_ref()),
+            scatter_options,
+            total_hits,
+        )
+        .await?;
+        if let Some(collapsed) = collapsed {
+            report_data["collapsed"] = collapsed;
+        }
     }
 
     Ok((total_hits, took, report_data))

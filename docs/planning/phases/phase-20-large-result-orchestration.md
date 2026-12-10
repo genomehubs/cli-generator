@@ -321,6 +321,8 @@ Decisions (round 3, confirmed by user):
   collapsing. Collapsed clades draw one marker at the summary value, sized by
   `matchCount`. The binning path is kept. Other indexes ignore the key and
   always bin.
+  *Superseded by 20.25: collapse applies to taxon, assembly and sample indexes
+  (phylogenetic by default), and `scatter_overflow` selects bin or collapse.*
 
 **Tests**
 
@@ -767,7 +769,29 @@ When a label entry is present, `display.tree.band_order` is ignored.
   Scatter z-value size, point shape, and tufte-style collapse above `scatter_threshold` are
   planned in 20.25.
 
-### 20.25 Scatter size channel, shape and clade collapse (planned)
+### 20.25 Scatter size channel, shape and clade collapse (in progress)
+
+Implementation status:
+
+- **Done.** Geometry and statistics in `scatter_collapse.rs`. Kite outline in Rust
+  (`kite_outline`). Group stats endpoint in `genomehubs-api` (`scatter_collapsed.rs`). Vega-Lite
+  glyph layers in `scatter_glyphs.rs`. `point_shape` (dot, ring, square, cross). Axis number
+  formats apply to every layer.
+- **Outliers deferred.** Points outside the kite are not drawn. Only the core range is shown.
+  Outliers are planned for a future phase.
+- **Sample approximation.** Each collapsed group returns its first 50 points by `taxon_id`
+  (not random), so kites are an approximation. `collapse_threshold` is limited to 1..=50 so
+  that every group at or below the threshold has a complete sample.
+- **Category colouring.** Collapsed markers and kites take their group's category colour, using
+  the same `collapsed_values` (`range` | `mode`) options as tree collapsed tips. Keyword
+  categories fold through `cat_alias`. Mixed groups are grey under `range`. Mixed tree tips are
+  deferred.
+- **Options.** `collapse_rank` restricts grouping. It must be no finer than the query rank.
+  `collapsed_shape`, `marker_scale` (sqrt | log), `collapsed_min_size` and `collapsed_max_size`
+  (px diameters), `kite_shape`, and `slope_opacity` control the glyphs. A size legend shows the
+  points-per-group scale.
+- **Deferred.** Outliers, the z-size channel and its legend, `point_size` and `max_point_size`
+  scaling for raw points, and the rainbow-arc legend across histogram, rainbow and scatter.
 
 Design decisions confirmed with the user:
 
@@ -792,13 +816,32 @@ Design decisions confirmed with the user:
     intervals along each axis. A bounding box is formed by four lines that join the ends of
     the perpendicular lines. Outliers outside the box are drawn as individual points.
 
-Open points to settle before implementation:
+Decisions on the open points:
 
-- Clade granularity for phylogenetic grouping. Use the same leaf target as trees, or a rank
-  setting?
-- Whether collapse replaces bin, or whether `scatter_overflow: bin | collapse` keeps bin as
-  an option.
-- Quantile and confidence levels for the rangefinder and kite (for example 25/75 and 2.5/97.5).
-- Minimum group size before a group is collapsed rather than drawn as points.
-- Whether the kite is computed in the Rust API (preferred, per the Rust-first rule) and
-  returned as geometry, so the SDKs and the plot builder do not reimplement it.
+- **Clade granularity.** Defaults to the same granularity as trees. A `collapse_rank` setting
+  overrides it.
+- **Overflow mode.** `scatter_overflow: bin | collapse` keeps bin as an option. Collapse is the
+  default during development. The final default will be chosen from performance measurements.
+- **Quantile level.** One lower value, `collapse_quantile`, with a default of `2.5`. The
+  rangefinder and kite use `collapse_quantile` and `100 - collapse_quantile`. For example,
+  `collapse_quantile: 25` gives the 25/75 bands.
+- **Minimum group size.** `collapse_threshold`, default `10`. A group with 10 or more points is
+  collapsed. Smaller groups are drawn as points. The setting is user-settable.
+- **Kite geometry.** Computed in Rust and returned as geometry, so the SDKs and the plot builder
+  do not reimplement it.
+
+Design for wide-range groups (not yet implemented):
+
+- **Exists filters.** The API adds an existence check for every axis field to scatter and
+  histogram queries before counting or fetching points. Population, bucket totals and groups
+  then share one denominator, and groups with no coordinates are removed at source.
+- **Log-space statistics.** For log-scaled axes, quantiles and medians are computed on log10
+  values. Kites are drawn in log coordinates.
+- **Spread limit.** A group is wide when its quantile band (`collapse_quantile` to
+  `100 - collapse_quantile`) exceeds one tenth of the axis extent, measured in log10 units.
+- **Sub-kites.** A wide group is split by recursive median on its log values. Each half is
+  split again until every part is within the limit. Parts smaller than 5 points are merged with
+  a neighbour. Splitting follows the data distribution, not the taxonomy.
+- **Small groups.** Groups under 10 points fall back to individual points. This applies when a
+  wide group is too small to split.
+- **No whiskers.** Wide groups are not drawn as whisker and median marker.

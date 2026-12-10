@@ -71,6 +71,57 @@ pub(crate) fn leaf_rank_of(base_query: &Value) -> String {
         .to_string()
 }
 
+/// Taxonomic ranks ordered from coarsest to finest.
+const RANK_ORDER: &[&str] = &[
+    "superkingdom",
+    "kingdom",
+    "subkingdom",
+    "phylum",
+    "subphylum",
+    "superclass",
+    "class",
+    "subclass",
+    "infraclass",
+    "superorder",
+    "order",
+    "suborder",
+    "infraorder",
+    "superfamily",
+    "family",
+    "subfamily",
+    "tribe",
+    "subtribe",
+    "genus",
+    "subgenus",
+    "section",
+    "subsection",
+    "series",
+    "species",
+    "subspecies",
+];
+
+/// Check that a grouping rank is no finer than the query's rank.
+///
+/// Groups at `collapse_rank` are drawn from taxa at or above the query rank, so a finer
+/// `collapse_rank` would ask for groups that the query does not return.
+pub(crate) fn validate_collapse_rank(collapse_rank: &str, query_rank: &str) -> Result<(), String> {
+    let depth_of = |rank: &str| RANK_ORDER.iter().position(|known| *known == rank);
+    let Some(collapse_depth) = depth_of(collapse_rank) else {
+        return Err(format!(
+            "collapse_rank \"{collapse_rank}\" is not a known rank"
+        ));
+    };
+    let Some(query_depth) = depth_of(query_rank) else {
+        return Ok(());
+    };
+    if collapse_depth > query_depth {
+        return Err(format!(
+            "collapse_rank \"{collapse_rank}\" is finer than the query rank \"{query_rank}\""
+        ));
+    }
+    Ok(())
+}
+
 /// Fetch only the taxa needed to plan a collapse of `scope.root_id` to `leaf_target` tips.
 ///
 /// Returns an error when the root has no matching taxa, or when an ES request fails at a
@@ -614,5 +665,23 @@ mod tests {
             "lineage": [{"taxon_id": "stray"}, {"taxon_id": "elsewhere"}]
         }));
         assert!(scan.into_nodes().is_empty());
+    }
+
+    #[test]
+    fn collapse_rank_at_or_above_query_rank_is_accepted() {
+        assert!(validate_collapse_rank("genus", "species").is_ok());
+        assert!(validate_collapse_rank("species", "species").is_ok());
+    }
+
+    #[test]
+    fn collapse_rank_finer_than_query_rank_is_rejected() {
+        let error = validate_collapse_rank("species", "genus").unwrap_err();
+        assert!(error.contains("finer than the query rank"));
+    }
+
+    #[test]
+    fn unknown_collapse_rank_is_rejected() {
+        let error = validate_collapse_rank("nonsense", "species").unwrap_err();
+        assert!(error.contains("not a known rank"));
     }
 }

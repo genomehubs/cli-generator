@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use genomehubs_query::query::chain::{collect_chain_refs, resolve_chain_refs};
 use genomehubs_query::query::{QueryParams, SearchQuery};
+use genomehubs_query::report::display::ScatterOptions;
 
 use crate::request_shape::query_to_body_input;
 use crate::{index_name, report::report_types, routes::ApiStatus, AppState};
@@ -100,6 +101,17 @@ pub struct ReportResponse {
     pub report: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plot_spec: Option<Value>,
+}
+
+/// Scatter options from `display.scatter`, validated. Absent options take their defaults.
+fn scatter_options_from_display(display: Option<&Value>) -> Result<ScatterOptions, String> {
+    let options: ScatterOptions = match display.and_then(|d| d.get("scatter")) {
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|e| format!("invalid display.scatter: {e}"))?,
+        None => ScatterOptions::default(),
+    };
+    options.validate_collapse()?;
+    Ok(options)
 }
 
 #[utoipa::path(
@@ -228,6 +240,10 @@ pub async fn post_report(
             .await
         }
         "scatter" => {
+            let scatter_options = match scatter_options_from_display(req.display.as_ref()) {
+                Ok(options) => options,
+                Err(e) => bail!(e),
+            };
             report_types::run_scatter_report(
                 &state,
                 &idx,
@@ -235,6 +251,7 @@ pub async fn post_report(
                 &params,
                 &report_config,
                 &base_query,
+                &scatter_options,
             )
             .await
         }

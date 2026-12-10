@@ -16,6 +16,7 @@ pub mod filter_expr;
 pub mod pipeline;
 pub mod positional;
 pub mod report_types;
+pub mod scatter_collapsed;
 pub mod tree_collapsed;
 pub mod tree_fetch;
 pub mod tree_phylopic;

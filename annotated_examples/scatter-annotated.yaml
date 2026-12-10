@@ -31,9 +31,14 @@ report:
   #   min, max    optional domain clamps (strings, preserve decimal precision)
   axes:
     - position: x
-      field: genome_size
+      field: contig_n50
     - position: y
-      field: assembly_span
+      field: scaffold_n50
+    - position: cat
+      field: assembly_level
+      bin_count: 5
+      show_other: true
+      palette: viridis
     # Optional category axis for colouring points by series. Must be a
     # keyword or categorical field. Keys as for x/y, plus:
     #   show_other  group categories beyond bin_count as "Other"
@@ -52,20 +57,19 @@ report:
   # cat: assembly_level
   # cat_opts: ";;5+"
 
-
 display:
   # ---- Universal options ----------------------------------------------------
-  title: Genome size against assembly span
-  subtitle: Mammalia, species rank
-  caption: Points above the scatter threshold are binned.
+  title: Contig N50 against scaffold N50
+  subtitle: Mammalia, all assemblies
+  caption: Points above the scatter threshold are collapsed.
   width: 900
   height: 700
   # "none" | "top" | "right" (default) | "bottom" | "left".
   legend: right
   compact_legend: false
   compact_width: 500
-  x_label: Genome size (bp)
-  y_label: Assembly span (bp)
+  x_label: Contig N50 (bp)
+  y_label: Scaffold N50 (bp)
   cat_label: Assembly level
   tooltip_fields:
     - assembly_level
@@ -83,6 +87,32 @@ display:
     # Colour scale for heatmap cells (binned points):
     #   "linear" (default) | "log10" | "proportion" | "sqrt"
     z_scale: log10
+    # Overflow when points exceed scatter_threshold: "collapse" (default during
+    # development) or "bin" (heatmap).
+    scatter_overflow: collapse
+    # Lower quantile for collapsed bands; the upper band is 100 - collapse_quantile.
+    collapse_quantile: 2.5
+    # Minimum points in a clade before it is collapsed (1..=50).
+    collapse_threshold: 10
+    # Clade rank that groups collapsed points. Groups are no finer than this rank, and it
+    # must not be finer than the query rank. Omit to group at the query rank.
+    collapse_rank: genus
+    # Glyph shape for points: dot (default) | ring | square | cross.
+    point_shape: dot
+    # Collapsed-clade marker shape: dot | ring (default) | square | cross.
+    collapsed_shape: ring
+    # How a collapsed clade takes its category colour: range (default; mixed groups grey)
+    # or mode (most common category).
+    collapsed_values: range
+    # Collapsed marker size scale by point count: sqrt (default) | log.
+    marker_scale: sqrt
+    # Diameters (px) of the smallest and largest collapsed markers.
+    collapsed_min_size: 9
+    collapsed_max_size: 25
+    # Kite outline around each collapsed clade: rhombus (default) | ellipse.
+    kite_shape: rhombus
+    # Opacity of the slope line through each collapsed clade (0..=1).
+    slope_opacity: 0.1
     # Colour heatmap cells by category proportion.
     stacked: false
     # Reverse the Y axis so high values are at the bottom.
@@ -99,12 +129,12 @@ display:
     # scatter_threshold: 10000
 
     x_axis:
-      label: Genome size (bp)
+      label: Contig N50 (bp)
       tick_label_angle: 0
       tick_label_stride: 1
       number_format: ".2s"
     y_axis:
-      label: Assembly span (bp)
+      label: Scaffold N50 (bp)
       tick_label_angle: -90
       number_format: ".2s"
 

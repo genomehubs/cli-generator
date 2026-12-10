@@ -142,10 +142,182 @@ pub struct ScatterOptions {
     pub equation_line: Option<String>,
     /// Maximum raw data points to overlay before switching to heatmap-only.
     pub scatter_threshold: Option<u32>,
+    /// What to do when the point count exceeds `scatter_threshold`: `"collapse"`
+    /// (default, summarise clades as rangefinder and kite glyphs) or `"bin"`
+    /// (heatmap only).
+    pub scatter_overflow: Option<String>,
+    /// Lower quantile for the outlier band of a collapsed clade, in percent.
+    /// The band runs from this value to `100 - collapse_quantile`. Default: `2.5`.
+    pub collapse_quantile: Option<f64>,
+    /// Minimum points in a group before it is collapsed; smaller groups are
+    /// drawn as individual points. Default: `10`.
+    pub collapse_threshold: Option<u32>,
+    /// Taxonomic rank used to group points into clades when collapsing. When
+    /// unset, the rank comes from the tree planner.
+    pub collapse_rank: Option<String>,
+    /// Shape of each plotted scatter point: `"dot"` (default, filled circle),
+    /// `"ring"` (unfilled circle), `"square"`, or `"cross"`.
+    pub point_shape: Option<String>,
+    /// Shape of each collapsed-clade marker, from the same set as `point_shape`.
+    /// Default: `"ring"`.
+    pub collapsed_shape: Option<String>,
+    /// Colour of a collapsed marker whose group holds several categories: `"range"`
+    /// (default) draws it grey, `"mode"` uses the most common category's colour.
+    pub collapsed_values: Option<String>,
+    /// Size scale of collapsed markers over their point count: `"sqrt"` (default)
+    /// or `"log"`.
+    pub marker_scale: Option<String>,
+    /// Shape of the kite drawn around each collapsed clade: `"rhombus"` (default)
+    /// or `"ellipse"`.
+    pub kite_shape: Option<String>,
+    /// Opacity of the slope line through each collapsed clade, from 0 to 1.
+    /// Default: `0.1`.
+    pub slope_opacity: Option<f64>,
+    /// Diameter in pixels of the smallest collapsed marker. Default: `9`.
+    pub collapsed_min_size: Option<f64>,
+    /// Diameter in pixels of the largest collapsed marker. Default: `25`.
+    pub collapsed_max_size: Option<f64>,
     /// X-axis options.
     pub x_axis: Option<AxisOptions>,
     /// Y-axis options.
     pub y_axis: Option<AxisOptions>,
+}
+
+/// Default lower quantile (percent) for collapsed-clade outlier bands.
+pub const DEFAULT_COLLAPSE_QUANTILE: f64 = 2.5;
+/// Default minimum group size for collapsing a clade.
+pub const DEFAULT_COLLAPSE_THRESHOLD: u32 = 10;
+/// Scatter point shapes accepted in `point_shape`.
+pub const POINT_SHAPES: [&str; 4] = ["dot", "ring", "square", "cross"];
+/// Kite shapes accepted in `kite_shape`.
+pub const KITE_SHAPES: [&str; 2] = ["rhombus", "ellipse"];
+/// Mixed-group colour rules accepted in `collapsed_values`.
+pub const COLLAPSED_VALUES: [&str; 2] = ["range", "mode"];
+/// Marker size scales accepted in `marker_scale`.
+pub const MARKER_SCALES: [&str; 2] = ["sqrt", "log"];
+/// Default slope-line opacity for collapsed clades.
+pub const DEFAULT_SLOPE_OPACITY: f64 = 0.1;
+/// Default diameter (px) of the smallest collapsed marker.
+pub const DEFAULT_COLLAPSED_MIN_SIZE: f64 = 9.0;
+/// Default diameter (px) of the largest collapsed marker.
+pub const DEFAULT_COLLAPSED_MAX_SIZE: f64 = 25.0;
+/// Largest accepted marker diameter (px), so markers stay inside the plot.
+pub const MAX_COLLAPSED_SIZE: f64 = 100.0;
+/// Points returned per collapsed group for kite fitting. Groups at or below
+/// `collapse_threshold` are drawn from this sample, so the threshold cannot exceed it.
+pub const COLLAPSE_SAMPLE_PER_GROUP: u32 = 50;
+
+impl ScatterOptions {
+    /// Validate the collapse keys, returning an error message for invalid values.
+    ///
+    /// `collapse_quantile` must lie in `(0, 50)` so the lower and upper bands do
+    /// not overlap; `collapse_threshold` must lie in `1..=50` so every group at or
+    /// below the threshold is fully contained in its sample; `scatter_overflow` must
+    /// be `"collapse"` or `"bin"`.
+    pub fn validate_collapse(&self) -> Result<(), String> {
+        if let Some(threshold) = self.collapse_threshold {
+            if !(1..=COLLAPSE_SAMPLE_PER_GROUP).contains(&threshold) {
+                return Err(format!(
+                    "collapse_threshold must be in 1..={COLLAPSE_SAMPLE_PER_GROUP}, got {threshold}"
+                ));
+            }
+        }
+        if let Some(shape) = &self.point_shape {
+            if !POINT_SHAPES.contains(&shape.as_str()) {
+                return Err(format!(
+                    "point_shape must be one of {POINT_SHAPES:?}, got \"{shape}\""
+                ));
+            }
+        }
+        if let Some(mode) = &self.scatter_overflow {
+            if mode != "collapse" && mode != "bin" {
+                return Err(format!(
+                    "scatter_overflow must be \"collapse\" or \"bin\", got \"{mode}\""
+                ));
+            }
+        }
+        if let Some(quantile) = self.collapse_quantile {
+            if !(quantile > 0.0 && quantile < 50.0) {
+                return Err(format!(
+                    "collapse_quantile must be in (0, 50), got {quantile}"
+                ));
+            }
+        }
+        let choices: [(&str, Option<&str>, &[&str]); 4] = [
+            (
+                "collapsed_shape",
+                self.collapsed_shape.as_deref(),
+                &POINT_SHAPES,
+            ),
+            ("kite_shape", self.kite_shape.as_deref(), &KITE_SHAPES),
+            (
+                "collapsed_values",
+                self.collapsed_values.as_deref(),
+                &COLLAPSED_VALUES,
+            ),
+            ("marker_scale", self.marker_scale.as_deref(), &MARKER_SCALES),
+        ];
+        for (name, value, allowed) in choices {
+            if let Some(text) = value {
+                if !allowed.contains(&text) {
+                    return Err(format!("{name} must be one of {allowed:?}, got \"{text}\""));
+                }
+            }
+        }
+        self.validate_glyph_lengths()
+    }
+
+    /// Validate the slope opacity and collapsed marker sizes.
+    ///
+    /// Sizes are diameters in pixels; the minimum must not exceed the maximum, and unset
+    /// values use their defaults in that comparison.
+    fn validate_glyph_lengths(&self) -> Result<(), String> {
+        if let Some(opacity) = self.slope_opacity {
+            if !(0.0..=1.0).contains(&opacity) {
+                return Err(format!("slope_opacity must be in 0..=1, got {opacity}"));
+            }
+        }
+        for (name, size) in [
+            ("collapsed_min_size", self.collapsed_min_size),
+            ("collapsed_max_size", self.collapsed_max_size),
+        ] {
+            if let Some(size) = size {
+                if !(size > 0.0 && size <= MAX_COLLAPSED_SIZE) {
+                    return Err(format!(
+                        "{name} must be in (0, {MAX_COLLAPSED_SIZE}], got {size}"
+                    ));
+                }
+            }
+        }
+        let min = self
+            .collapsed_min_size
+            .unwrap_or(DEFAULT_COLLAPSED_MIN_SIZE);
+        let max = self
+            .collapsed_max_size
+            .unwrap_or(DEFAULT_COLLAPSED_MAX_SIZE);
+        if min > max {
+            return Err(format!(
+                "collapsed_min_size ({min}) must not exceed collapsed_max_size ({max})"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Effective overflow mode, defaulting to `"collapse"`.
+    pub fn overflow_mode(&self) -> &str {
+        self.scatter_overflow.as_deref().unwrap_or("collapse")
+    }
+
+    /// Effective lower outlier quantile, defaulting to [`DEFAULT_COLLAPSE_QUANTILE`].
+    pub fn effective_collapse_quantile(&self) -> f64 {
+        self.collapse_quantile.unwrap_or(DEFAULT_COLLAPSE_QUANTILE)
+    }
+
+    /// Effective minimum group size for collapsing, defaulting to [`DEFAULT_COLLAPSE_THRESHOLD`].
+    pub fn effective_collapse_threshold(&self) -> u32 {
+        self.collapse_threshold
+            .unwrap_or(DEFAULT_COLLAPSE_THRESHOLD)
+    }
 }
 
 /// Count-per-rank bar chart display options.
@@ -357,6 +529,61 @@ pub struct DisplaySpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scatter_collapse_defaults_apply_when_unset() {
+        let options = ScatterOptions::default();
+        assert_eq!(options.overflow_mode(), "collapse");
+        assert_eq!(options.effective_collapse_quantile(), 2.5);
+        assert_eq!(options.effective_collapse_threshold(), 10);
+        assert!(options.validate_collapse().is_ok());
+    }
+
+    #[test]
+    fn scatter_collapse_rejects_unknown_overflow_mode() {
+        let options = ScatterOptions {
+            scatter_overflow: Some("hex".to_string()),
+            ..Default::default()
+        };
+        assert!(options.validate_collapse().is_err());
+    }
+
+    #[test]
+    fn scatter_collapse_quantile_must_leave_bands_disjoint() {
+        let options = ScatterOptions {
+            collapse_quantile: Some(50.0),
+            ..Default::default()
+        };
+        assert!(options.validate_collapse().is_err());
+    }
+
+    #[test]
+    fn scatter_collapse_threshold_is_bounded_by_sample_size() {
+        let too_large = ScatterOptions {
+            collapse_threshold: Some(COLLAPSE_SAMPLE_PER_GROUP + 1),
+            ..Default::default()
+        };
+        assert!(too_large.validate_collapse().is_err());
+        let at_limit = ScatterOptions {
+            collapse_threshold: Some(COLLAPSE_SAMPLE_PER_GROUP),
+            ..Default::default()
+        };
+        assert!(at_limit.validate_collapse().is_ok());
+    }
+
+    #[test]
+    fn scatter_point_shape_rejects_unknown_shape() {
+        let options = ScatterOptions {
+            point_shape: Some("triangle".to_string()),
+            ..Default::default()
+        };
+        assert!(options.validate_collapse().is_err());
+        let ring = ScatterOptions {
+            point_shape: Some("ring".to_string()),
+            ..Default::default()
+        };
+        assert!(ring.validate_collapse().is_ok());
+    }
 
     #[test]
     fn default_display_spec_is_all_none() {

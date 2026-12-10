@@ -14,7 +14,7 @@ use crate::AppState;
 /// Parent taxa per `parent` terms query; keeps the bucket count under ES `search.max_buckets`.
 const PARENT_CHUNK: usize = 100;
 /// Distinct categorical values kept per parent and attribute.
-const CATEGORY_VALUE_LIMIT: usize = 100;
+pub(super) const CATEGORY_VALUE_LIMIT: usize = 100;
 /// Attribute types with a numeric `<type>_value` field.
 const NUMERIC_TYPES: [&str; 5] = ["long", "integer", "float", "double", "half_float"];
 /// Representative taxa kept per collapsed tip for PhyloPic lookup.
@@ -47,7 +47,7 @@ impl ChildField {
 
 /// The category a collapsed tip takes from its children.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct CategorySummary {
+pub(crate) struct CategorySummary {
     /// The best (enum) or most common (free text) child value.
     pub(super) value: String,
     /// True when children hold more than one distinct value.
@@ -184,7 +184,7 @@ fn scope_pair(scope: &Value, min_name: &str, max_name: &str) -> Option<(f64, f64
 }
 
 /// The `(value, child count)` pairs of a categorical terms sub-aggregation.
-fn value_counts(scope: &Value) -> Vec<(String, u64)> {
+pub(super) fn value_counts(scope: &Value) -> Vec<(String, u64)> {
     scope
         .pointer("/values/buckets")
         .and_then(Value::as_array)
