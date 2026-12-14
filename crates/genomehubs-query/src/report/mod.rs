@@ -923,6 +923,26 @@ pub fn plot_spec_to_vega_lite_json(input: &str) -> String {
 
 /// Build a Vega-Lite encoding object for an axis given optional server-side
 /// axis metadata and optional numeric boundaries (bin edges).
+/// Convert bucket-derived boundaries to raw data units for a log10 scatter axis.
+///
+/// Bucket keys on a log10 axis are log10 values, but the Vega-Lite `log` scale
+/// and the (raw) point data both use raw units, so the domain and ticks must be
+/// raw too. Other scales are returned unchanged.
+fn scatter_raw_boundaries(
+    boundaries: &[f64],
+    axis_meta_opt: Option<&serde_json::Value>,
+) -> Vec<f64> {
+    let is_log10 = axis_meta_opt
+        .and_then(|meta| meta.get("scale"))
+        .and_then(|scale| scale.as_str())
+        == Some("log10");
+    if is_log10 {
+        boundaries.iter().map(|value| 10f64.powf(*value)).collect()
+    } else {
+        boundaries.to_vec()
+    }
+}
+
 fn make_vl_axis_encoding(
     axis_meta_opt: Option<&serde_json::Value>,
     data_field: &str,
@@ -3595,10 +3615,11 @@ fn vl_scatter(
                 Err(e) => return serde_json::json!({"error": e}),
             }
         } else {
-            let x_bound_opt: Option<&[f64]> = if x_boundaries_f64.is_empty() {
+            let x_raw_boundaries = scatter_raw_boundaries(&x_boundaries_f64, spec.get("x"));
+            let x_bound_opt: Option<&[f64]> = if x_raw_boundaries.is_empty() {
                 None
             } else {
-                Some(x_boundaries_f64.as_slice())
+                Some(x_raw_boundaries.as_slice())
             };
             match make_vl_axis_encoding(spec.get("x"), "x", Some(x_label), x_bound_opt, false, None)
             {
@@ -3620,10 +3641,11 @@ fn vl_scatter(
                 Err(e) => return serde_json::json!({"error": e}),
             }
         } else {
-            let y_bound_opt: Option<&[f64]> = if y_boundaries_f64.is_empty() {
+            let y_raw_boundaries = scatter_raw_boundaries(&y_boundaries_f64, spec.get("y"));
+            let y_bound_opt: Option<&[f64]> = if y_raw_boundaries.is_empty() {
                 None
             } else {
-                Some(y_boundaries_f64.as_slice())
+                Some(y_raw_boundaries.as_slice())
             };
             match make_vl_axis_encoding(spec.get("y"), "y", Some(y_label), y_bound_opt, false, None)
             {
@@ -3683,7 +3705,12 @@ fn vl_scatter(
                 let null = serde_json::Value::Null;
                 let x_channel = encoding_map.get("x").unwrap_or(&null);
                 let y_channel = encoding_map.get("y").unwrap_or(&null);
-                scatter_glyphs::group_layers(c, &plot, &glyph_style, x_channel, y_channel)
+                let mut layers =
+                    scatter_glyphs::group_layers(c, &plot, &glyph_style, x_channel, y_channel);
+                layers
+                    .above
+                    .extend(scatter_glyphs::outlier_layer(c, x_channel, y_channel));
+                layers
             })
             .unwrap_or_default();
 
@@ -4896,6 +4923,23 @@ mod tests {
         let palette = palette::Palette::parse(None).unwrap();
         let styled = style_histogram(vl, &serde_json::json!({"legend": "top"}), &palette);
         assert_eq!(styled["vconcat"][0]["layer"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn scatter_raw_boundaries_converts_log10_keys_to_raw_units() {
+        let meta = serde_json::json!({"scale": "log10"});
+        let raw = scatter_raw_boundaries(&[7.0, 8.0], Some(&meta));
+        assert!((raw[0] - 1e7).abs() < 1e-3);
+        assert!((raw[1] - 1e8).abs() < 1e-3);
+    }
+
+    #[test]
+    fn scatter_raw_boundaries_leaves_linear_boundaries_unchanged() {
+        let meta = serde_json::json!({"scale": "linear"});
+        assert_eq!(
+            scatter_raw_boundaries(&[7.0, 8.0], Some(&meta)),
+            vec![7.0, 8.0]
+        );
     }
 
     #[test]

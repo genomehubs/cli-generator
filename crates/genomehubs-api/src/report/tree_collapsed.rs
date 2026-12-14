@@ -48,8 +48,10 @@ impl ChildField {
 /// The category a collapsed tip takes from its children.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CategorySummary {
-    /// The best (enum) or most common (free text) child value.
+    /// The best (enum) or most common (free text) child value. For taxon-rank categories this is the taxon ID.
     pub(super) value: String,
+    /// Display name of `value` for taxon-rank categories, e.g. the scientific name of the taxon ID.
+    pub(super) label: Option<String>,
     /// True when children hold more than one distinct value.
     pub(super) mixed: bool,
 }
@@ -216,7 +218,11 @@ pub(super) fn choose_category(
             .min_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)))
             .map(|(value, _)| value.clone())?,
     };
-    Some(CategorySummary { value, mixed })
+    Some(CategorySummary {
+        value,
+        label: None,
+        mixed,
+    })
 }
 
 /// The present value earliest in `order`, returned with the enum's own spelling.
@@ -361,6 +367,7 @@ mod tests {
             choose_category(&present, Some(&order)),
             Some(CategorySummary {
                 value: "chromosome".to_string(),
+                label: None,
                 mixed: true
             })
         );
@@ -373,6 +380,7 @@ mod tests {
             choose_category(&present, None),
             Some(CategorySummary {
                 value: "chad".to_string(),
+                label: None,
                 mixed: true
             })
         );
@@ -385,6 +393,7 @@ mod tests {
             choose_category(&single, None),
             Some(CategorySummary {
                 value: "kenya".to_string(),
+                label: None,
                 mixed: false
             })
         );
@@ -429,6 +438,7 @@ mod tests {
             parent["assembly_level"].category,
             Some(CategorySummary {
                 value: "chromosome".to_string(),
+                label: None,
                 mixed: true
             })
         );

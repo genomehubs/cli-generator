@@ -777,8 +777,20 @@ Implementation status:
   (`kite_outline`). Group stats endpoint in `genomehubs-api` (`scatter_collapsed.rs`). Vega-Lite
   glyph layers in `scatter_glyphs.rs`. `point_shape` (dot, ring, square, cross). Axis number
   formats apply to every layer.
-- **Outliers deferred.** Points outside the kite are not drawn. Only the core range is shown.
-  Outliers are planned for a future phase.
+- **Dataset-wide outliers.** Kites are not split into sub-kites. Outliers come from the scatter
+  bins, not from each kite. Occupied bins with no kite coverage (per category, when the
+  category is a keyword group) are searched with one ES request. Each uncovered occupied cell
+  is its own region, so an outlier far beyond the kites is reached even when it is the only
+  point in its direction. Each region is a filter aggregation with `top_hits` sorted by
+  `taxon_id`. Budget is `scatter_threshold / 20`. Each region gets up to a floor of 3
+  (`REGION_FLOOR`), and the rest is shared by population across open regions, with at least one
+  per region. Regions are then evenly spaced if there are too many. Outliers are drawn as filled
+  diamonds. Keyword coverage matches categories case-insensitively, and a point kite (count 1)
+  covers the bin containing it. Rank categories are keyed by lineage taxon ID everywhere (group
+  `category.value`, outlier `category`, point `cat`, colour domain). The scientific name is
+  display-only (`category.label`, `category_label`). The "other" category searches every raw value
+  outside the listed groups (`must_not` terms). Known limit: contiguous-bin merging is not
+  implemented.
 - **Sample approximation.** Each collapsed group returns its first 50 points by `taxon_id`
   (not random), so kites are an approximation. `collapse_threshold` is limited to 1..=50 so
   that every group at or below the threshold has a complete sample.
@@ -790,7 +802,7 @@ Implementation status:
   `collapsed_shape`, `marker_scale` (sqrt | log), `collapsed_min_size` and `collapsed_max_size`
   (px diameters), `kite_shape`, and `slope_opacity` control the glyphs. A size legend shows the
   points-per-group scale.
-- **Deferred.** Outliers, the z-size channel and its legend, `point_size` and `max_point_size`
+- **Deferred.** The z-size channel and its legend, `point_size` and `max_point_size`
   scaling for raw points, and the rainbow-arc legend across histogram, rainbow and scatter.
 
 Design decisions confirmed with the user:

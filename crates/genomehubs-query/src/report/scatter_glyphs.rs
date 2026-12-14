@@ -24,6 +24,9 @@ const MIXED_COLOUR: &str = "#999999";
 const KITE_OPACITY: f64 = 0.1;
 /// Minimum opacity of the slope line of a group with no spread on one axis, so it stays visible.
 const FLAT_LINE_OPACITY: f64 = 0.19;
+
+/// Area in px² of an outlier diamond, larger than a single point so it stands out.
+const OUTLIER_AREA: f64 = 60.0;
 /// Default collapsed-marker shape: unfilled, so the category colour reads as an outline.
 const DEFAULT_COLLAPSED_SHAPE: &str = "ring";
 
@@ -66,7 +69,8 @@ fn diameter_to_area(diameter: f64) -> f64 {
 impl GlyphStyle {
     /// Read the glyph options from a `display` object, rejecting unknown values.
     pub fn from_display(display: &Value) -> Result<Self, String> {
-        let options: ScatterOptions = match display.get("scatter") {
+        let options: ScatterOptions = match display.get("scatter").filter(|value| !value.is_null())
+        {
             Some(value) => serde_json::from_value(value.clone())
                 .map_err(|e| format!("invalid display.scatter: {e}"))?,
             None => ScatterOptions::default(),
@@ -570,6 +574,39 @@ fn colour_encoding(has_category: bool, mixed: MixedValues) -> Value {
     }
 }
 
+/// Layer for the dataset-wide outliers found outside the kites; `None` when there are none.
+///
+/// Outliers are filled diamonds, so they read apart from single points and collapsed rings.
+pub fn outlier_layer(collapsed: &Value, x_channel: &Value, y_channel: &Value) -> Option<Value> {
+    let rows: Vec<Value> = collapsed
+        .get("outliers")?
+        .as_array()?
+        .iter()
+        .filter_map(outlier_row)
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let has_category = rows.iter().any(|row| !row["cat"].is_null());
+    Some(json!({
+        "data": {"values": rows},
+        "mark": {"type": "point", "shape": "diamond", "filled": true, "size": OUTLIER_AREA},
+        "encoding": {
+            "x": positional(x_channel, "x"),
+            "y": positional(y_channel, "y"),
+            "color": colour_encoding(has_category, MixedValues::Mode),
+        },
+    }))
+}
+
+/// One outlier as a plot row, or `None` when a coordinate is missing.
+fn outlier_row(point: &Value) -> Option<Value> {
+    let x = point.get("x")?.as_f64()?;
+    let y = point.get("y")?.as_f64()?;
+    let cat = point.get("category").cloned().unwrap_or(Value::Null);
+    Some(json!({"x": x, "y": y, "cat": cat}))
+}
+
 /// Move the point mark's `data`, `mark`, `encoding` and `transform` into the first layer, with
 /// the glyph layers drawn below and above it.
 pub fn wrap_point_layer(base: &mut Value, below: Vec<Value>, above: Vec<Value>) {
@@ -685,6 +722,24 @@ mod tests {
         });
         let layers = group_layers(&collapsed, &PLOT, &style(), &channel("x"), &channel("y"));
         assert!(layers.is_empty());
+    }
+
+    #[test]
+    fn outliers_draw_one_diamond_layer_coloured_by_category() {
+        let collapsed = json!({"outliers": [
+            {"x": 1.0, "y": 2.0, "category": "complete", "taxon_id": "1"},
+            {"x": 3.0, "y": 4.0, "category": null, "taxon_id": "2"},
+        ]});
+        let layer = outlier_layer(&collapsed, &channel("x"), &channel("y")).expect("layer");
+        assert_eq!(layer["mark"]["shape"], "diamond");
+        assert_eq!(layer["data"]["values"].as_array().map(Vec::len), Some(2));
+        assert_eq!(layer["encoding"]["color"]["field"], "cat");
+    }
+
+    #[test]
+    fn no_outliers_draws_no_outlier_layer() {
+        assert!(outlier_layer(&json!({"outliers": []}), &channel("x"), &channel("y")).is_none());
+        assert!(outlier_layer(&fixture(), &channel("x"), &channel("y")).is_none());
     }
 
     #[test]

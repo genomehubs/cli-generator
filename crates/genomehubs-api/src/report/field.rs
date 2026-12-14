@@ -31,6 +31,34 @@ pub enum FieldStorage {
     Root { es_field: String },
 }
 
+/// Add value-presence clauses to a query so only documents with values on every field match.
+///
+/// The clauses are appended to the query's `bool.filter`, so an existing `bool` query keeps its
+/// other clauses. [`leaf_rank_of`](crate::report::tree_fetch::leaf_rank_of) reads that list.
+pub fn with_value_presence(base_query: &Value, storages: &[&FieldStorage]) -> Value {
+    let mut bool_clause = base_query
+        .get("bool")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(|| {
+            let mut wrapped = serde_json::Map::new();
+            wrapped.insert("filter".into(), json!([base_query.clone()]));
+            wrapped
+        });
+    let mut filter = bool_clause
+        .get("filter")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    filter.extend(
+        storages
+            .iter()
+            .map(|storage| storage.value_presence_filter()),
+    );
+    bool_clause.insert("filter".into(), Value::Array(filter));
+    json!({ "bool": bool_clause })
+}
+
 impl FieldStorage {
     /// ES `nested` path required before filtering this field, if any.
     #[allow(dead_code)]
@@ -108,6 +136,28 @@ impl FieldStorage {
                 }
             }),
             FieldStorage::Root { es_field } => json!({ "exists": { "field": es_field } }),
+        }
+    }
+
+    /// Build a filter that requires the field to carry a value, not only a key.
+    ///
+    /// An attribute entry can exist with its key set and no value stored, so the value path
+    /// is checked directly. Other storage kinds use [`FieldStorage::presence_filter`].
+    pub fn value_presence_filter(&self) -> Value {
+        match self {
+            FieldStorage::Attribute {
+                key,
+                es_value_field,
+            } => json!({
+                "nested": {
+                    "path": "attributes",
+                    "query": { "bool": { "filter": [
+                        { "term": { "attributes.key": key } },
+                        { "exists": { "field": es_value_field } }
+                    ] } }
+                }
+            }),
+            _ => self.presence_filter(),
         }
     }
 
@@ -502,5 +552,42 @@ pub fn build_inner_x_agg_block(
                 }
             }
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn float_attribute(key: &str) -> FieldStorage {
+        FieldStorage::Attribute {
+            key: key.to_string(),
+            es_value_field: "attributes.float_value".to_string(),
+        }
+    }
+
+    #[test]
+    fn value_presence_requires_the_value_not_just_the_key() {
+        let filter = float_attribute("genome_size").value_presence_filter();
+        let clauses = &filter["nested"]["query"]["bool"]["filter"];
+        assert_eq!(
+            clauses[1]["exists"]["field"],
+            json!("attributes.float_value")
+        );
+    }
+
+    #[test]
+    fn with_value_presence_keeps_existing_bool_clauses_for_rank_lookup() {
+        let base = json!({ "bool": { "filter": [ { "match": { "taxon_rank": "genus" } } ] } });
+        let query = with_value_presence(&base, &[&float_attribute("genome_size")]);
+        let filter = query["bool"]["filter"].as_array().unwrap();
+        assert_eq!(filter[0], json!({ "match": { "taxon_rank": "genus" } }));
+        assert_eq!(filter.len(), 2);
+    }
+
+    #[test]
+    fn with_value_presence_wraps_a_non_bool_base() {
+        let query = with_value_presence(&json!({ "match_all": {} }), &[&float_attribute("x")]);
+        assert_eq!(query["bool"]["filter"][0], json!({ "match_all": {} }));
     }
 }

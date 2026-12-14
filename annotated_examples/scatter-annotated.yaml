@@ -14,9 +14,14 @@ query:
   index: taxon
   # Root taxa, by name or ID.
   taxa:
-    - Mammalia
+    - Metazoa
   # "tree" (root plus descendants) | "name" (named taxa only).
   taxon_filter_type: tree
+  attributes:
+    - name: assembly_span
+      operator: gt
+      value: "1000000"
+  rank: family
 
 params:
   # Taxonomy used to resolve names: "ncbi" | "gbif".
@@ -31,11 +36,13 @@ report:
   #   min, max    optional domain clamps (strings, preserve decimal precision)
   axes:
     - position: x
-      field: contig_n50
+      field: genome_size
+      scale: log10
     - position: y
-      field: scaffold_n50
+      field: assembly_span
+      scale: log10
     - position: cat
-      field: assembly_level
+      field: phylum
       bin_count: 5
       show_other: true
       palette: viridis
@@ -50,7 +57,7 @@ report:
   # Maximum number of raw points drawn. Above this count, points are binned
   # into a density heatmap ("binned above threshold"). Integer > 0.
   # Applies to every index. Default is set by the API.
-  scatter_threshold: 10000
+  scatter_threshold: 1000
 
   # Optional category field for colouring points by series. Must be a
   # keyword or categorical field.
@@ -59,7 +66,7 @@ report:
 
 display:
   # ---- Universal options ----------------------------------------------------
-  title: Contig N50 against scaffold N50
+  title: Genome size against assembly span
   subtitle: Mammalia, all assemblies
   caption: Points above the scatter threshold are collapsed.
   width: 900
@@ -68,11 +75,11 @@ display:
   legend: right
   compact_legend: false
   compact_width: 500
-  x_label: Contig N50 (bp)
-  y_label: Scaffold N50 (bp)
-  cat_label: Assembly level
+  x_label: Genome size (bp)
+  y_label: Assembly span (bp)
+  cat_label: Phylum
   tooltip_fields:
-    - assembly_level
+    - phylum
   font_size: 12
   # Base marker size in pixels for individual points and legend swatches.
   marker_size: 6
@@ -96,7 +103,7 @@ display:
     collapse_threshold: 10
     # Clade rank that groups collapsed points. Groups are no finer than this rank, and it
     # must not be finer than the query rank. Omit to group at the query rank.
-    collapse_rank: genus
+    collapse_rank: family
     # Glyph shape for points: dot (default) | ring | square | cross.
     point_shape: dot
     # Collapsed-clade marker shape: dot | ring (default) | square | cross.
@@ -129,12 +136,12 @@ display:
     # scatter_threshold: 10000
 
     x_axis:
-      label: Contig N50 (bp)
+      label: Genome size (bp)
       tick_label_angle: 0
       tick_label_stride: 1
       number_format: ".2s"
     y_axis:
-      label: Scaffold N50 (bp)
+      label: Assembly span (bp)
       tick_label_angle: -90
       number_format: ".2s"
 

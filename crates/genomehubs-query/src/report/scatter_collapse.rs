@@ -6,6 +6,7 @@
 //! are perpendicular on screen, then clipped to the plot frame and mapped back to data.
 
 use std::collections::{HashMap, HashSet};
+use std::f64::consts::FRAC_PI_2;
 
 use super::tree_collapse::{CollapseNode, CollapsePlan, CollapsedTip};
 
@@ -185,7 +186,7 @@ pub fn group_geometry(summary: &GroupSummary, frame: &Frame, shape: KiteShape) -
         .iter()
         .map(|point| frame.to_pixel(*point))
         .collect();
-    let along = principal_axis(&sample_pixels);
+    let along = minimum_rotation_axis(&sample_pixels);
     let across = [-along[1], along[0]];
     let reach_x = reach_of(summary.x, frame.x_span, frame.width);
     let reach_y = reach_of(summary.y, frame.y_span, frame.height);
@@ -201,13 +202,12 @@ pub fn group_geometry(summary: &GroupSummary, frame: &Frame, shape: KiteShape) -
         .iter()
         .map(|vertex| frame.to_axis(*vertex))
         .collect();
-    let slope_reach = if reach_x.total() > 0.0 {
-        reach_x
-    } else {
-        reach_y
-    };
-    let slope = if slope_reach.total() > 0.0 {
-        slope_segment(median_pixel, along, slope_reach, frame)
+    // The slope runs along the x diagonal. A group with no x spread is a vertical line, so it
+    // runs along the y diagonal instead.
+    let slope = if reach_x.total() > 0.0 {
+        slope_segment(median_pixel, along, reach_x, frame)
+    } else if reach_y.total() > 0.0 {
+        slope_segment(median_pixel, across, reach_y, frame)
     } else {
         None
     };
@@ -466,10 +466,13 @@ fn lerp(start: [f64; 2], end: [f64; 2], fraction: f64) -> [f64; 2] {
     ]
 }
 
-/// Unit vector along the principal axis of the covariance of `points`.
+/// Unit vector for the x diagonal of a kite, turned by the smallest angle that brings the
+/// trend of `points` onto one of its axes.
 ///
+/// The trend is the principal axis of the covariance. Folding it into `[-45, 45]` degrees
+/// means the x diagonal turns while the y diagonal follows the trend when it is steeper.
 /// Falls back to the x axis when there are no points.
-fn principal_axis(points: &[[f64; 2]]) -> [f64; 2] {
+fn minimum_rotation_axis(points: &[[f64; 2]]) -> [f64; 2] {
     if points.is_empty() {
         return [1.0, 0.0];
     }
@@ -484,8 +487,9 @@ fn principal_axis(points: &[[f64; 2]]) -> [f64; 2] {
         syy += dy * dy;
         sxy += dx * dy;
     }
-    let angle = 0.5 * (2.0 * sxy).atan2(sxx - syy);
-    [angle.cos(), angle.sin()]
+    let trend = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+    let folded = trend - FRAC_PI_2 * (trend / FRAC_PI_2).round();
+    [folded.cos(), folded.sin()]
 }
 
 /// The taxa whose points form one collapsed group.
@@ -597,14 +601,15 @@ mod tests {
     }
 
     #[test]
-    fn rhombus_is_centred_on_median_and_turned_to_the_slope() {
+    fn rhombus_turns_the_trend_onto_its_axes() {
         let diagonal: Vec<[f64; 2]> = (0..50).map(|i| [f64::from(i), f64::from(i)]).collect();
         let summary = summary_with((40.0, 50.0, 60.0), (40.0, 50.0, 60.0), diagonal);
         let geometry = group_geometry(&summary, &unit_frame(), KiteShape::Rhombus);
         assert_eq!(geometry.kite.len(), 4);
+        // A 45 degree trend folds to -45 degrees: the x diagonal runs down-right.
         let reach = 10.0 / std::f64::consts::SQRT_2;
         assert!((geometry.kite[0][0] - (50.0 + reach)).abs() < 1e-6);
-        assert!((geometry.kite[0][1] - (50.0 + reach)).abs() < 1e-6);
+        assert!((geometry.kite[0][1] - (50.0 - reach)).abs() < 1e-6);
     }
 
     #[test]
@@ -613,13 +618,14 @@ mod tests {
         let summary = summary_with((40.0, 50.0, 80.0), (40.0, 50.0, 60.0), diagonal);
         let geometry = group_geometry(&summary, &unit_frame(), KiteShape::Rhombus);
         let centre = [50.0, 50.0];
+        // Projection onto the x diagonal, which runs along (1, -1) for this trend.
         let projections: Vec<f64> = geometry
             .kite
             .iter()
             .map(|vertex| {
                 let offset_x = vertex[0] - centre[0];
                 let offset_y = vertex[1] - centre[1];
-                (offset_x + offset_y) / std::f64::consts::SQRT_2
+                (offset_x - offset_y) / std::f64::consts::SQRT_2
             })
             .collect();
         let longest = projections.iter().copied().reduce(f64::max).unwrap();
@@ -641,7 +647,7 @@ mod tests {
         let longest = geometry
             .kite
             .iter()
-            .map(|vertex| ((vertex[0] - 50.0) + (vertex[1] - 50.0)) / std::f64::consts::SQRT_2)
+            .map(|vertex| ((vertex[0] - 50.0) - (vertex[1] - 50.0)) / std::f64::consts::SQRT_2)
             .map(f64::abs)
             .fold(0.0, f64::max);
         assert!((longest - 30.0 * scale).abs() < 1e-6);
@@ -715,11 +721,12 @@ mod tests {
         let slope = group_geometry(&summary, &unit_frame(), KiteShape::Rhombus)
             .slope
             .expect("slope");
-        let start_offset = 50.0 - 50.0 / std::f64::consts::SQRT_2;
-        assert!(
-            (slope[0][0] - start_offset).abs() < 1e-6 && (slope[0][1] - start_offset).abs() < 1e-6
-        );
-        assert!((slope[1][0] - 100.0).abs() < 1e-6 && (slope[1][1] - 100.0).abs() < 1e-6);
+        // The x diagonal runs along (1, -1) for this trend. Its negative end is inside the
+        // frame, and its positive end leaves through the lower edge at (100, 0).
+        let start_offset = 50.0 / std::f64::consts::SQRT_2;
+        assert!((slope[0][0] - (50.0 - start_offset)).abs() < 1e-6);
+        assert!((slope[0][1] - (50.0 + start_offset)).abs() < 1e-6);
+        assert!((slope[1][0] - 100.0).abs() < 1e-6 && slope[1][1].abs() < 1e-6);
     }
 
     fn node(match_count: u64, children: &[&str]) -> CollapseNode {

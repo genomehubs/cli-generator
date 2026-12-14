@@ -117,6 +117,9 @@ pub(crate) fn group_stats_body(
 }
 
 /// The terms aggregation of a group's category values, scoped to the matching attribute or lineage entries.
+///
+/// Taxon-rank values are keyed by taxon ID, with the scientific name as a single-bucket
+/// sub-aggregation so the label is available without a second query.
 fn category_aggs(category: &GroupCategory) -> Value {
     let (path, scope_filter, value_field) = match category {
         GroupCategory::Attribute { field, .. } => (
@@ -127,17 +130,21 @@ fn category_aggs(category: &GroupCategory) -> Value {
         GroupCategory::Rank { rank } => (
             "lineage",
             json!({ "term": { "lineage.taxon_rank": rank } }),
-            "lineage.scientific_name",
+            "lineage.taxon_id",
         ),
     };
+    let mut values = json!({ "terms": { "field": value_field, "size": CATEGORY_VALUE_LIMIT } });
+    if matches!(category, GroupCategory::Rank { .. }) {
+        values["aggs"] = json!({
+            "name": { "terms": { "field": "lineage.scientific_name", "size": 1 } }
+        });
+    }
     json!({
         "nested": { "path": path },
         "aggs": {
             "scope": {
                 "filter": scope_filter,
-                "aggs": {
-                    "values": { "terms": { "field": value_field, "size": CATEGORY_VALUE_LIMIT } }
-                }
+                "aggs": { "values": values }
             }
         }
     })
@@ -193,6 +200,7 @@ impl GroupStats {
             "sample": self.sample,
             "category": self.category.as_ref().map(|category| json!({
                 "value": category.value,
+                "label": category.label,
                 "mixed": category.mixed,
             })),
         })
@@ -223,7 +231,7 @@ fn percents(quantile_percent: f64) -> [f64; 3] {
 }
 
 /// The last segment of a value path, which names the value inside an attribute, e.g. `float_value`.
-fn value_key(path: &str) -> &str {
+pub(super) fn value_key(path: &str) -> &str {
     path.rsplit('.').next().unwrap_or(path)
 }
 
@@ -293,15 +301,33 @@ fn read_extent(response: &Value, name: &str) -> Option<(f64, f64)> {
 /// Keyword values are folded into their alias labels before the category is chosen, so
 /// aliased spellings count as one category and do not make a group mixed.
 fn read_category(bucket: &Value, category: Option<&GroupCategory>) -> Option<CategorySummary> {
-    let (enum_order, groups) = match category? {
+    let category = category?;
+    let scope = bucket.pointer("/category/scope")?;
+    let (enum_order, groups) = match category {
         GroupCategory::Attribute {
             enum_order, groups, ..
         } => (enum_order.as_deref(), groups.as_slice()),
         GroupCategory::Rank { .. } => (None, &[][..]),
     };
-    let counts = fold_counts(value_counts(bucket.pointer("/category/scope")?), groups);
+    let counts = fold_counts(value_counts(scope), groups);
     let order = enum_order.map(|order| fold_order(order, groups));
-    choose_category(&counts, order.as_deref())
+    let mut summary = choose_category(&counts, order.as_deref())?;
+    if matches!(category, GroupCategory::Rank { .. }) {
+        summary.label = rank_name(scope, &summary.value);
+    }
+    Some(summary)
+}
+
+/// The scientific name recorded under a taxon ID bucket of a rank category scope.
+fn rank_name(scope: &Value, taxon_id: &str) -> Option<String> {
+    scope
+        .pointer("/values/buckets")?
+        .as_array()?
+        .iter()
+        .find(|bucket| bucket.get("key").and_then(Value::as_str) == Some(taxon_id))?
+        .pointer("/name/buckets/0/key")?
+        .as_str()
+        .map(String::from)
 }
 
 /// The display label of a raw keyword value, or the value itself when no alias group holds it.
@@ -377,7 +403,7 @@ fn read_sample(bucket: &Value, axes: &GroupAxes, x_key: &str, y_key: &str) -> Ve
 }
 
 /// The numeric value stored under `value_key` for the attribute named `field` in a document.
-fn attribute_value(source: &Value, field: &str, value_key: &str) -> Option<f64> {
+pub(super) fn attribute_value(source: &Value, field: &str, value_key: &str) -> Option<f64> {
     source
         .get("attributes")?
         .as_array()?
@@ -437,6 +463,10 @@ mod tests {
         );
         assert_eq!(
             scope["aggs"]["values"]["terms"]["field"],
+            json!("lineage.taxon_id")
+        );
+        assert_eq!(
+            scope["aggs"]["values"]["aggs"]["name"]["terms"]["field"],
             json!("lineage.scientific_name")
         );
         assert_eq!(
@@ -465,6 +495,7 @@ mod tests {
             stats[0].category,
             Some(CategorySummary {
                 value: "chromosome".to_string(),
+                label: None,
                 mixed: true
             })
         );
@@ -494,6 +525,7 @@ mod tests {
             stats[0].category,
             Some(CategorySummary {
                 value: "complete".to_string(),
+                label: None,
                 mixed: false
             })
         );

@@ -25,7 +25,7 @@ async fn e2e_scatter_axis_type_permutations() -> Result<(), Box<dyn std::error::
                 let req_body = json!({
                     "query": {"index":"taxon", "taxa": ["canidae"], "taxon_filter_type": "tree"},
                     "params": {},
-                    "report": {"report":"scatter", "x": x, "y": y, "scatter_threshold": threshold},
+                    "report": {"report":"scatter", "x": x, "y": y, "scatter_threshold": threshold, "scatter_overflow": "bin"},
                     "include_plot_spec": true,
                     "display": {"title": format!("scatter {} vs {} thresh {}", x, y, threshold)}
                 });

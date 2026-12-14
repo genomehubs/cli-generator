@@ -19,6 +19,10 @@ use crate::report::scatter_collapsed::{
     group_stats_body, parse_extent, parse_group_stats, GroupAxes, GroupCategory, GroupStats,
     RawExtent,
 };
+use crate::report::scatter_outliers::{
+    kite_rects, occupied_cells, outlier_body, outlier_budget, parse_outliers, plan_regions,
+    CategoryFilter, OutlierAxes,
+};
 use genomehubs_query::query::parse_attribute_conjunction;
 use genomehubs_query::query::{QueryParams, SearchQuery};
 use genomehubs_query::report::axis::{
@@ -48,7 +52,7 @@ use crate::report::agg::{
 use crate::report::bounds::compute_bounds;
 use crate::report::field::{
     get_attribute_enum, get_attribute_type, is_attribute, is_rank, resolve_field_storage,
-    FieldStorage,
+    with_value_presence, FieldStorage,
 };
 use crate::report::filter_expr::{attribute_conjunction_to_es_query, CacheRef};
 use crate::report::pipeline::{Pipeline, ReportContext, ScaleStep};
@@ -247,6 +251,11 @@ pub async fn run_histogram_report(
     } else {
         None
     };
+
+    // Require a value on the x axis for every counted record, so bounds, counts and raw data
+    // describe only points that can be plotted.
+    let presence_query = with_value_presence(base_query, &[&x_storage]);
+    let base_query = &presence_query;
 
     // Augment the base query for bounds computation with a presence-filter
     // for the opposite axis so bounds reflect only records that will be
@@ -4699,7 +4708,7 @@ fn scatter_point_cat(stored: &str, cat_groups: &[CatGroup], show_other: bool) ->
 }
 
 /// Category source for raw scatter points, built from the same labels or buckets as `by_cat`.
-enum RawCatSource {
+pub(super) enum RawCatSource {
     /// Keyword or taxon-rank category; keyword values are folded against `groups`.
     Labels {
         field: String,
@@ -4717,8 +4726,22 @@ enum RawCatSource {
 }
 
 impl RawCatSource {
+    /// Display name of a point's category: the rank's scientific name for taxon-rank categories.
+    ///
+    /// Matching uses [`Self::point_cat`], which is the taxon ID for ranks; the name is only a label.
+    pub(super) fn category_label(&self, src: &Value) -> Option<String> {
+        match self {
+            Self::Labels {
+                field,
+                is_rank: true,
+                ..
+            } => lineage_scientific_name(src, field),
+            _ => None,
+        }
+    }
+
     /// Category key for one raw point, or `None` when the point is outside every category.
-    fn point_cat(&self, src: &Value, attrs: &[Value]) -> Option<String> {
+    pub(super) fn point_cat(&self, src: &Value, attrs: &[Value]) -> Option<String> {
         match self {
             Self::Labels {
                 field,
@@ -4794,16 +4817,27 @@ fn numeric_cat_keys(by_cat: &Value) -> Vec<f64> {
 }
 
 /// Taxon id of the lineage ancestor at `rank`, as a string.
-fn lineage_taxon_id(src: &Value, rank: &str) -> Option<String> {
-    let ancestor = src
-        .get("lineage")?
+fn lineage_ancestor<'a>(src: &'a Value, rank: &str) -> Option<&'a Value> {
+    src.get("lineage")?
         .as_array()?
         .iter()
-        .find(|anc| anc.get("taxon_rank").and_then(Value::as_str) == Some(rank))?;
-    let id = ancestor.get("taxon_id")?;
+        .find(|anc| anc.get("taxon_rank").and_then(Value::as_str) == Some(rank))
+}
+
+/// Taxon id of the lineage ancestor at `rank`, as a string.
+fn lineage_taxon_id(src: &Value, rank: &str) -> Option<String> {
+    let id = lineage_ancestor(src, rank)?.get("taxon_id")?;
     id.as_str()
         .map(String::from)
         .or_else(|| id.as_u64().map(|n| n.to_string()))
+}
+
+/// Scientific name of the lineage ancestor at `rank`, the name that collapsed groups carry.
+fn lineage_scientific_name(src: &Value, rank: &str) -> Option<String> {
+    lineage_ancestor(src, rank)?
+        .get("scientific_name")?
+        .as_str()
+        .map(String::from)
 }
 
 /// Summarise the clades of a scatter whose points overflow `scatter_threshold`.
@@ -4823,19 +4857,7 @@ async fn collapsed_scatter_groups(
     if x_spec.value_type != ValueType::Numeric || y_spec.value_type != ValueType::Numeric {
         return Ok(None);
     }
-    let x_storage = resolve_field_storage(&x_spec.field, x_spec.value_type, &state.cache)?;
-    let y_storage = resolve_field_storage(&y_spec.field, y_spec.value_type, &state.cache)?;
-    let (
-        FieldStorage::Attribute {
-            key: x_key,
-            es_value_field: x_path,
-        },
-        FieldStorage::Attribute {
-            key: y_key,
-            es_value_field: y_path,
-        },
-    ) = (x_storage, y_storage)
-    else {
+    let Some(attributes) = attribute_axes(state, x_spec, y_spec)? else {
         return Ok(None);
     };
 
@@ -4863,10 +4885,10 @@ async fn collapsed_scatter_groups(
     let groups = groups_from_plan(&fetched.nodes, &fetched.plan)?;
 
     let group_axes = GroupAxes {
-        x_field: &x_key,
-        x_path: &x_path,
-        y_field: &y_key,
-        y_path: &y_path,
+        x_field: &attributes.x_key,
+        x_path: &attributes.x_path,
+        y_field: &attributes.y_key,
+        y_path: &attributes.y_path,
         quantile_percent: options.effective_collapse_quantile(),
     };
     let category = group_category(state, category_spec)?;
@@ -4881,6 +4903,112 @@ async fn collapsed_scatter_groups(
         "extent": parse_extent(&response).map(RawExtent::to_json),
         "groups": stats.iter().map(GroupStats::to_json).collect::<Vec<Value>>(),
     })))
+}
+
+/// What a collapsed scatter needs to search for its dataset-wide outliers.
+struct OutlierSearch<'a> {
+    x_spec: &'a AxisSpec,
+    y_spec: &'a AxisSpec,
+    /// The binned report, whose `allYValues` and `yValuesByCat` grids locate occupied bins.
+    report: &'a Value,
+    collapsed: &'a Value,
+    raw_cat: Option<&'a RawCatSource>,
+    scatter_threshold: usize,
+}
+
+/// Dataset-wide outliers in the occupied bins that no kite covers.
+///
+/// Returns no points when the axes are not attribute-backed, which the caller's collapse
+/// check has already ruled out.
+async fn collapsed_scatter_outliers(
+    state: &Arc<AppState>,
+    index: &str,
+    base_query: &Value,
+    search: OutlierSearch<'_>,
+) -> Result<Vec<Value>, String> {
+    let Some(attributes) = attribute_axes(state, search.x_spec, search.y_spec)? else {
+        return Ok(Vec::new());
+    };
+    let axes = OutlierAxes {
+        x_field: &attributes.x_key,
+        x_path: &attributes.x_path,
+        y_field: &attributes.y_key,
+        y_path: &attributes.y_path,
+    };
+    let (per_category, category) = match search.raw_cat {
+        Some(RawCatSource::Labels {
+            field,
+            groups,
+            is_rank: false,
+            ..
+        }) => (
+            true,
+            Some(CategoryFilter {
+                field: field.as_str(),
+                groups: groups.as_slice(),
+            }),
+        ),
+        _ => (false, None),
+    };
+    let cells = occupied_cells(search.report, per_category);
+    let kites = kite_rects(search.collapsed);
+    let budget = outlier_budget(search.scatter_threshold);
+    let regions = plan_regions(&cells, &kites, budget);
+    if regions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let body = outlier_body(base_query, &regions, &axes, category);
+    let response = es_client::execute_search(&state.client, &state.es_base, index, &body).await?;
+    let point_category = |source: &Value, attrs: &[Value]| {
+        search.raw_cat.and_then(|cat| {
+            cat.point_cat(source, attrs)
+                .map(|value| (value, cat.category_label(source)))
+        })
+    };
+    Ok(parse_outliers(
+        &response,
+        regions.len(),
+        &axes,
+        &point_category,
+        budget,
+    ))
+}
+
+/// Attribute keys and ES value paths of both axes.
+struct AttributeAxes {
+    x_key: String,
+    x_path: String,
+    y_key: String,
+    y_path: String,
+}
+
+/// The attribute keys and value paths of both axes, or `None` unless both are attribute-backed.
+fn attribute_axes(
+    state: &AppState,
+    x_spec: &AxisSpec,
+    y_spec: &AxisSpec,
+) -> Result<Option<AttributeAxes>, String> {
+    let x_storage = resolve_field_storage(&x_spec.field, x_spec.value_type, &state.cache)?;
+    let y_storage = resolve_field_storage(&y_spec.field, y_spec.value_type, &state.cache)?;
+    let (
+        FieldStorage::Attribute {
+            key: x_key,
+            es_value_field: x_path,
+        },
+        FieldStorage::Attribute {
+            key: y_key,
+            es_value_field: y_path,
+        },
+    ) = (x_storage, y_storage)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(AttributeAxes {
+        x_key,
+        x_path,
+        y_key,
+        y_path,
+    }))
 }
 
 /// The category a collapsed group takes from its points, or `None` for an uncategorised scatter.
@@ -4950,11 +5078,17 @@ pub async fn run_scatter_report(
         .and_then(|v| v.as_u64())
         .unwrap_or(1000) as usize;
 
+    let x_storage = resolve_field_storage(&x_spec.field, x_spec.value_type, &state.cache)?;
+    let y_storage = resolve_field_storage(&y_spec.field, y_spec.value_type, &state.cache)?;
+    // Require a value on both axes for every counted record. Points missing either value
+    // cannot be plotted, and would otherwise create empty groups and inflated counts.
+    let presence_query = with_value_presence(base_query, &[&x_storage, &y_storage]);
+    let base_query = &presence_query;
+
     // Augment the base query for bounds computation with a presence-filter
     // for the opposite axis so bounds reflect only records that will appear
     // in the final plot. This avoids empty buckets caused by one axis being
     // filtered out by the other.
-    let y_storage = resolve_field_storage(&y_spec.field, y_spec.value_type, &state.cache)?;
     let x_base_query = json!({
         "bool": { "must": [ base_query.clone(), y_storage.presence_filter() ] }
     });
@@ -4980,7 +5114,6 @@ pub async fn run_scatter_report(
             }
         }
     }
-    let x_storage = resolve_field_storage(&x_spec.field, x_spec.value_type, &state.cache)?;
     let y_presence = x_storage.presence_filter();
     let y_base_query = json!({ "bool": { "must": [ base_query.clone(), y_presence ] } });
 
@@ -5292,17 +5425,17 @@ pub async fn run_scatter_report(
     // `scatter_threshold`, capped at the ES result window so the search size is valid.
     let raw_limit = scatter_threshold.min(RAW_POINT_WINDOW);
     let should_fetch_raw = total_hits as usize <= raw_limit;
+    let raw_cat = cat_spec_opt.as_ref().map(|spec| {
+        raw_cat_source(
+            &spec.field,
+            spec.value_type,
+            &cat_labels,
+            show_other_cat,
+            &by_cat,
+        )
+    });
 
     let raw_data = if should_fetch_raw {
-        let raw_cat_source = cat_spec_opt.as_ref().map(|spec| {
-            raw_cat_source(
-                &spec.field,
-                spec.value_type,
-                &cat_labels,
-                show_other_cat,
-                &by_cat,
-            )
-        });
         fetch_raw_point_data(
             state,
             index,
@@ -5311,7 +5444,7 @@ pub async fn run_scatter_report(
             matches!(x_spec.value_type, ValueType::TaxonRank),
             y_field.as_str(),
             matches!(y_spec.value_type, ValueType::TaxonRank),
-            raw_cat_source.as_ref(),
+            raw_cat.as_ref(),
             if !x_bounds.fixed_terms.is_empty() {
                 Some(&x_bounds.fixed_terms[..])
             } else {
@@ -5394,7 +5527,22 @@ pub async fn run_scatter_report(
             total_hits,
         )
         .await?;
-        if let Some(collapsed) = collapsed {
+        if let Some(mut collapsed) = collapsed {
+            let outliers = collapsed_scatter_outliers(
+                state,
+                index,
+                base_query,
+                OutlierSearch {
+                    x_spec: &x_spec,
+                    y_spec: &y_spec,
+                    report: &report_data,
+                    collapsed: &collapsed,
+                    raw_cat: raw_cat.as_ref(),
+                    scatter_threshold,
+                },
+            )
+            .await?;
+            collapsed["outliers"] = json!(outliers);
             report_data["collapsed"] = collapsed;
         }
     }
@@ -6173,6 +6321,23 @@ mod tests {
     }
 
     #[test]
+    fn rank_category_keys_by_taxon_id_and_labels_by_scientific_name() {
+        let src = json!({
+            "lineage": [
+                {"taxon_rank": "order", "taxon_id": "9989", "scientific_name": "Chordata"}
+            ]
+        });
+        let source = RawCatSource::Labels {
+            field: "order".to_string(),
+            is_rank: true,
+            groups: fold_case_groups(&["9989".to_string()]),
+            show_other: true,
+        };
+        assert_eq!(source.point_cat(&src, &[]), Some("9989".to_string()));
+        assert_eq!(source.category_label(&src), Some("Chordata".to_string()));
+    }
+
+    #[test]
     fn raw_point_numeric_cat_buckets_value_to_by_cat_key() {
         let by_cat = json!({"1": [0], "3": [0], "5": [0]});
         let source = raw_cat_source("c_value", ValueType::Numeric, &[], false, &by_cat);
@@ -6367,6 +6532,7 @@ mod tests {
             ChildSummary {
                 category: Some(CategorySummary {
                     value: "scaffold".to_string(),
+                    label: None,
                     mixed: true,
                 }),
                 value_range: None,
@@ -6404,6 +6570,7 @@ mod tests {
             ChildSummary {
                 category: Some(CategorySummary {
                     value: "Chromosome".to_string(),
+                    label: None,
                     mixed: false,
                 }),
                 value_range: None,
