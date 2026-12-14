@@ -72,7 +72,7 @@ display:
   width: 900
   height: 700
   # "none" | "top" | "right" (default) | "bottom" | "left".
-  legend: right
+  legend: top
   compact_legend: false
   compact_width: 500
   x_label: Genome size (bp)

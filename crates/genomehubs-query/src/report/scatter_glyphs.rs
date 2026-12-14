@@ -251,8 +251,16 @@ struct Clade<'a> {
     x: Band,
     y: Band,
     sample: Vec<[f64; 2]>,
-    /// The `(value, mixed)` category of the group, when the report has a category.
-    category: Option<(&'a str, bool)>,
+    /// The category of the group, when the report has a category.
+    category: Option<GroupCategory<'a>>,
+}
+
+/// A group's category: `id` matches the colour scale, `label` is the name shown in legends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GroupCategory<'a> {
+    id: &'a str,
+    label: &'a str,
+    mixed: bool,
 }
 
 fn read_band(value: &Value) -> Option<Band> {
@@ -272,13 +280,17 @@ fn read_sample(value: &Value) -> Vec<[f64; 2]> {
     })
 }
 
+fn read_category(category: &Value) -> Option<GroupCategory<'_>> {
+    let id = category.get("value")?.as_str()?;
+    Some(GroupCategory {
+        id,
+        label: category.get("label").and_then(Value::as_str).unwrap_or(id),
+        mixed: category.get("mixed")?.as_bool()?,
+    })
+}
+
 fn read_clade(group: &Value) -> Option<Clade<'_>> {
-    let category = group.get("category").and_then(|category| {
-        Some((
-            category.get("value")?.as_str()?,
-            category.get("mixed")?.as_bool()?,
-        ))
-    });
+    let category = group.get("category").and_then(read_category);
     Some(Clade {
         key: group.get("key")?,
         count: group.get("count")?.as_u64()?,
@@ -359,13 +371,14 @@ fn push_vertices(
     rows: &mut Vec<Value>,
     key: &Value,
     points: &[[f64; 2]],
-    category: Option<(&str, bool)>,
+    category: Option<GroupCategory>,
 ) {
     for (order, point) in points.iter().enumerate() {
         let mut row = json!({"key": key, "order": order, "x": point[0], "y": point[1]});
-        if let Some((cat, mixed)) = category {
-            row["cat"] = json!(cat);
-            row["mixed"] = json!(mixed);
+        if let Some(group) = category {
+            row["cat"] = json!(group.id);
+            row["cat_label"] = json!(group.label);
+            row["mixed"] = json!(group.mixed);
         }
         rows.push(row);
     }
@@ -373,21 +386,25 @@ fn push_vertices(
 
 fn push_clade_rows(rows: &mut GlyphRows, clade: &Clade, geometry: &DataGeometry) {
     let key = clade.key;
-    let category = clade.category.unwrap_or(("", true));
+    let category = clade.category.unwrap_or(GroupCategory {
+        id: "",
+        label: "",
+        mixed: true,
+    });
     if geometry.kite.is_empty() {
         push_vertices(&mut rows.flat_slopes, key, &geometry.slope, None);
     } else {
         push_vertices(&mut rows.kites, key, &geometry.kite, Some(category));
         push_vertices(&mut rows.slopes, key, &geometry.slope, None);
     }
-    let (cat, mixed) = category;
     rows.markers.push(json!({
         "key": key,
         "x": geometry.median[0],
         "y": geometry.median[1],
         "count": clade.count,
-        "cat": cat,
-        "mixed": mixed,
+        "cat": category.id,
+        "cat_label": category.label,
+        "mixed": category.mixed,
     }));
 }
 
@@ -518,12 +535,17 @@ fn marker_layer(
     let mut encoding = Map::new();
     encoding.insert("x".to_string(), positional(x_channel, "x"));
     encoding.insert("y".to_string(), positional(y_channel, "y"));
+    let counts: Vec<f64> = rows
+        .iter()
+        .filter_map(|row| row["count"].as_f64())
+        .collect();
     encoding.insert(
         "size".to_string(),
         size_encoding(
             style.marker_scale,
             style.marker_area_range,
             style.collapsed_shape,
+            &size_legend_values(&counts, style.marker_scale),
         ),
     );
     encoding.insert(
@@ -537,16 +559,43 @@ fn marker_layer(
     })
 }
 
+/// Ring sizes for the size legend: the smallest group, one mid value and the largest.
+///
+/// The mid is geometric on a log scale, so it sits halfway in the scale's own units.
+/// Explicit values replace Vega's automatic ticks, which start at zero and show no group.
+fn size_legend_values(counts: &[f64], scale: MarkerScale) -> Vec<f64> {
+    let min = counts.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = counts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !min.is_finite() || !max.is_finite() {
+        return Vec::new();
+    }
+    let mid = match scale {
+        MarkerScale::Sqrt => (min + max) / 2.0,
+        MarkerScale::Log => (min * max).sqrt(),
+    };
+    let mut values = vec![min, mid.round(), max];
+    values.dedup();
+    values
+}
+
 /// Marker area from the group's point count. Vega-Lite sizes are areas, so the range is in px².
 ///
 /// The legend shows the marker shape so a reader can match the size key to the plotted markers.
-fn size_encoding(scale: MarkerScale, area_range: [f64; 2], shape: &str) -> Value {
+fn size_encoding(
+    scale: MarkerScale,
+    area_range: [f64; 2],
+    shape: &str,
+    legend_values: &[f64],
+) -> Value {
     let (kind, zero) = match scale {
         MarkerScale::Sqrt => ("sqrt", true),
         MarkerScale::Log => ("log", false),
     };
     let (symbol, filled) = point_symbol(shape).unwrap_or(("circle", true));
     let mut legend = json!({"title": "Points per group", "symbolType": symbol});
+    if !legend_values.is_empty() {
+        legend["values"] = json!(legend_values);
+    }
     if !filled {
         legend["symbolFillColor"] = json!("transparent");
         legend["symbolStrokeColor"] = json!(GLYPH_COLOUR);
@@ -564,12 +613,11 @@ fn colour_encoding(has_category: bool, mixed: MixedValues) -> Value {
         return json!({"value": GLYPH_COLOUR});
     }
     match mixed {
-        MixedValues::Mode => json!({"field": "cat", "type": "nominal", "legend": null}),
+        MixedValues::Mode => json!({"field": "cat", "type": "nominal"}),
         MixedValues::Range => json!({
             "condition": {"test": "datum.mixed", "value": MIXED_COLOUR},
             "field": "cat",
             "type": "nominal",
-            "legend": null,
         }),
     }
 }
@@ -604,7 +652,8 @@ fn outlier_row(point: &Value) -> Option<Value> {
     let x = point.get("x")?.as_f64()?;
     let y = point.get("y")?.as_f64()?;
     let cat = point.get("category").cloned().unwrap_or(Value::Null);
-    Some(json!({"x": x, "y": y, "cat": cat}))
+    let cat_label = point.get("cat_label").cloned().unwrap_or(Value::Null);
+    Some(json!({"x": x, "y": y, "cat": cat, "cat_label": cat_label}))
 }
 
 /// Move the point mark's `data`, `mark`, `encoding` and `transform` into the first layer, with
@@ -769,7 +818,11 @@ mod tests {
         let mut rows = GlyphRows::default();
         let collapsed = fixture();
         let mut clade = large_clades(&collapsed).remove(0);
-        clade.category = Some(("plant", false));
+        clade.category = Some(GroupCategory {
+            id: "plant",
+            label: "Plantae",
+            mixed: false,
+        });
         let geometry = DataGeometry {
             kite: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
             slope: vec![[0.0, 0.0], [1.0, 1.0]],
@@ -809,12 +862,54 @@ mod tests {
 
     #[test]
     fn size_legend_matches_collapsed_shape() {
-        let ring = size_encoding(MarkerScale::Sqrt, [1.0, 2.0], "ring");
+        let ring = size_encoding(MarkerScale::Sqrt, [1.0, 2.0], "ring", &[]);
         assert_eq!(ring["legend"]["symbolType"], "circle");
         assert_eq!(ring["legend"]["symbolFillColor"], "transparent");
-        let square = size_encoding(MarkerScale::Log, [1.0, 2.0], "square");
+        let square = size_encoding(MarkerScale::Log, [1.0, 2.0], "square", &[]);
         assert_eq!(square["legend"]["symbolType"], "square");
         assert!(square["legend"].get("symbolFillColor").is_none());
+    }
+
+    #[test]
+    fn size_legend_values_are_min_mid_max_without_zero() {
+        assert_eq!(
+            size_legend_values(&[3.0, 10.0, 41.0], MarkerScale::Sqrt),
+            vec![3.0, 22.0, 41.0]
+        );
+        assert_eq!(
+            size_legend_values(&[7.0, 7.0], MarkerScale::Sqrt),
+            vec![7.0]
+        );
+        assert!(size_legend_values(&[], MarkerScale::Sqrt).is_empty());
+    }
+
+    #[test]
+    fn size_legend_mid_is_geometric_on_log_scale() {
+        assert_eq!(
+            size_legend_values(&[1.0, 10000.0], MarkerScale::Log),
+            vec![1.0, 100.0, 10000.0]
+        );
+    }
+
+    #[test]
+    fn outlier_and_kite_rows_carry_the_category_label() {
+        let layer = outlier_layer(
+            &json!({"outliers": [{"x": 1.0, "y": 2.0, "category": "6656", "cat_label": "Sebastes", "taxon_id": "1"}]}),
+            &channel("x"),
+            &channel("y"),
+        )
+        .expect("outlier layer");
+        assert_eq!(layer["data"]["values"][0]["cat_label"], "Sebastes");
+    }
+
+    #[test]
+    fn category_colour_keeps_its_legend_for_the_category_grid() {
+        assert!(colour_encoding(true, MixedValues::Mode)
+            .get("legend")
+            .is_none());
+        assert!(colour_encoding(true, MixedValues::Range)
+            .get("legend")
+            .is_none());
     }
 
     #[test]

@@ -4679,6 +4679,9 @@ async fn fetch_raw_point_data(
             "y": y_json_val,
             "cat": cat_key
         });
+        if let Some(lbl) = cat_source.and_then(|source| source.category_label(src)) {
+            point_obj["cat_label"] = json!(lbl);
+        }
         if let Some(lbl) = x_label_for_point {
             point_obj["x_label"] = json!(lbl);
         }
@@ -4934,6 +4937,8 @@ async fn collapsed_scatter_outliers(
         x_path: &attributes.x_path,
         y_field: &attributes.y_key,
         y_path: &attributes.y_path,
+        x_scale: search.x_spec.opts.scale,
+        y_scale: search.y_spec.opts.scale,
     };
     let (per_category, category) = match search.raw_cat {
         Some(RawCatSource::Labels {
@@ -4953,11 +4958,11 @@ async fn collapsed_scatter_outliers(
     let cells = occupied_cells(search.report, per_category);
     let kites = kite_rects(search.collapsed);
     let budget = outlier_budget(search.scatter_threshold);
-    let regions = plan_regions(&cells, &kites, budget);
+    let regions = plan_regions(&cells, &kites);
     if regions.is_empty() {
         return Ok(Vec::new());
     }
-    let body = outlier_body(base_query, &regions, &axes, category);
+    let body = outlier_body(base_query, &regions, &axes, category, budget);
     let response = es_client::execute_search(&state.client, &state.es_base, index, &body).await?;
     let point_category = |source: &Value, attrs: &[Value]| {
         search.raw_cat.and_then(|cat| {
@@ -4965,13 +4970,7 @@ async fn collapsed_scatter_outliers(
                 .map(|value| (value, cat.category_label(source)))
         })
     };
-    Ok(parse_outliers(
-        &response,
-        regions.len(),
-        &axes,
-        &point_category,
-        budget,
-    ))
+    Ok(parse_outliers(&response, &axes, &point_category))
 }
 
 /// Attribute keys and ES value paths of both axes.

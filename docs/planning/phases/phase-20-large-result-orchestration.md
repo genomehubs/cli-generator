@@ -1,6 +1,8 @@
 # Phase 20: Large-result orchestration and PhyloPic client cache
 
-Status: planned. Not started.
+Status: complete. Scatter collapse, outliers and legends are done (section 20.25). API
+slope, slope display, internal tree bands, tree histograms, tree category tracks and user
+tree/data tracks move to [Phase 21](./phase-21-slopes-and-user-tracks.md).
 
 Phase 19 stays a display-polish phase. This phase covers the timeout risk for
 large result sets and the PhyloPic lookup path that feeds them. It is larger in
@@ -769,9 +771,16 @@ When a label entry is present, `display.tree.band_order` is ignored.
   Scatter z-value size, point shape, and tufte-style collapse above `scatter_threshold` are
   planned in 20.25.
 
-### 20.25 Scatter size channel, shape and clade collapse (in progress)
+### 20.25 Scatter size channel, shape and clade collapse (complete)
 
 Implementation status:
+
+- **Legend labels.** Legend text shows scientific names (`cat_label`), while matching stays on
+  the taxon ID (`cat`). Top grid labels and right-legend `labelExpr` both use the names.
+- **Size legend mid.** Three rings: min, mid, max. The mid is geometric (`sqrt(min*max)`) on
+  log scale and arithmetic on sqrt scale.
+- **Deferred to Phase 21.** API-side slopes (per kite, per category and per dataset, replacing
+  sample points). Slope display. These are not part of Phase 20.
 
 - **Done.** Geometry and statistics in `scatter_collapse.rs`. Kite outline in Rust
   (`kite_outline`). Group stats endpoint in `genomehubs-api` (`scatter_collapsed.rs`). Vega-Lite
@@ -791,6 +800,16 @@ Implementation status:
   display-only (`category.label`, `category_label`). The "other" category searches every raw value
   outside the listed groups (`must_not` terms). Known limit: contiguous-bin merging is not
   implemented.
+- **Histogram top edge.** Numeric histogram scripts cap values just below the domain maximum
+  (`histogram_script` in `agg.rs`), so the maximum falls in the last bin. The grid keys are then
+  the bin edges and the final key equals the domain maximum. Boundaries use the keys directly,
+  with no extra right-hand step. Sqrt scale is unchanged. Category numeric histograms are not
+  yet covered.
+- **Outliers by distance.** Outlier regions are the occupied bins outside every kite, searched
+  as one `should` filter. Each region's bounds are converted from scaled to raw values before the
+  ES range (`raw_span`), since ES stores raw values. Four `top_hits` sorts (lowest and highest on
+  each axis) return the points furthest from the rest, so the edges come first. Each sort is
+  limited to `outlier_budget / 4`, and a taxon found by more than one sort is kept once.
 - **Sample approximation.** Each collapsed group returns its first 50 points by `taxon_id`
   (not random), so kites are an approximation. `collapse_threshold` is limited to 1..=50 so
   that every group at or below the threshold has a complete sample.
@@ -800,8 +819,11 @@ Implementation status:
   deferred.
 - **Options.** `collapse_rank` restricts grouping. It must be no finer than the query rank.
   `collapsed_shape`, `marker_scale` (sqrt | log), `collapsed_min_size` and `collapsed_max_size`
-  (px diameters), `kite_shape`, and `slope_opacity` control the glyphs. A size legend shows the
-  points-per-group scale.
+  (px diameters), `kite_shape`, and `slope_opacity` control the glyphs.
+- **Legends.** The size legend ("Points per group") shows three rings: the smallest group, one
+  rounded mid value and the largest, with no zero key. With `legend: top` it is oriented as a
+  single horizontal row beneath the category grid. The category colour legend is kept on the
+  glyph layers so `legend: right` shows it, and `legend: top` moves it into the grid.
 - **Deferred.** The z-size channel and its legend, `point_size` and `max_point_size`
   scaling for raw points, and the rainbow-arc legend across histogram, rainbow and scatter.
 

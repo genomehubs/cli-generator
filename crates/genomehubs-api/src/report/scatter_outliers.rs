@@ -1,12 +1,12 @@
 //! Dataset-wide outliers for collapsed scatter reports.
 //!
 //! The binned counts say where every point lies. An occupied bin that no kite covers holds
-//! outliers the kites miss. Each such bin becomes one filtered sub-aggregation. Every region
-//! gets a floor of points, and the rest of the budget follows each region's population, so the
-//! sample tracks where the outliers are.
+//! outliers the kites miss. Those bins form one filter, and four distance sorts pick the points
+//! furthest from the rest on each side of each axis, so the edges of the range come first.
 
 use std::collections::BTreeSet;
 
+use genomehubs_query::report::axis::Scale;
 use genomehubs_query::report::cat_alias::CatGroup;
 use serde_json::{json, Map, Value};
 
@@ -19,8 +19,14 @@ type PointCategory<'a> = dyn Fn(&Value, &[Value]) -> Option<(String, Option<Stri
 const BUDGET_DIVISOR: usize = 20;
 /// The bin label for categories outside the listed groups; see `report_types` `show_other`.
 const OTHER_LABEL: &str = "other";
-/// Outliers each region is given before the rest of the budget is shared by population.
-const REGION_FLOOR: usize = 3;
+/// The four distance sorts: the lowest and highest point on each axis.
+/// Each entry is `(aggregation name, sorts on x, ascending)`.
+const EXTREMES: [(&str, bool, bool); 4] = [
+    ("x_lowest", true, true),
+    ("x_highest", true, false),
+    ("y_lowest", false, true),
+    ("y_highest", false, false),
+];
 
 /// The extent of a bin, kite or region along one axis. Infinite bounds leave that side open.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,35 +60,24 @@ pub(crate) struct Kite {
     pub(crate) category: Option<String>,
 }
 
-/// A part of the plot searched for outliers, with its share of the outlier budget.
+/// A part of the plot searched for outliers, in axis space.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Region {
     pub(crate) x: Span,
     pub(crate) y: Span,
     pub(crate) category: Option<String>,
-    pub(crate) population: u64,
-    pub(crate) quota: usize,
 }
 
-impl Region {
-    fn new(x: Span, y: Span, category: Option<String>, population: u64) -> Self {
-        Self {
-            x,
-            y,
-            category,
-            population,
-            quota: 0,
-        }
-    }
-}
-
-/// The numeric attribute paths of the two axes.
+/// The numeric attribute paths and scales of the two axes.
 pub(crate) struct OutlierAxes<'a> {
     pub(crate) x_field: &'a str,
-    /// ES path of the numeric value of the x attribute, e.g. `attributes.float_value`.
+    /// ES path of the numeric value of the x attribute, e.g. `attributes.long_value`.
     pub(crate) x_path: &'a str,
     pub(crate) y_field: &'a str,
     pub(crate) y_path: &'a str,
+    /// Scale of the x axis, whose bins are in scaled space while ES stores raw values.
+    pub(crate) x_scale: Scale,
+    pub(crate) y_scale: Scale,
 }
 
 /// A keyword category that regions are restricted to, with the raw values of each label.
@@ -131,78 +126,93 @@ pub(crate) fn kite_rects(collapsed: &Value) -> Vec<Kite> {
         .collect()
 }
 
-/// Split the occupied cells outside every kite into regions to search for outliers.
+/// The occupied cells outside every kite, each one a region to search for outliers.
 ///
-/// Each uncovered occupied bin is its own region, so bins far from the kites are searched like
-/// any other. When the budget cannot give every region its floor, regions are thinned evenly.
 /// Returns no regions when there are no kites.
-pub(crate) fn plan_regions(cells: &[Cell], kites: &[Kite], budget: usize) -> Vec<Region> {
+pub(crate) fn plan_regions(cells: &[Cell], kites: &[Kite]) -> Vec<Region> {
     if kites.is_empty() {
         return Vec::new();
     }
-    let regions: Vec<Region> = cells
+    cells
         .iter()
         .filter(|cell| cell.count > 0 && !kites.iter().any(|kite| covers(kite, cell)))
-        .map(|cell| Region::new(cell.x, cell.y, cell.category.clone(), cell.count))
-        .collect();
-    let budget = budget.max(1);
-    let floor = REGION_FLOOR.min(budget);
-    let mut kept = evenly_spaced(&regions, budget / floor);
-    allocate_quotas(&mut kept, budget, floor);
-    kept
+        .map(|cell| Region {
+            x: cell.x,
+            y: cell.y,
+            category: cell.category.clone(),
+        })
+        .collect()
 }
 
-/// The ES body that searches each region for its outlier points in one request.
+/// The ES body that finds the outliers in all regions, with four distance sorts.
 ///
-/// Each region is a filter aggregation with a `top_hits` of its quota, sorted by taxon ID.
+/// The regions form one `should` filter. Each extreme aggregation returns the points furthest
+/// from the rest on one side of one axis, so the edges of the range come first.
 pub(crate) fn outlier_body(
     base_query: &Value,
     regions: &[Region],
     axes: &OutlierAxes,
     category: Option<CategoryFilter>,
+    budget: usize,
 ) -> Value {
-    let aggs: Map<String, Value> = regions
+    let clauses: Vec<Value> = regions
         .iter()
-        .enumerate()
-        .map(|(index, region)| {
-            (
-                region_name(index),
-                json!({
-                    "filter": region_filter(region, axes, category),
-                    "aggs": {
-                        "points": {
-                            "top_hits": {
-                                "size": region.quota,
-                                "sort": [{ "taxon_id": "asc" }],
-                                "_source": ["taxon_id", "attributes", "lineage"]
-                            }
-                        }
-                    }
-                }),
-            )
+        .map(|region| region_filter(region, axes, category))
+        .collect();
+    let size = (budget / EXTREMES.len()).max(1);
+    let extremes: Map<String, Value> = EXTREMES
+        .iter()
+        .map(|&(name, on_x, ascending)| {
+            let (field, path) = if on_x {
+                (axes.x_field, axes.x_path)
+            } else {
+                (axes.y_field, axes.y_path)
+            };
+            let top_hits = json!({
+                "size": size,
+                "sort": [extreme_sort(field, path, ascending)],
+                "_source": ["taxon_id", "attributes", "lineage"]
+            });
+            (name.to_string(), json!({ "top_hits": top_hits }))
         })
         .collect();
-    json!({ "size": 0, "query": base_query, "aggs": aggs })
+    json!({
+        "size": 0,
+        "query": base_query,
+        "aggs": {
+            "uncovered": {
+                "filter": { "bool": { "should": clauses, "minimum_should_match": 1 } },
+                "aggs": extremes
+            }
+        }
+    })
+}
+
+/// A sort on one attribute's numeric value, through the nested attribute with the same key.
+fn extreme_sort(field: &str, path: &str, ascending: bool) -> Value {
+    let order = if ascending { "asc" } else { "desc" };
+    json!({ path: {
+        "order": order,
+        "nested": {
+            "path": "attributes",
+            "filter": { "term": { "attributes.key": field } }
+        }
+    } })
 }
 
 /// Read the outlier points from a response built by [`outlier_body`].
 ///
-/// A taxon found in more than one region is kept once. The result is trimmed to `budget`.
+/// The same taxon can be an extreme on both axes, so it is kept once.
 pub(crate) fn parse_outliers(
     response: &Value,
-    region_count: usize,
     axes: &OutlierAxes,
     point_category: &PointCategory,
-    budget: usize,
 ) -> Vec<Value> {
     let mut seen = BTreeSet::new();
     let mut points = Vec::new();
-    for index in 0..region_count {
+    for (name, _, _) in EXTREMES {
         let hits = response
-            .pointer(&format!(
-                "/aggregations/{}/points/hits/hits",
-                region_name(index)
-            ))
+            .pointer(&format!("/aggregations/uncovered/{name}/hits/hits"))
             .and_then(Value::as_array)
             .into_iter()
             .flatten();
@@ -215,7 +225,7 @@ pub(crate) fn parse_outliers(
             }
         }
     }
-    evenly_spaced(&points, budget)
+    points
 }
 
 fn x_keys(report: &Value) -> Option<Vec<f64>> {
@@ -354,57 +364,38 @@ fn covers(kite: &Kite, cell: &Cell) -> bool {
     same_category && overlaps(kite.x, cell.x) && overlaps(kite.y, cell.y)
 }
 
-/// Give each region a floor of `floor` points (or its population), then share the rest of the
-/// budget by population.
+/// Bins are in scaled space (log10 or log2) while ES stores raw values, so convert the span back.
 ///
-/// A region that reaches its population passes its unused share to the others, so the budget
-/// is spent whenever enough points exist.
-fn allocate_quotas(regions: &mut [Region], budget: usize, floor: usize) {
-    for region in regions.iter_mut() {
-        region.quota = floor.min(region.population as usize);
-    }
-    let granted: usize = regions.iter().map(|region| region.quota).sum();
-    let mut remaining = budget.saturating_sub(granted);
-    while remaining > 0 {
-        let open: Vec<usize> = (0..regions.len())
-            .filter(|&index| (regions[index].quota as u64) < regions[index].population)
-            .collect();
-        if open.is_empty() {
-            break;
+/// Sqrt bins are already keyed by raw value, so they pass through unchanged, as do infinite bounds.
+fn raw_span(span: Span, scale: Scale) -> Span {
+    let to_raw = |value: f64| -> f64 {
+        if !value.is_finite() {
+            return value;
         }
-        let open_population: u64 = open.iter().map(|&index| regions[index].population).sum();
-        for index in open {
-            if remaining == 0 {
-                break;
-            }
-            let region = &mut regions[index];
-            let share = (remaining as u64 * region.population / open_population).max(1) as usize;
-            let room = region.population as usize - region.quota;
-            let grant = share.min(room).min(remaining);
-            region.quota += grant;
-            remaining -= grant;
+        match scale {
+            Scale::Log | Scale::Log10 => 10f64.powf(value),
+            Scale::Log2 => 2f64.powf(value),
+            _ => value,
         }
+    };
+    Span {
+        lower: to_raw(span.lower),
+        upper: to_raw(span.upper),
     }
-}
-
-/// `count` items spread evenly across `items`, or all of them when there are at most `count`.
-fn evenly_spaced<T: Clone>(items: &[T], count: usize) -> Vec<T> {
-    if items.len() <= count {
-        return items.to_vec();
-    }
-    (0..count)
-        .map(|index| items[index * items.len() / count].clone())
-        .collect()
-}
-
-fn region_name(index: usize) -> String {
-    format!("region_{index}")
 }
 
 fn region_filter(region: &Region, axes: &OutlierAxes, category: Option<CategoryFilter>) -> Value {
-    let mut clauses = vec![axis_clause(axes.x_field, axes.x_path, region.x)];
+    let mut clauses = vec![axis_clause(
+        axes.x_field,
+        axes.x_path,
+        raw_span(region.x, axes.x_scale),
+    )];
     if region.y.is_bounded() {
-        clauses.push(axis_clause(axes.y_field, axes.y_path, region.y));
+        clauses.push(axis_clause(
+            axes.y_field,
+            axes.y_path,
+            raw_span(region.y, axes.y_scale),
+        ));
     }
     if let (Some(filter), Some(label)) = (category, &region.category) {
         clauses.push(category_clause(filter, label));
@@ -499,7 +490,7 @@ fn outlier_point(
             "x": x,
             "y": y,
             "category": category,
-            "category_label": category_label,
+            "cat_label": category_label,
             "taxon_id": taxon_id
         }),
     ))
@@ -540,9 +531,11 @@ mod tests {
     fn axes() -> OutlierAxes<'static> {
         OutlierAxes {
             x_field: "genome_size",
-            x_path: "attributes.float_value",
+            x_path: "attributes.long_value",
             y_field: "assembly_span",
-            y_path: "attributes.float_value",
+            y_path: "attributes.long_value",
+            x_scale: Scale::Linear,
+            y_scale: Scale::Linear,
         }
     }
 
@@ -595,14 +588,14 @@ mod tests {
             cell(span(20.0, 30.0), span(20.0, 30.0), 3, None),
             cell(span(10.0, 20.0), span(10.0, 20.0), 9, None),
         ];
-        let regions = plan_regions(&cells, &kites, 100);
+        let regions = plan_regions(&cells, &kites);
         assert_eq!(regions.len(), 2);
         assert!(regions
             .iter()
-            .any(|r| r.population == 3 && r.x == span(20.0, 30.0) && r.y == span(20.0, 30.0)));
+            .any(|r| r.x == span(20.0, 30.0) && r.y == span(20.0, 30.0)));
         assert!(regions
             .iter()
-            .any(|r| r.population == 4 && r.x == span(0.0, 10.0) && r.y == span(0.0, 10.0)));
+            .any(|r| r.x == span(0.0, 10.0) && r.y == span(0.0, 10.0)));
     }
 
     #[test]
@@ -612,7 +605,7 @@ mod tests {
             cell(span(60.0, 70.0), span(0.0, 10.0), 2, None),
             cell(span(80.0, 90.0), span(20.0, 30.0), 5, None),
         ];
-        let regions = plan_regions(&cells, &kites, 100);
+        let regions = plan_regions(&cells, &kites);
         assert_eq!(regions.len(), 2);
         assert!(regions.iter().any(|r| r.x == span(80.0, 90.0)));
     }
@@ -626,62 +619,32 @@ mod tests {
             2,
             Some("Scaffold"),
         )];
-        assert!(plan_regions(&cells, &kites, 10).is_empty());
+        assert!(plan_regions(&cells, &kites).is_empty());
     }
 
     #[test]
     fn point_kite_inside_a_cell_covers_it() {
         let kites = vec![kite(span(15.0, 15.0), span(15.0, 15.0), None)];
         let cells = vec![cell(span(10.0, 20.0), span(10.0, 20.0), 2, None)];
-        assert!(plan_regions(&cells, &kites, 10).is_empty());
+        assert!(plan_regions(&cells, &kites).is_empty());
     }
 
     #[test]
     fn plan_regions_gives_no_regions_without_kites() {
         let cells = vec![cell(span(0.0, 10.0), span(0.0, 10.0), 4, None)];
-        assert!(plan_regions(&cells, &[], 10).is_empty());
+        assert!(plan_regions(&cells, &[]).is_empty());
     }
 
     #[test]
-    fn quotas_follow_population_and_keep_regions_within_budget() {
-        let kites = [kite(span(0.0, 10.0), span(0.0, 10.0), None)];
-        let cells = vec![
-            cell(span(-30.0, -20.0), span(0.0, 10.0), 30, None),
-            cell(span(20.0, 30.0), span(0.0, 10.0), 1, None),
-        ];
-        let regions = plan_regions(&cells, &kites, 10);
-        let quota_of = |population: u64| {
-            regions
-                .iter()
-                .find(|r| r.population == population)
-                .map(|r| r.quota)
-        };
-        assert_eq!(quota_of(30), Some(9));
-        assert_eq!(quota_of(1), Some(1));
-
-        let spread = vec![
-            cell(span(-30.0, -20.0), span(0.0, 10.0), 1, None),
-            cell(span(20.0, 30.0), span(0.0, 10.0), 1, None),
-            cell(span(0.0, 10.0), span(20.0, 30.0), 1, None),
-        ];
-        assert_eq!(plan_regions(&spread, &kites, 9).len(), 3);
-        assert_eq!(plan_regions(&spread, &kites, 2).len(), 1);
-    }
-
-    #[test]
-    fn unused_quota_from_small_regions_goes_to_larger_ones() {
-        let kites = [kite(span(0.0, 10.0), span(0.0, 10.0), None)];
-        let cells = vec![
-            cell(span(-30.0, -20.0), span(0.0, 10.0), 1, None),
-            cell(span(20.0, 30.0), span(0.0, 10.0), 100, None),
-        ];
-        let regions = plan_regions(&cells, &kites, 20);
-        let total: usize = regions.iter().map(|r| r.quota).sum();
-        assert_eq!(total, 20);
+    fn raw_span_converts_log10_bins_to_raw_values() {
+        let raw = raw_span(span(8.0, 9.0), Scale::Log10);
+        assert!((raw.lower - 1e8).abs() < 1.0);
+        assert!((raw.upper - 1e9).abs() < 10.0);
         assert_eq!(
-            regions.iter().find(|r| r.population == 1).map(|r| r.quota),
-            Some(1)
+            raw_span(span(f64::NEG_INFINITY, 2.0), Scale::Log10).lower,
+            f64::NEG_INFINITY
         );
+        assert_eq!(raw_span(span(2.0, 4.0), Scale::Linear), span(2.0, 4.0));
     }
 
     #[test]
@@ -705,13 +668,11 @@ mod tests {
     }
 
     #[test]
-    fn outlier_body_limits_each_region_to_its_axes_and_category() {
+    fn outlier_body_filters_uncovered_regions_and_sorts_each_extreme() {
         let regions = vec![Region {
             x: span(f64::NEG_INFINITY, 10.0),
             y: span(f64::NEG_INFINITY, f64::INFINITY),
             category: Some("A".into()),
-            population: 4,
-            quota: 2,
         }];
         let groups = [CatGroup {
             key: "a1".into(),
@@ -722,48 +683,68 @@ mod tests {
             field: "assembly_level",
             groups: &groups,
         };
-        let body = outlier_body(&json!({"match_all": {}}), &regions, &axes(), Some(filter));
+        let body = outlier_body(
+            &json!({"match_all": {}}),
+            &regions,
+            &axes(),
+            Some(filter),
+            40,
+        );
         let clauses = body
-            .pointer("/aggs/region_0/filter/bool/filter")
+            .pointer("/aggs/uncovered/filter/bool/should")
             .and_then(Value::as_array)
-            .expect("region filter clauses");
-        assert_eq!(clauses.len(), 2);
+            .expect("uncovered clauses");
+        assert_eq!(clauses.len(), 1);
         assert_eq!(
-            clauses[0].pointer("/nested/query/bool/filter/1/range/attributes.float_value/lt"),
+            clauses[0].pointer(
+                "/bool/filter/0/nested/query/bool/filter/1/range/attributes.long_value/lt"
+            ),
             Some(&json!(10.0))
         );
         assert_eq!(
-            clauses[1].pointer("/nested/query/bool/filter/1/terms/attributes.keyword_value"),
+            clauses[0].pointer(
+                "/bool/filter/1/nested/query/bool/filter/1/terms/attributes.keyword_value"
+            ),
             Some(&json!(["a1", "A"]))
         );
+        for name in ["x_lowest", "x_highest", "y_lowest", "y_highest"] {
+            assert_eq!(
+                body.pointer(&format!("/aggs/uncovered/aggs/{name}/top_hits/size")),
+                Some(&json!(10))
+            );
+        }
         assert_eq!(
-            body.pointer("/aggs/region_0/aggs/points/top_hits/size"),
-            Some(&json!(2))
+            body.pointer(
+                "/aggs/uncovered/aggs/x_highest/top_hits/sort/0/attributes.long_value/order"
+            ),
+            Some(&json!("desc"))
         );
     }
 
     #[test]
-    fn parse_outliers_reads_axes_and_keeps_each_taxon_once() {
-        let response = json!({"aggregations": {
-            "region_0": {"points": {"hits": {"hits": [
+    fn parse_outliers_reads_each_extreme_and_keeps_each_taxon_once() {
+        let response = json!({"aggregations": {"uncovered": {
+            "x_lowest": {"hits": {"hits": [
                 {"_source": {"taxon_id": "9", "attributes": [
-                    {"key": "genome_size", "float_value": 1e9},
-                    {"key": "assembly_span", "float_value": 2e9}
+                    {"key": "genome_size", "long_value": 1e9},
+                    {"key": "assembly_span", "long_value": 2e9}
+                ]}}
+            ]}},
+            "x_highest": {"hits": {"hits": [
+                {"_source": {"taxon_id": "9", "attributes": [
+                    {"key": "genome_size", "long_value": 1e9},
+                    {"key": "assembly_span", "long_value": 2e9}
                 ]}},
-                {"_source": {"taxon_id": "9", "attributes": [
-                    {"key": "genome_size", "float_value": 1e9},
-                    {"key": "assembly_span", "float_value": 2e9}
-                ]}}
-            ]}}},
-            "region_1": {"points": {"hits": {"hits": [
                 {"_source": {"taxon_id": 10, "attributes": [
-                    {"key": "genome_size", "float_value": 5e8},
-                    {"key": "assembly_span", "float_value": 1e8}
+                    {"key": "genome_size", "long_value": 5e8},
+                    {"key": "assembly_span", "long_value": 1e8}
                 ]}}
-            ]}}}
-        }});
+            ]}},
+            "y_lowest": {"hits": {"hits": []}},
+            "y_highest": {"hits": {"hits": []}}
+        }}});
         let no_category = |_: &Value, _: &[Value]| -> Option<(String, Option<String>)> { None };
-        let points = parse_outliers(&response, 2, &axes(), &no_category, 10);
+        let points = parse_outliers(&response, &axes(), &no_category);
         assert_eq!(points.len(), 2);
         assert_eq!(points[0]["taxon_id"], json!("9"));
         assert_eq!(points[0]["x"], json!(1e9));

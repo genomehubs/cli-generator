@@ -1414,7 +1414,9 @@ fn style_category_legend(
     }
     let colors = colour_palette.colors(cats.len());
     set_category_color_scale(&mut vl, &cats, &colors);
+    let labels = category_labels(&vl, &cats);
     if display.get("legend").and_then(|v| v.as_str()) != Some("top") {
+        set_category_label_expr(&mut vl, &cats, &labels);
         return vl;
     }
     for path in colour_encoding_paths(&vl) {
@@ -1430,17 +1432,62 @@ fn style_category_legend(
         .and_then(|v| v.as_f64())
         .unwrap_or(12.0);
     let width = vl.get("width").and_then(|v| v.as_f64()).unwrap_or(600.0);
-    let entries: Vec<legend::LegendEntry> = cats
+    let entries: Vec<legend::LegendEntry> = labels
         .iter()
         .zip(&colors)
         .zip(&totals)
-        .map(|((cat, color), total)| legend::LegendEntry {
-            label: cat.clone(),
+        .map(|((label, color), total)| legend::LegendEntry {
+            label: label.clone(),
             counts: show_counts.then(|| format_count_compact(*total)),
             color: color.clone(),
         })
         .collect();
     legend::prepend_top_legend(vl, &entries, width, font_px)
+}
+
+/// Display name of each category, in `cats` order: the first `cat_label` seen for it, else its id.
+///
+/// Categories are matched on their id; the name only labels the legend.
+fn category_labels(vl: &serde_json::Value, cats: &[String]) -> Vec<String> {
+    let mut labels: Vec<Option<String>> = vec![None; cats.len()];
+    for value in chart_data_values(vl) {
+        let Some(cat) = value.get("cat").and_then(|c| c.as_str()) else {
+            continue;
+        };
+        let Some(label) = value.get("cat_label").and_then(|l| l.as_str()) else {
+            continue;
+        };
+        if let Some(index) = cats.iter().position(|existing| existing == cat) {
+            labels[index].get_or_insert_with(|| label.to_string());
+        }
+    }
+    cats.iter()
+        .zip(labels)
+        .map(|(cat, label)| label.unwrap_or_else(|| cat.clone()))
+        .collect()
+}
+
+/// Show category names in the colour legend when they differ from their ids.
+///
+/// The Vega expression maps each id (the legend's `datum.label`) to its name and falls back to the id.
+fn set_category_label_expr(vl: &mut serde_json::Value, cats: &[String], labels: &[String]) {
+    let pairs: Vec<String> = cats
+        .iter()
+        .zip(labels)
+        .filter(|(cat, label)| cat != label)
+        .map(|(cat, label)| format!("{}: {}", serde_json::json!(cat), serde_json::json!(label)))
+        .collect();
+    if pairs.is_empty() {
+        return;
+    }
+    let expr = format!("({{{}}})[datum.label] || datum.label", pairs.join(", "));
+    for path in colour_encoding_paths(vl) {
+        if let Some(color) = vl.pointer_mut(&path) {
+            if color.get("field").is_some() {
+                color["legend"]["labelExpr"] = serde_json::json!(expr);
+            }
+        }
+    }
 }
 
 /// Apply the report palette, the optional `display.number_format` to quantitative axes, and the category legend to a scatter.
@@ -1477,7 +1524,24 @@ fn style_scatter(
         }
     }
     apply_point_shape(&mut vl, display);
+    if display.get("legend").and_then(|v| v.as_str()) == Some("top") {
+        orient_size_legends_top(&mut vl);
+    }
     style_category_legend(vl, display, colour_palette, false)
+}
+
+/// Place each layer's size legend in a single horizontal row above the plot, under the category grid.
+fn orient_size_legends_top(vl: &mut serde_json::Value) {
+    let Some(layers) = vl.get_mut("layer").and_then(|l| l.as_array_mut()) else {
+        return;
+    };
+    for layer in layers {
+        let Some(legend) = layer.pointer_mut("/encoding/size/legend") else {
+            continue;
+        };
+        legend["orient"] = serde_json::json!("top");
+        legend["direction"] = serde_json::json!("horizontal");
+    }
 }
 
 /// Apply `display.scatter.point_shape` to the point mark, leaving heatmap rects alone.
@@ -1899,17 +1963,8 @@ fn vl_histogram(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_
 
                 // Build numeric boundaries
                 let mut boundaries_f64: Vec<f64> = Vec::new();
-                if !keys_num.is_empty() {
-                    for k in &keys_num {
-                        boundaries_f64.push(*k);
-                    }
-                    let last_right = if keys_num.len() >= 2 {
-                        keys_num[keys_num.len() - 1] + (keys_num[1] - keys_num[0])
-                    } else {
-                        keys_num[0] + width
-                    };
-                    boundaries_f64.push(last_right);
-                }
+                // Keys are bin edges: the final key is the domain maximum.
+                boundaries_f64.extend(keys_num.iter().copied());
 
                 // Long-form numeric values with either (x,x2) for stacked mode
                 // or center-based `x` for grouped mode so bars can be narrower
@@ -2260,20 +2315,8 @@ fn vl_histogram(spec: &serde_json::Value, mut base: serde_json::Value) -> serde_
         return base;
     }
 
-    // Compute numeric boundaries (left edges + final right edge)
-    let mut boundaries_f64: Vec<f64> = Vec::new();
-    if !keys.is_empty() {
-        for k in &keys {
-            boundaries_f64.push(*k);
-        }
-        // final right
-        let last_right = if keys.len() >= 2 {
-            keys[keys.len() - 1] + (keys[1] - keys[0])
-        } else {
-            keys[0] + 1.0
-        };
-        boundaries_f64.push(last_right);
-    }
+    // Keys are bin edges: the final key is the domain maximum.
+    let boundaries_f64: Vec<f64> = keys.clone();
 
     // X axis encoding: use server axis meta + computed boundaries
     let mut x_encoding = match make_vl_axis_encoding(
@@ -3350,36 +3393,10 @@ fn vl_scatter(
                             .map(|s| s.parse::<f64>().unwrap_or(0.0))
                             .collect();
                         // Determine bin width
-                        let width = if x_keys_num.len() >= 2 {
-                            x_keys_num[1] - x_keys_num[0]
-                        } else if let Some(domain_arr) =
-                            x_meta.get("domain").and_then(|d| d.as_array())
-                        {
-                            if domain_arr.len() >= 2 {
-                                let lo = domain_arr[0].as_f64().unwrap_or(0.0);
-                                let hi = domain_arr[1].as_f64().unwrap_or(lo + 1.0);
-                                let tick_count = x_meta
-                                    .get("tickCount")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(10)
-                                    as f64;
-                                (hi - lo) / tick_count.max(1.0)
-                            } else {
-                                1.0
-                            }
-                        } else {
-                            1.0
-                        };
 
                         for k in &x_keys_num {
                             x_boundaries_f64.push(*k);
                         }
-                        let last_right = if x_keys_num.len() >= 2 {
-                            x_keys_num[x_keys_num.len() - 1] + (x_keys_num[1] - x_keys_num[0])
-                        } else {
-                            x_keys_num[0] + width
-                        };
-                        x_boundaries_f64.push(last_right);
                     }
                     Some("keyword") => {
                         x_categories = Some(ids);
@@ -3439,38 +3456,9 @@ fn vl_scatter(
                     };
                     let x_keys: Vec<f64> = x_keys_arr.iter().map(to_f64).collect();
                     if !x_keys.is_empty() {
-                        let width = if x_keys.len() >= 2 {
-                            x_keys[1] - x_keys[0]
-                        } else if let Some(domain_arr) = spec
-                            .get("x")
-                            .and_then(|x| x.get("domain"))
-                            .and_then(|d| d.as_array())
-                        {
-                            if domain_arr.len() >= 2 {
-                                let lo = domain_arr[0].as_f64().unwrap_or(0.0);
-                                let hi = domain_arr[1].as_f64().unwrap_or(lo + 1.0);
-                                let tick_count =
-                                    spec.get("x")
-                                        .and_then(|x| x.get("tickCount"))
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(10) as f64;
-                                (hi - lo) / tick_count.max(1.0)
-                            } else {
-                                1.0
-                            }
-                        } else {
-                            1.0
-                        };
-
                         for k in &x_keys {
                             x_boundaries_f64.push(*k);
                         }
-                        let last_right = if x_keys.len() >= 2 {
-                            x_keys[x_keys.len() - 1] + (x_keys[1] - x_keys[0])
-                        } else {
-                            x_keys[0] + width
-                        };
-                        x_boundaries_f64.push(last_right);
                     }
                 }
                 Some(other) => {
@@ -3531,38 +3519,9 @@ fn vl_scatter(
                 };
                 let y_keys: Vec<f64> = y_keys_arr.iter().map(to_f64).collect();
                 if !y_keys.is_empty() {
-                    let height = if y_keys.len() >= 2 {
-                        y_keys[1] - y_keys[0]
-                    } else if let Some(domain_arr) = spec
-                        .get("y")
-                        .and_then(|y| y.get("domain"))
-                        .and_then(|d| d.as_array())
-                    {
-                        if domain_arr.len() >= 2 {
-                            let lo = domain_arr[0].as_f64().unwrap_or(0.0);
-                            let hi = domain_arr[1].as_f64().unwrap_or(lo + 1.0);
-                            let tick_count = spec
-                                .get("y")
-                                .and_then(|y| y.get("tickCount"))
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(10) as f64;
-                            (hi - lo) / tick_count.max(1.0)
-                        } else {
-                            1.0
-                        }
-                    } else {
-                        1.0
-                    };
-
                     for k in &y_keys {
                         y_boundaries_f64.push(*k);
                     }
-                    let last_top = if y_keys.len() >= 2 {
-                        y_keys[y_keys.len() - 1] + (y_keys[1] - y_keys[0])
-                    } else {
-                        y_keys[0] + height
-                    };
-                    y_boundaries_f64.push(last_top);
                 }
             }
             Some(other) => {
@@ -3916,16 +3875,7 @@ fn vl_scatter(
                 };
                 encoding_map.insert("x".to_string(), x_enc);
             } else {
-                let mut x_boundaries_num: Vec<f64> = x_keys.clone();
-                if !x_boundaries_num.is_empty() {
-                    let last_right = if x_boundaries_num.len() >= 2 {
-                        x_boundaries_num[x_boundaries_num.len() - 1]
-                            + (x_boundaries_num[1] - x_boundaries_num[0])
-                    } else {
-                        x_boundaries_num[0] + x_width
-                    };
-                    x_boundaries_num.push(last_right);
-                }
+                let x_boundaries_num: Vec<f64> = x_keys.clone();
                 let x_enc = match make_vl_axis_encoding(
                     spec.get("x"),
                     "x",
@@ -3951,16 +3901,7 @@ fn vl_scatter(
                 };
                 encoding_map.insert("y".to_string(), y_enc);
             } else {
-                let mut y_boundaries_num: Vec<f64> = y_keys.clone();
-                if !y_boundaries_num.is_empty() {
-                    let last_top = if y_boundaries_num.len() >= 2 {
-                        y_boundaries_num[y_boundaries_num.len() - 1]
-                            + (y_boundaries_num[1] - y_boundaries_num[0])
-                    } else {
-                        y_boundaries_num[0] + y_height
-                    };
-                    y_boundaries_num.push(last_top);
-                }
+                let y_boundaries_num: Vec<f64> = y_keys.clone();
                 let y_enc = match make_vl_axis_encoding(
                     spec.get("y"),
                     "y",
@@ -4923,6 +4864,80 @@ mod tests {
         let palette = palette::Palette::parse(None).unwrap();
         let styled = style_histogram(vl, &serde_json::json!({"legend": "top"}), &palette);
         assert_eq!(styled["vconcat"][0]["layer"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn scatter_top_legend_places_size_legend_in_a_horizontal_row() {
+        let vl = serde_json::json!({
+            "layer": [
+                {"encoding": {"size": {"field": "count", "legend": {"title": "Points per group"}}}},
+                {"encoding": {"x": {"field": "x"}}}
+            ]
+        });
+        let mut oriented = vl.clone();
+        orient_size_legends_top(&mut oriented);
+        assert_eq!(
+            oriented["layer"][0]["encoding"]["size"]["legend"]["orient"],
+            "top"
+        );
+        assert_eq!(
+            oriented["layer"][0]["encoding"]["size"]["legend"]["direction"],
+            "horizontal"
+        );
+        assert!(oriented["layer"][1]["encoding"].get("size").is_none());
+    }
+
+    #[test]
+    fn scatter_legends_show_category_names_but_match_on_ids() {
+        let values = serde_json::json!([
+            {"cat": "6656", "cat_label": "Sebastes", "count": 3},
+            {"cat": "7777", "cat_label": "Gadus", "count": 9}
+        ]);
+        let vl = serde_json::json!({
+            "layer": [{
+                "encoding": {"color": {"field": "cat", "type": "nominal"}},
+                "data": {"values": values.clone()}
+            }],
+            "data": {"values": values}
+        });
+        let palette = palette::Palette::parse(None).unwrap();
+        let right = style_scatter(
+            vl.clone(),
+            &serde_json::json!({"legend": "right"}),
+            &palette,
+        );
+        let expr = right["layer"][0]["encoding"]["color"]["legend"]["labelExpr"]
+            .as_str()
+            .expect("labelExpr");
+        assert!(expr.contains("\"6656\": \"Sebastes\""), "{expr}");
+        assert_eq!(
+            right["layer"][0]["encoding"]["color"]["scale"]["domain"],
+            serde_json::json!(["6656", "7777"])
+        );
+        let top = style_scatter(vl, &serde_json::json!({"legend": "top"}), &palette);
+        assert!(top.to_string().contains("Sebastes"));
+    }
+
+    #[test]
+    fn scatter_right_legend_keeps_category_legend_and_no_top_orientation() {
+        let vl = serde_json::json!({
+            "layer": [{
+                "encoding": {
+                    "color": {"field": "cat", "type": "nominal"},
+                    "size": {"field": "count", "legend": {"title": "Points per group"}}
+                },
+                "data": {"values": [{"cat": "a", "count": 3}, {"cat": "b", "count": 9}]}
+            }],
+            "data": {"values": [{"cat": "a", "count": 3}, {"cat": "b", "count": 9}]}
+        });
+        let display = serde_json::json!({"legend": "right"});
+        let palette = palette::Palette::parse(None).unwrap();
+        let styled = style_scatter(vl, &display, &palette);
+        let size_legend = &styled["layer"][0]["encoding"]["size"]["legend"];
+        assert!(size_legend.get("orient").is_none());
+        assert!(styled["layer"][0]["encoding"]["color"]
+            .get("legend")
+            .is_none());
     }
 
     #[test]

@@ -13,3 +13,8 @@ sites:
     ui_base: https://boat.genomehubs.org
     default_index: taxon
     description: BoaT
+  isopodb:
+    api_base: https://isopodb.genomehubs.org/api
+    ui_base: https://isopodb.genomehubs.org
+    default_index: taxon
+    description: IsopoDB

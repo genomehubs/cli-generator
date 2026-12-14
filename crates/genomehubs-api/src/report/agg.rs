@@ -87,6 +87,32 @@ pub fn x_bucket_agg_name(value_type: ValueType) -> &'static str {
     }
 }
 
+/// Build the Painless script for a numeric histogram so the top edge is inclusive.
+///
+/// ES puts a value exactly on the grid's upper edge into an extra bucket beyond
+/// `tick_count`. Capping just below `hist_max` keeps the maximum in the last bucket,
+/// so the grid keys are the bin edges and the final key equals the domain maximum.
+fn top_inclusive_script(base_expr: &str, hist_min: f64, hist_max: f64) -> String {
+    let cap = hist_max - (hist_max - hist_min) * 1e-9;
+    format!("Math.min({base_expr}, {cap})")
+}
+
+/// Choose the script for a numeric histogram, or `None` when no script is needed.
+///
+/// Sqrt bounds are not applied to raw values, so that scale keeps its existing behaviour.
+fn histogram_script(
+    scale: Scale,
+    base_script: Option<String>,
+    hist_min: f64,
+    hist_max: f64,
+) -> Option<String> {
+    if matches!(scale, Scale::Sqrt) {
+        return None;
+    }
+    let base = base_script.unwrap_or_else(|| "_value".to_string());
+    Some(top_inclusive_script(&base, hist_min, hist_max))
+}
+
 /// Build the ES aggregation params object for an x-axis field.
 ///
 /// Returns `(agg_type, params)` where `agg_type` matches [`x_bucket_agg_name`] and
@@ -153,7 +179,8 @@ fn build_x_agg_params(
                 "offset": hist_min,
                 "min_doc_count": 0
             });
-            if let Some(script) = script_opt {
+            let script = histogram_script(x_spec.opts.scale, script_opt, hist_min, hist_max);
+            if let Some(script) = script {
                 h["script"] = Value::String(script);
             }
             h
@@ -304,7 +331,8 @@ fn build_y_sub_agg(
                 "offset": hist_min,
                 "min_doc_count": 0
             });
-            if let Some(script) = script_opt {
+            let script = histogram_script(y_scale, script_opt, hist_min, hist_max);
+            if let Some(script) = script {
                 hist_params["script"] = Value::String(script);
             }
 
@@ -753,6 +781,36 @@ mod tests {
     use genomehubs_query::report::axis::AxisRole;
 
     const VALUE_FIELD: &str = "attributes.keyword_value.raw";
+
+    #[test]
+    fn histogram_script_caps_maximum_below_upper_edge() {
+        let script = histogram_script(Scale::Linear, None, 0.0, 10.0).expect("script");
+        assert!(script.starts_with("Math.min(_value, "), "got {script}");
+        let cap: f64 = script
+            .trim_start_matches("Math.min(_value, ")
+            .trim_end_matches(')')
+            .parse()
+            .expect("numeric cap");
+        assert!(
+            cap < 10.0 && cap > 9.999,
+            "cap {cap} should sit just below 10"
+        );
+    }
+
+    #[test]
+    fn histogram_script_uses_base_expression_for_log_scale() {
+        let base = Some("Math.log10(_value)".to_string());
+        let script = histogram_script(Scale::Log10, base, 0.0, 2.0).expect("script");
+        assert!(
+            script.starts_with("Math.min(Math.log10(_value), "),
+            "got {script}"
+        );
+    }
+
+    #[test]
+    fn histogram_script_skips_sqrt_scale() {
+        assert!(histogram_script(Scale::Sqrt, None, 0.0, 10.0).is_none());
+    }
 
     fn keyword_spec(show_other: bool) -> AxisSpec {
         let mut spec = AxisSpec::new("assembly_level", AxisRole::X, ValueType::Keyword);

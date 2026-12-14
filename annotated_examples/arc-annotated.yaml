@@ -20,14 +20,13 @@ feature: "assembly_span>300000000"
 #   Example: "assembly_level".
 reference: assembly_level
 
-
 display:
   # ---- Universal options ----------------------------------------------------
   title: Assemblies over 300 Mb by assembly level
   width: 800
   height: 800
   # "none" | "top" | "right" (default) | "bottom" | "left".
-  legend: right
+  legend: top
   font_size: 12
   palette: category10
   opacity: 0.9
